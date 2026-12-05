@@ -11,6 +11,7 @@ members = [
     "ctx-launch",
     "ctx-helper",
     "ctx-accounts",
+    "ctx-sessions",
 ]
 
 [workspace.package]
@@ -45,6 +46,7 @@ ctx-server = { path = "ctx-server" }
 ctx-ask = { path = "ctx-ask" }
 ctx-mcp = { path = "ctx-mcp" }
 ctx-accounts = { path = "ctx-accounts" }
+ctx-sessions = { path = "ctx-sessions" }
 
 [profile.release]
 opt-level = 3

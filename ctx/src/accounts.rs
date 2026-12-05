@@ -168,6 +168,7 @@ fn set_up_tools(name: &str) -> Vec<String> {
             name: None,
             agent: Some(name.into()),
             like: None,
+            under: None,
         })? {
             Response::Ok(Output::Opened(o)) => o.tab.unwrap_or(0),
             Response::Error(e) => return Err(e.message),
@@ -744,7 +745,8 @@ fn switch(name: &str, canonical: String, interactive: bool) -> Out {
             return out.code(2);
         }
     };
-    let req = Request::OpenTab { window: None, folder: None, name: None, agent: Some(name.into()), like: None };
+    let req =
+        Request::OpenTab { window: None, folder: None, name: None, agent: Some(name.into()), like: None, under: None };
     let opened = match conn.request(&Envelope { sentence: canonical.clone(), request: req }) {
         Ok(Response::Ok(Output::Opened(o))) => o,
         Ok(Response::Error(e)) => {
@@ -807,6 +809,7 @@ fn switch_tab(name: &str, n: u64, canonical: String) -> Out {
             name: None,
             agent: Some(name.into()),
             like: None,
+            under: None,
         };
         let Output::Opened(o) = ask(request)? else { return Err(("The server didn't open a tab.".into(), 1)) };
         let new = o.tab.unwrap_or(0);

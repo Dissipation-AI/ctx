@@ -13,7 +13,9 @@ ctx-cli.workspace = true
 ctx-mcp.workspace = true
 ctx-protocol.workspace = true
 ctx-server.workspace = true
+ctx-sessions.workspace = true
 libc.workspace = true
+redact.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

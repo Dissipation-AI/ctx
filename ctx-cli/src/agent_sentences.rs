@@ -136,12 +136,12 @@ pub struct Parsed {
     pub canonical: String,
 }
 
-fn words(tokens: &[Token]) -> Vec<String> {
+pub(crate) fn words(tokens: &[Token]) -> Vec<String> {
     tokens.iter().map(|t| t.text.to_lowercase()).collect()
 }
 
 /// Take `as json`/`as toon` off the end.
-fn take_format(tokens: &mut Vec<Token>) -> Result<Format, ParseError> {
+pub(crate) fn take_format(tokens: &mut Vec<Token>) -> Result<Format, ParseError> {
     let n = tokens.len();
     if n >= 2 && tokens[n - 2].text.eq_ignore_ascii_case("as") {
         let f = match tokens[n - 1].text.to_lowercase().as_str() {
@@ -156,14 +156,14 @@ fn take_format(tokens: &mut Vec<Token>) -> Result<Format, ParseError> {
     Ok(Format::Text)
 }
 
-fn name_at(tokens: &[Token], i: usize, what: &str, example: &str) -> Result<String, ParseError> {
+pub(crate) fn name_at(tokens: &[Token], i: usize, what: &str, example: &str) -> Result<String, ParseError> {
     match tokens.get(i) {
         Some(t) if !t.text.is_empty() => Ok(t.text.clone()),
         _ => Err(ParseError::new(format!("Which {what}? `{example}`"))),
     }
 }
 
-fn no_more(tokens: &[Token], from: usize) -> Result<(), ParseError> {
+pub(crate) fn no_more(tokens: &[Token], from: usize) -> Result<(), ParseError> {
     match tokens.get(from) {
         None => Ok(()),
         Some(t) => Err(ParseError::new(format!("I don't know what \"{}\" means here.", t.text))),
