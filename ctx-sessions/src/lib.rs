@@ -369,6 +369,46 @@ pub fn iso_ms(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
 }
 
+/// Unix milliseconds from `2026-12-05T22:41:03.123Z` (or with a `+hh:mm` offset).
+pub fn parse_iso_ms(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    let mut rest = &s[19..];
+    let mut ms = 0;
+    if let Some(f) = rest.strip_prefix('.') {
+        let digits: String = f.chars().take_while(char::is_ascii_digit).collect();
+        ms = format!("{:0<3}", &digits[..digits.len().min(3)]).parse().unwrap_or(0);
+        rest = &f[digits.len()..];
+    }
+    let offset = match rest.as_bytes().first() {
+        Some(b'+' | b'-') if rest.len() >= 6 => {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            sign * (rest[1..3].parse::<i64>().ok()? * 3600 + rest[4..6].parse::<i64>().ok()? * 60)
+        }
+        _ => 0,
+    };
+    let days = days_from_civil(y, mo as u32, d as u32);
+    Some(((days * 86_400 + h * 3600 + mi * 60 + se) - offset) * 1000 + ms)
+}
+
+/// `2026-12-05 15:41` in a time zone `tz` seconds east of UTC.
+pub fn local_minutes(ms: i64, tz: i64) -> String {
+    let secs = ms.div_euclid(1000) + tz;
+    let (y, m, d) = civil(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// Days since 1970-01-01 to (year, month, day).
 fn civil(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -418,6 +458,15 @@ pub(crate) fn push_model(models: &mut Vec<String>, m: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_round_trip() {
+        for ms in [0, 1_764_972_377_143, 1_800_000_000_999] {
+            assert_eq!(parse_iso_ms(&iso_ms(ms)), Some(ms));
+        }
+        assert_eq!(parse_iso_ms("2026-11-23T21:36:31-07:00"), parse_iso_ms("2026-11-24T04:36:31Z"));
+        assert_eq!(local_minutes(parse_iso_ms("2026-12-05T22:41:00Z").unwrap(), -7 * 3600), "2026-12-05 15:41");
+    }
 
     #[test]
     fn tools_are_classified_whatever_the_harness_calls_them() {

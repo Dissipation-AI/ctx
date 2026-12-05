@@ -49,7 +49,7 @@ pub fn run(c: SessionCommand, format: Format) -> Out {
             Ok((_, s)) => {
                 let mut out = out;
                 if format == Format::Text {
-                    out.stdout = render::session(&s, &Limits::default());
+                    out.stdout = render::session(&s, &Limits { tz: ctx_server::sys::tz_offset(), ..Limits::default() });
                 } else {
                     out.line(s.to_jsonl());
                 }
@@ -179,7 +179,7 @@ fn follow(name: &str) -> Out {
             Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }
     };
-    let limits = Limits::default();
+    let limits = Limits { tz: ctx_server::sys::tz_offset(), ..Limits::default() };
     let mut stdout = std::io::stdout();
     let mut shown = 0usize;
     let mut header_shown = false;
@@ -197,7 +197,7 @@ fn follow(name: &str) -> Out {
             last_change = Instant::now();
             if let Ok(s) = ctx_sessions::load(&found) {
                 if !header_shown {
-                    let _ = writeln!(stdout, "{}", render::header(&s.header));
+                    let _ = writeln!(stdout, "{}", render::header(&s.header, limits.tz));
                     header_shown = true;
                 }
                 for e in s.events.iter().skip(shown) {
@@ -245,7 +245,7 @@ fn fnv(parts: &[&str]) -> u64 {
 pub fn review_text(s: &Session, budget: usize) -> Result<String, String> {
     let blind = ctx_sessions::blind::blind(s);
     for (head, tail, width) in [(40, 20, 400), (12, 6, 300), (6, 3, 200), (3, 1, 160), (1, 0, 120), (0, 0, 120)] {
-        let text = render::numbered(&blind, &Limits { head, tail, width, thinking: false });
+        let text = render::numbered(&blind, &Limits { head, tail, width, thinking: false, tz: 0 });
         let text = redact::redact(&text).into_owned();
         if text.len() <= budget {
             return Ok(text);
@@ -253,7 +253,7 @@ pub fn review_text(s: &Session, budget: usize) -> Result<String, String> {
     }
     Err(format!(
         "The session is too long for the review model's context even with tool output cut ({} characters of conversation alone, {budget} allowed). Raise max_context_tokens in [review] for a model with a larger context.",
-        render::numbered(&blind, &Limits { head: 0, tail: 0, width: 120, thinking: false }).len()
+        render::numbered(&blind, &Limits { head: 0, tail: 0, width: 120, thinking: false, tz: 0 }).len()
     ))
 }
 

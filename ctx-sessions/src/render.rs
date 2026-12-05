@@ -12,16 +12,18 @@ pub struct Limits {
     /// Longest line kept, in characters.
     pub width: usize,
     pub thinking: bool,
+    /// Seconds east of UTC, for times shown.
+    pub tz: i64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { head: 8, tail: 4, width: 400, thinking: true }
+        Limits { head: 8, tail: 4, width: 400, thinking: true, tz: 0 }
     }
 }
 
 /// The header as one or two lines.
-pub fn header(h: &Header) -> String {
+pub fn header(h: &Header, tz: i64) -> String {
     let mut parts = vec![format!("session {}", h.id)];
     if let Some(name) = &h.harness {
         parts.push(match &h.harness_version {
@@ -39,7 +41,8 @@ pub fn header(h: &Header) -> String {
         parts.push(c.clone());
     }
     if let Some(s) = &h.started {
-        parts.push(format!("started {}", s.get(..16).unwrap_or(s).replace('T', " ")));
+        let at = crate::parse_iso_ms(s).map(|ms| crate::local_minutes(ms, tz));
+        parts.push(format!("started {}", at.unwrap_or_else(|| s.get(..16).unwrap_or(s).replace('T', " "))));
     }
     let mut out = parts.join(" · ");
     if let Some(p) = &h.parent {
@@ -109,7 +112,7 @@ pub fn event(e: &Event, l: &Limits) -> Vec<String> {
 
 /// A whole session.
 pub fn session(s: &Session, l: &Limits) -> String {
-    let mut out = header(&s.header);
+    let mut out = header(&s.header, l.tz);
     out.push('\n');
     for e in &s.events {
         for line in event(e, l) {
