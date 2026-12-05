@@ -64,6 +64,12 @@ pub fn event(e: &Event, l: &Limits) -> Vec<String> {
                 Role::System => "system",
             };
             let mut lines = vec![String::new()];
+            // A system prompt is long and the same every time: its first line and its size.
+            if *role == Role::System && text.lines().count() > 3 {
+                let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                lines.push(format!("system: {} … ({} lines)", clip(first, l.width), text.lines().count()));
+                return lines;
+            }
             for (i, line) in text.trim_end().lines().enumerate() {
                 lines.push(if i == 0 {
                     format!("{who}: {}", clip(line, l.width * 4))

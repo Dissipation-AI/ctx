@@ -131,9 +131,9 @@ fn list(mut out: Out, harness: Option<String>, folder: Option<String>, limit: u3
         out.line("No sessions found.");
         return out;
     }
+    let tz = ctx_server::sys::tz_offset();
     for (f, h, title) in rows {
-        let when = ctx_sessions::iso_ms(f.modified_ms);
-        let when = when.get(..16).unwrap_or(&when).replace('T', " ");
+        let when = ctx_sessions::local_minutes(f.modified_ms, tz);
         let mut line = format!("{}  {}  {}", f.id, f.harness, when);
         if let Some(m) = h.models.first() {
             line.push_str(&format!("  {m}"));
