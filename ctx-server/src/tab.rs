@@ -167,6 +167,8 @@ pub struct Tab {
     pub opened_by: String,
     /// The agent the tab belongs to (`None`: you). Its shell runs under that agent's profile.
     pub owner: Option<String>,
+    /// The tab this one is a child of (`open tab under`).
+    pub parent: Option<u64>,
     pub opened_ms: i64,
     pub master: OwnedFd,
     pub launch_pid: i32,

@@ -66,6 +66,7 @@ impl Server {
             .env("CTX_ASSIST", "off")
             .env("CTX_AGENT_NAME", "test agent")
             .env_remove("CTX_TAB")
+            .env_remove("CTX_PARENT_TAB")
             .env_remove("ZDOTDIR")
             .env_remove("CTX_WINDOW");
         cmd.envs(self.extra_env.iter().map(|(k, v)| (k, v)));

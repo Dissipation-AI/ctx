@@ -26,11 +26,18 @@ pub fn page() -> String {
     for (s, what) in crate::agent_sentences::EXAMPLES {
         out.push_str(&format!("  {s}\n  {:60}  {what}\n", ""));
     }
+    out.push_str(&format!("\n{SESSIONS_TITLE}\n"));
+    for (s, what) in crate::session_sentences::EXAMPLES {
+        out.push_str(&format!("  {s}\n  {:60}  {what}\n", ""));
+    }
     out.push_str(
         "\nAdd `as json` or `as toon` to any sentence for structured output. `ctx help <verb>` shows one verb.\n",
     );
     out
 }
+
+/// The help section for agent sessions.
+const SESSIONS_TITLE: &str = "Sessions: every harness's sessions in one format, to read, follow and review blind";
 
 /// The help section for agents' accounts (`ctx help agents`).
 const AGENTS_TITLE: &str = "Agents: each is its own account; the OS's file permissions decide what it reaches";
@@ -131,6 +138,11 @@ A tab is its name in quotes, `tab <number>`, or `this tab`. A window is `window 
     }
     out.push_str(&format!("## {AGENTS_TITLE}\n\n"));
     for (s, what) in crate::agent_sentences::EXAMPLES {
+        out.push_str(&format!("- `{s}`: {what}\n"));
+    }
+    out.push('\n');
+    out.push_str(&format!("## {SESSIONS_TITLE}\n\n"));
+    for (s, what) in crate::session_sentences::EXAMPLES {
         out.push_str(&format!("- `{s}`: {what}\n"));
     }
     out.push('\n');

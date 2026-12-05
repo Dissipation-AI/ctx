@@ -56,13 +56,114 @@ pub fn is_ctx_sentence(command: &str) -> bool {
     !single && !double
 }
 
+/// This very ctx, for the commands a hook writes: an older `ctx` may come first on the PATH the
+/// command runs with, and it can't talk to this server. Plain `ctx` when this isn't a `ctx` binary
+/// (the unit tests).
+fn ctx_program() -> String {
+    match std::env::current_exe() {
+        Ok(p) if p.file_name().is_some_and(|n| n == "ctx") => shell_quote(&p.display().to_string()),
+        _ => "ctx".into(),
+    }
+}
+
+/// Where a call runs, besides its session: a terminal the agent named (`CTX_SHELL=<label>`), and
+/// for a subagent, its own tabs under the parent session's.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Place {
+    /// `CTX_SHELL`'s label: the call runs in `<session tab> - <label>`.
+    pub label: Option<String>,
+    /// The tab the session tab hangs under when it's opened (the tab the harness runs in).
+    pub under: Option<u64>,
+    /// A subagent of the session: (its session tab's name, its shell tab's name). With no session
+    /// tab name for the parent (`tab` empty), the subagent's tabs hang under `under` directly.
+    pub subagent: Option<(String, String)>,
+    /// The session a newly opened subagent session tab follows (`ctx follow session …`).
+    pub follow: Option<String>,
+}
+
+/// The tab number the agent's tabs hang under: `CTX_PARENT_TAB` (set by harness plugins in the
+/// agent's own process, so harnesses it spawns nest under its session), else `CTX_TAB` (the tab the
+/// harness runs in).
+pub fn parent_tab_from_env() -> Option<u64> {
+    ["CTX_PARENT_TAB", "CTX_TAB"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// A leading `CTX_SHELL=<label>` assignment: the label (made tab-name-safe) and the command after
+/// it. Only a literal assignment at the very start counts.
+pub fn split_ctx_shell(command: &str) -> (Option<String>, &str) {
+    let trimmed = command.trim_start();
+    let Some(rest) = trimmed.strip_prefix("CTX_SHELL=") else { return (None, command) };
+    let Some((label, after)) = literal_word(rest) else { return (None, command) };
+    let label = tab_safe(&label);
+    if label.is_empty() || !(after.is_empty() || after.starts_with(char::is_whitespace)) {
+        return (None, command);
+    }
+    (Some(label), after.trim_start())
+}
+
+/// Letters, digits, `-`, `_` and single spaces, as tab names take.
+pub fn tab_safe(s: &str) -> String {
+    let mapped: String = s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { ' ' }).collect();
+    mapped.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
+}
+
+/// Make sure a tab named `name` of the caller's exists (opened under `under`, in `folder`), and
+/// give its (name, folder, idle). `like` opens it as a copy of that tab instead.
+fn ensure_tab(
+    conn: &mut Connection,
+    tabs: &[&TabInfo],
+    mine: &dyn Fn(&&TabInfo) -> bool,
+    name: &str,
+    folder: Option<String>,
+    under: Option<u64>,
+    like: Option<&str>,
+) -> Option<(String, String, bool, bool)> {
+    if let Some(t) = tabs.iter().copied().find(|t| t.name.as_deref() == Some(name) && mine(t)) {
+        return Some((name.to_string(), t.folder.clone(), t.state == "idle", false));
+    }
+    // The parent may have closed (a stale CTX_TAB): then the tab opens on its own.
+    for under in [under, None] {
+        let mut sentence = match like {
+            Some(src) => format!("ctx open tab like \"{src}\" named \"{name}\""),
+            None => format!("ctx open tab named \"{name}\""),
+        };
+        if let Some(u) = under {
+            sentence.push_str(&format!(" under tab {u}"));
+        }
+        let opened = conn.request(&Envelope {
+            sentence,
+            request: Request::OpenTab {
+                window: None,
+                folder: if like.is_some() { None } else { folder.clone() },
+                name: Some(name.to_string()),
+                agent: None,
+                like: like.map(|l| TabRef::Name(l.to_string())),
+                under: under.map(TabRef::Number),
+            },
+        });
+        match opened {
+            Ok(Response::Ok(Output::Opened(o))) => return Some((name.to_string(), o.folder, true, true)),
+            Ok(Response::Error(e)) if under.is_some() && e.error == ErrorKind::NoSuchTab => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The tab a call runs in, and its folder, or `None` if ctx isn't reachable (the caller then leaves
-/// the command alone). That is the session's tab, opened in `folder` if there isn't one, unless it's
-/// busy or the call runs in the background (`background` is then its command): those go to an idle
-/// copy of the session tab, or a new one beside it, so the session tab never blocks the agent.
+/// the command alone). That is the session's tab, opened in `folder` under `place.under` if there
+/// isn't one, unless it's busy or the call runs in the background (`background` is then its
+/// command): those go to an idle copy of the session tab, or a new one under it, so the session tab
+/// never blocks the agent. A `CTX_SHELL` label names the copy instead. A subagent's calls use its
+/// own shell tab, under its session tab, under the parent session's tab.
 /// The tab is the agent's own: when a tab of that name belongs to someone else (the session started
 /// before the agent was configured, or was resumed), the agent's is named `<tab> <agent>`.
-fn session_tab_folder(tab: &str, folder: Option<String>, background: Option<&str>) -> Option<(String, String)> {
+pub fn session_tab_folder(
+    tab: &str,
+    folder: Option<String>,
+    background: Option<&str>,
+    place: &Place,
+) -> Option<(String, String)> {
     let mut conn = Connection::open(ClientKind::Hook).ok()?;
     let list = match conn.request(&Envelope { sentence: "ctx list tabs".into(), request: Request::ListTabs }) {
         Ok(Response::Ok(Output::Tabs(list))) => list,
@@ -80,6 +181,28 @@ fn session_tab_folder(tab: &str, folder: Option<String>, background: Option<&str
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '-' })
         .collect();
+    let number_of = |name: &str| named(name).into_iter().find(mine).map(|t| t.number);
+    // A subagent's shell hangs under its session tab, which hangs under the parent session's tab.
+    let (tab, under) = match &place.subagent {
+        Some((sub_session, sub_shell)) => {
+            let parent_n = if tab.is_empty() {
+                place.under
+            } else {
+                let parent = ensure_tab(&mut conn, &tabs, &mine, tab, folder.clone(), place.under, None)?;
+                number_of(&parent.0).or_else(|| session_number(&mut conn, &parent.0))
+            };
+            let sub = ensure_tab(&mut conn, &tabs, &mine, sub_session, folder.clone(), parent_n, None)?;
+            if sub.3
+                && let Some(session) = &place.follow
+            {
+                follow_in(&mut conn, &sub.0, session);
+            }
+            let sub_n = number_of(&sub.0).or_else(|| session_number(&mut conn, &sub.0));
+            (sub_shell.clone(), sub_n)
+        }
+        None => (tab.to_string(), place.under),
+    };
+    let tab = tab.as_str();
     let own = format!("{tab} {who}");
     let session = [tab, own.as_str()].into_iter().find_map(|name| {
         named(name).into_iter().find(mine).map(|t| (name.to_string(), t.folder.clone(), t.state == "idle", t))
@@ -107,22 +230,16 @@ fn session_tab_folder(tab: &str, folder: Option<String>, background: Option<&str
         Some(s) => s,
         None => {
             let name = if named(tab).is_empty() { tab.to_string() } else { own };
-            let opened = conn.request(&Envelope {
-                sentence: format!("ctx open tab named \"{name}\""),
-                request: Request::OpenTab {
-                    window: None,
-                    folder: folder.clone(),
-                    name: Some(name.clone()),
-                    agent: None,
-                    like: None,
-                },
-            });
-            if !matches!(opened, Ok(Response::Ok(_))) {
-                return None;
-            }
-            (name, folder.unwrap_or_default(), true)
+            let (n, f, idle, _) = ensure_tab(&mut conn, &tabs, &mine, &name, folder, under, None)?;
+            (n, f, idle)
         }
     };
+    let session_n = number_of(&session).or_else(|| session_number(&mut conn, &session));
+    // `CTX_SHELL=<label>`: that terminal, busy or not (a busy one refuses, as `run` does).
+    if let Some(label) = &place.label {
+        let name = format!("{session} - {label}");
+        return ensure_tab(&mut conn, &tabs, &mine, &name, None, session_n, Some(&session)).map(|(n, f, ..)| (n, f));
+    }
     if idle && background.is_none() {
         return Some((session, session_folder));
     }
@@ -131,7 +248,7 @@ fn session_tab_folder(tab: &str, folder: Option<String>, background: Option<&str
         None => session.clone(),
     };
     // `<base>` (background calls only), then `<base> 2`, `<base> 3`…: the first that is ours and idle, or
-    // the first free name, opened as a copy of the session tab.
+    // the first free name, opened as a copy of the session tab under it.
     let first = if background.is_some() { 1 } else { 2 };
     for k in first..first + 50 {
         let name = if k == 1 { base.clone() } else { format!("{base} {k}") };
@@ -140,22 +257,50 @@ fn session_tab_folder(tab: &str, folder: Option<String>, background: Option<&str
             Some(_) => continue,
             None => {}
         }
-        let opened = conn.request(&Envelope {
-            sentence: format!("ctx open tab like \"{session}\" named \"{name}\""),
-            request: Request::OpenTab {
-                window: None,
-                folder: None,
-                name: Some(name.clone()),
-                agent: None,
-                like: Some(TabRef::Name(session.clone())),
-            },
-        });
-        return match opened {
-            Ok(Response::Ok(Output::Opened(o))) => Some((name, o.folder)),
-            _ => None,
-        };
+        return ensure_tab(&mut conn, &tabs, &mine, &name, None, session_n, Some(&session)).map(|(n, f, ..)| (n, f));
     }
     None
+}
+
+/// Start `ctx follow session "<session>"` in tab `tab`, without waiting.
+fn follow_in(conn: &mut Connection, tab: &str, session: &str) {
+    let command = format!("{} follow session {}", ctx_program(), shell_quote(session));
+    let _ = conn.request(&Envelope {
+        sentence: format!("ctx run in \"{tab}\" {} without waiting", shell_quote(&command)),
+        request: Request::Run {
+            tab: TabRef::Name(tab.to_string()),
+            command,
+            colors: false,
+            max_lines: None,
+            within_ms: None,
+            wait: false,
+        },
+    });
+}
+
+/// A subagent's tabs: its session tab (its transcript) and its shell tab, named for the parent
+/// session's tab, its type and its id (`Claude 4db0312f Explore a1b2c3`, `… shell`).
+pub fn subagent_tabs(parent_tab: &str, agent_type: &str, agent_id: &str) -> (String, String) {
+    let id: String = agent_id.chars().filter(char::is_ascii_alphanumeric).take(6).collect();
+    let kind = tab_safe(agent_type);
+    let session = [parent_tab, kind.as_str(), id.as_str()]
+        .iter()
+        .filter(|w| !w.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let shell = format!("{session} shell");
+    (session, shell)
+}
+
+/// The number of an open tab named `name` (after it was opened in this call).
+fn session_number(conn: &mut Connection, name: &str) -> Option<u64> {
+    match conn.request(&Envelope { sentence: "ctx list tabs".into(), request: Request::ListTabs }) {
+        Ok(Response::Ok(Output::Tabs(list))) => {
+            list.windows.iter().flat_map(|w| &w.tabs).find(|t| t.name.as_deref() == Some(name)).map(|t| t.number)
+        }
+        _ => None,
+    }
 }
 
 /// A tab-name-safe label for a background command: its first words, up to about 30 characters
@@ -202,6 +347,17 @@ fn call_key(session: &str, command: &str) -> String {
 pub fn claude() -> Out {
     let out = Out::default();
     let input = stdin_json();
+    match str_at(&input, "hook_event_name") {
+        Some("SubagentStart") => {
+            claude_subagent_start(&input);
+            return out;
+        }
+        Some("SubagentStop") => {
+            claude_subagent_stop(&input);
+            return out;
+        }
+        _ => {}
+    }
     let tool_input = &input["tool_input"];
     let (Some("Bash"), Some(session), Some(command)) =
         (str_at(&input, "tool_name"), str_at(&input, "session_id"), str_at(tool_input, "command"))
@@ -222,9 +378,55 @@ pub fn claude() -> Out {
     let note = json!({
         "background": tool_input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false),
         "timeout_ms": tool_input.get("timeout").and_then(Value::as_u64),
+        "agent_id": input.get("agent_id"),
+        "agent_type": input.get("agent_type"),
+        "transcript": input.get("transcript_path"),
     });
     let _ = std::fs::write(dir.join(call_key(session, command)), note.to_string());
     out
+}
+
+/// Where Claude Code keeps a subagent's transcript: beside the session's, in
+/// `<session>/subagents/agent-<id>.jsonl`.
+pub fn claude_subagent_transcript(session_transcript: &str, agent_id: &str) -> Option<String> {
+    let base = session_transcript.strip_suffix(".jsonl")?;
+    Some(format!("{base}/subagents/agent-{agent_id}.jsonl"))
+}
+
+/// Claude Code's `SubagentStart`: the subagent's session tab, showing its transcript, under the
+/// session's tab (opened if need be), so a person can watch it there instead of in Claude's panel.
+fn claude_subagent_start(input: &Value) {
+    let (Some(session), Some(agent_id)) = (str_at(input, "session_id"), str_at(input, "agent_id")) else { return };
+    let agent_type = str_at(input, "agent_type").unwrap_or("agent");
+    let session_tab = tab_name(session);
+    let place = Place {
+        under: parent_tab_from_env(),
+        subagent: Some(subagent_tabs(&session_tab, agent_type, agent_id)),
+        follow: str_at(input, "transcript_path").and_then(|t| claude_subagent_transcript(t, agent_id)),
+        ..Default::default()
+    };
+    let _ = session_tab_folder(&session_tab, str_at(input, "cwd").map(str::to_string), None, &place);
+}
+
+/// Claude Code's `SubagentStop`: the subagent's session tab stops following its transcript (it
+/// prints the end and says the session finished); its tabs stay open to be read.
+fn claude_subagent_stop(input: &Value) {
+    let (Some(session), Some(agent_id)) = (str_at(input, "session_id"), str_at(input, "agent_id")) else { return };
+    let (tab, _) = subagent_tabs(&tab_name(session), str_at(input, "agent_type").unwrap_or("agent"), agent_id);
+    let Ok(mut conn) = Connection::open(ClientKind::Hook) else { return };
+    let following = match conn.request(&Envelope { sentence: "ctx list tabs".into(), request: Request::ListTabs }) {
+        Ok(Response::Ok(Output::Tabs(list))) => list.windows.iter().flat_map(|w| &w.tabs).any(|t| {
+            t.name.as_deref() == Some(tab.as_str())
+                && t.running.as_deref().is_some_and(|r| r.contains(" follow session "))
+        }),
+        _ => false,
+    };
+    if following {
+        let _ = conn.request(&Envelope {
+            sentence: format!("ctx press ctrl-c in \"{tab}\""),
+            request: Request::Press { tab: TabRef::Name(tab.clone()), keys: vec!["ctrl-c".into()] },
+        });
+    }
 }
 
 /// A Bash call's line as Claude Code hands it to its shell wrapper: its own setup, then
@@ -331,19 +533,35 @@ pub fn claude_shell(line: &str) -> Out {
         std::fs::read_to_string(&note_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     let _ = std::fs::remove_file(&note_path);
     let background = note["background"].as_bool().unwrap_or(false);
+    let subagent = note["agent_id"].as_str().map(|id| {
+        (subagent_tabs(&tab_name(&session), note["agent_type"].as_str().unwrap_or("agent"), id), id.to_string())
+    });
     let timeout_ms = note["timeout_ms"]
         .as_u64()
         .or_else(|| std::env::var("BASH_DEFAULT_TIMEOUT_MS").ok().and_then(|t| t.parse().ok()).or(Some(120_000)));
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).ok();
-    let command = call.command.trim();
-    let Some((tab, folder)) = session_tab_folder(&tab_name(&session), cwd.clone(), background.then_some(command))
+    let (label, command) = split_ctx_shell(call.command.trim());
+    let command = if command.trim().is_empty() { ":" } else { command.trim() };
+    let place = Place {
+        label,
+        under: parent_tab_from_env(),
+        follow: subagent
+            .as_ref()
+            .and_then(|(_, id)| note["transcript"].as_str().and_then(|t| claude_subagent_transcript(t, id))),
+        subagent: subagent.map(|(tabs, _)| tabs),
+    };
+    let Some((tab, folder)) =
+        session_tab_folder(&tab_name(&session), cwd.clone(), background.then_some(command), &place)
     else {
         return exec_shell(call.shell, line);
     };
     // A background call is a task Claude follows: it runs in its own tab until the command ends, and
     // stopping the task stops the command. A foreground one stops waiting a little before Claude would.
     let timeout_ms = if background { None } else { timeout_ms };
-    let call_now = ShellCall { session: &session, command, cwd: cwd.as_deref(), background: false, timeout_ms };
+    // A `CTX_SHELL` terminal keeps its own folder, and Claude keeps its own.
+    let labelled = place.label.is_some();
+    let call_cwd = if labelled { None } else { cwd.as_deref() };
+    let call_now = ShellCall { session: &session, command, cwd: call_cwd, background: false, timeout_ms };
     let words = match ctx_mcp::shell_words(&sentence(&tab, &folder, &call_now)) {
         Ok(w) => w,
         Err(_) => return exec_shell(call.shell, line),
@@ -351,13 +569,18 @@ pub fn claude_shell(line: &str) -> Out {
     if background {
         use std::io::Write;
         let mut stdout = std::io::stdout();
-        let _ = writeln!(stdout, "(running in tab \"{tab}\"; ctx read \"{tab}\" shows its output so far)");
+        let label = tab.rsplit_once(" - ").map(|(_, l)| l).unwrap_or(&tab);
+        let _ = writeln!(
+            stdout,
+            "(running in tab \"{tab}\"; CTX_SHELL={} <command> runs there; ctx read \"{tab}\" shows its output so far)",
+            shell_quote(label)
+        );
         let _ = stdout.flush();
         stop_tab_on_signal(tab.clone());
     }
     let out = crate::exec::run(&words[1..], crate::exec::Caller::Mcp);
     // Claude keeps its own idea of the folder: the tab's, after a foreground call.
-    let now = if background { cwd } else { tab_folder(&tab).or(cwd) };
+    let now = if background || labelled { cwd } else { tab_folder(&tab).or(cwd) };
     if let Some(f) = now {
         let _ = std::fs::write(&call.cwd_file, f + "\n");
     }
@@ -424,7 +647,7 @@ pub fn sentence(tab: &str, tab_folder: &str, call: &ShellCall) -> String {
         }
         _ => call.command.to_string(),
     };
-    let mut sentence = format!("ctx run in {} {}", shell_quote(tab), shell_quote(&command));
+    let mut sentence = format!("{} run in {} {}", ctx_program(), shell_quote(tab), shell_quote(&command));
     if call.background {
         sentence.push_str(" without waiting");
     } else if let Some(ms) = call.timeout_ms.filter(|ms| *ms > 0) {
@@ -434,15 +657,75 @@ pub fn sentence(tab: &str, tab_folder: &str, call: &ShellCall) -> String {
 }
 
 /// The rewritten command for a call (making sure its tab exists), or `None` to leave it alone.
-fn route(prefix: &str, call: &ShellCall) -> Option<String> {
+/// `headless`: the session has no screen of its own (a harness another one spawned, such as pi's
+/// subagents): it gets a session tab showing its transcript, and its commands run in a shell tab
+/// under that.
+fn route(prefix: &str, call: &ShellCall, headless: bool) -> Option<String> {
     let command = call.command.trim();
     if command.is_empty() || is_ctx_sentence(command) {
         return None;
     }
+    let (label, command) = split_ctx_shell(command);
+    let command = if command.trim().is_empty() { ":" } else { command.trim() };
     let background = call.background.then_some(command);
-    let (tab, folder) =
-        session_tab_folder(&session_tab(prefix, call.session), call.cwd.map(str::to_string), background)?;
-    Some(sentence(&tab, &folder, &ShellCall { command, ..*call }))
+    let labelled = label.is_some();
+    let (parent, place) = plugin_place(prefix, call.session, headless, label);
+    let (tab, folder) = session_tab_folder(&parent, call.cwd.map(str::to_string), background, &place)?;
+    // A `CTX_SHELL` terminal keeps its own folder.
+    let cwd = if labelled { None } else { call.cwd };
+    Some(sentence(&tab, &folder, &ShellCall { command, cwd, ..*call }))
+}
+
+/// The session tab's name (empty for a headless session, whose tabs hang under its parent's) and
+/// where a plugin harness's calls go.
+fn plugin_place(prefix: &str, session: &str, headless: bool, label: Option<String>) -> (String, Place) {
+    let tab = session_tab(prefix, session);
+    let under = parent_tab_from_env();
+    if headless && under.is_some() {
+        let place = Place {
+            label,
+            under,
+            subagent: Some((tab.clone(), format!("{tab} shell"))),
+            follow: (!session.is_empty()).then(|| session.to_string()),
+        };
+        (String::new(), place)
+    } else {
+        (tab, Place { label, under, ..Default::default() })
+    }
+}
+
+/// A plugin harness's session starting (`{"event": "start"}`): its tabs, and the number of the tab
+/// its own children hang under (`parent_tab`); for a session the harness doesn't save, where to
+/// record it (`record_to`). Ending (`{"event": "end"}`): a headless session's transcript tab stops
+/// following.
+fn plugin_event(prefix: &str, harness: &str, input: &Value) -> Value {
+    let session = str_at(input, "session_id").unwrap_or("");
+    let headless = input.get("headless").and_then(Value::as_bool).unwrap_or(false);
+    let (parent, place) = plugin_place(prefix, session, headless, None);
+    if str_at(input, "event") == Some("end") {
+        if let Some((tab, _)) = &place.subagent
+            && let Ok(mut conn) = Connection::open(ClientKind::Hook)
+        {
+            let _ = conn.request(&Envelope {
+                sentence: format!("ctx press ctrl-c in \"{tab}\""),
+                request: Request::Press { tab: TabRef::Name(tab.clone()), keys: vec!["ctrl-c".into()] },
+            });
+        }
+        return json!({});
+    }
+    let mut reply = json!({});
+    if let Some((tab, _)) = session_tab_folder(&parent, str_at(input, "cwd").map(str::to_string), None, &place)
+        && let Ok(mut conn) = Connection::open(ClientKind::Hook)
+        && let Some(n) = session_number(&mut conn, &tab)
+    {
+        reply["parent_tab"] = json!(n);
+    }
+    if input.get("persisted").and_then(Value::as_bool) == Some(false) && !session.is_empty() {
+        let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let path = crate::client::paths().data.join("sessions").join(harness).join(format!("{safe}.jsonl"));
+        reply["record_to"] = json!(path.display().to_string());
+    }
+    reply
 }
 
 /// The tab prefix for an MCP client: the first word of its name, capitalized (`gemini-cli-mcp-client`
@@ -471,15 +754,21 @@ pub fn mcp(call: &ctx_mcp::Call, session: &str, folder: &str) -> Out {
             }
         }
     } else {
-        let Some((tab, _)) =
-            session_tab_folder(&session_tab(&client_prefix(call.client), session), Some(folder.to_string()), None)
-        else {
+        let (label, rest) = split_ctx_shell(command);
+        let place = Place { label, under: parent_tab_from_env(), ..Default::default() };
+        let Some((tab, _)) = session_tab_folder(
+            &session_tab(&client_prefix(call.client), session),
+            Some(folder.to_string()),
+            None,
+            &place,
+        ) else {
             let mut out = Out::default();
             out.err("ctx's server isn't reachable, so the command didn't run.");
             out.ctx_error = true;
             return out.code(1);
         };
         let secs = (call.timeout_ms / 1000).max(1);
+        let command = if rest.trim().is_empty() { ":" } else { rest.trim() };
         ["run", "in", &tab, command, "within", &secs.to_string(), "seconds"].map(str::to_string).to_vec()
     };
     crate::exec::run(&words, crate::exec::Caller::Mcp)
@@ -513,7 +802,7 @@ pub fn codex() -> Out {
         cwd: str_at(tool_input, "workdir").or_else(|| str_at(&input, "cwd")),
         ..Default::default()
     };
-    if let Some(command) = route("Codex", &call) {
+    if let Some(command) = route("Codex", &call, false) {
         out.line(
             json!({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -545,6 +834,7 @@ pub fn cursor() -> Out {
                     background: tool_input.get("is_background").and_then(Value::as_bool).unwrap_or(false),
                     timeout_ms: tool_input.get("timeout").and_then(Value::as_u64),
                 },
+                false,
             )
         });
     match routed {
@@ -566,6 +856,10 @@ pub fn cursor() -> Out {
 pub fn plugin(prefix: &str) -> Out {
     let mut out = Out::default();
     let input = stdin_json();
+    if input.get("event").is_some() {
+        out.line(plugin_event(prefix, &prefix.to_lowercase(), &input).to_string());
+        return out;
+    }
     let routed = str_at(&input, "command").and_then(|command| {
         route(
             prefix,
@@ -576,6 +870,7 @@ pub fn plugin(prefix: &str) -> Out {
                 background: input.get("background").and_then(Value::as_bool).unwrap_or(false),
                 timeout_ms: input.get("timeout_ms").and_then(Value::as_u64),
             },
+            input.get("headless").and_then(Value::as_bool).unwrap_or(false),
         )
     });
     match routed {
@@ -594,6 +889,7 @@ pub fn run(agent: &str) -> Option<Out> {
         "cursor" => cursor(),
         "pi" => plugin("Pi"),
         "opencode" => plugin("OpenCode"),
+        "ctx-harness" => plugin("Harness"),
         _ => return None,
     })
 }
@@ -614,15 +910,18 @@ fn antigravity_command(input: &Value) -> Option<&str> {
 /// Antigravity's sandbox whatever the call asks, and the sandbox only keeps `ctx` from reaching its
 /// server, so the call says so (`BypassSandbox`); the person's approval is the check.
 pub fn rewrite_antigravity(input: &Value, tab: &str, tab_folder: &str) -> Option<Value> {
-    let command = antigravity_command(input)?;
+    let (label, command) = split_ctx_shell(antigravity_command(input)?);
+    let command = if command.trim().is_empty() { ":" } else { command.trim() };
     let args = &input["toolCall"]["args"];
-    let command = match args.get("Cwd").and_then(Value::as_str) {
+    // A `CTX_SHELL` terminal keeps its own folder.
+    let cwd = args.get("Cwd").and_then(Value::as_str).filter(|_| label.is_none());
+    let command = match cwd {
         Some(cwd) if !cwd.is_empty() && cwd.trim_end_matches('/') != tab_folder.trim_end_matches('/') => {
             format!("cd {} && {command}", shell_quote(cwd))
         }
         _ => command.to_string(),
     };
-    let mut sentence = format!("ctx run in {} {}", shell_quote(tab), shell_quote(&command));
+    let mut sentence = format!("{} run in {} {}", ctx_program(), shell_quote(tab), shell_quote(&command));
     if args.get("Blocking").and_then(Value::as_bool) == Some(false) {
         sentence.push_str(" without waiting");
     }
@@ -656,7 +955,26 @@ pub fn antigravity() -> Out {
         return out;
     }
     let conversation = input.get("conversationId").and_then(Value::as_str).unwrap_or("");
-    let tab = antigravity_tab_name(conversation);
+    let (label, _) = split_ctx_shell(antigravity_command(&input).unwrap_or(""));
+    // A subagent's conversation names its parent in Antigravity's summaries.
+    let home = ctx_server::sys::home();
+    let parent = ctx_sessions::antigravity::summary(std::path::Path::new(&home), conversation)
+        .and_then(|s| s.parent.map(|p| (p, s.agent_name)));
+    let (tab, place) = match parent {
+        Some((parent, agent)) => {
+            let parent_tab = antigravity_tab_name(&parent);
+            let place = Place {
+                label,
+                under: parent_tab_from_env(),
+                subagent: Some(subagent_tabs(&parent_tab, agent.as_deref().unwrap_or("subagent"), conversation)),
+                follow: Some(conversation.to_string()),
+            };
+            (parent_tab, place)
+        }
+        None => {
+            (antigravity_tab_name(conversation), Place { label, under: parent_tab_from_env(), ..Default::default() })
+        }
+    };
     let folder = input["toolCall"]["args"]
         .get("Cwd")
         .or_else(|| input.get("workspacePaths").and_then(|w| w.get(0)))
@@ -666,7 +984,7 @@ pub fn antigravity() -> Out {
     let background =
         (args.get("Blocking").and_then(Value::as_bool) == Some(false)).then(|| antigravity_command(&input)).flatten();
     let overwrite =
-        session_tab_folder(&tab, folder, background).and_then(|(tab, f)| rewrite_antigravity(&input, &tab, &f));
+        session_tab_folder(&tab, folder, background, &place).and_then(|(tab, f)| rewrite_antigravity(&input, &tab, &f));
     match overwrite {
         Some(overwrite) => out.line(json!({ "decision": ASK, "overwrite": overwrite }).to_string()),
         None => out.line(json!({ "decision": ASK }).to_string()),
@@ -735,6 +1053,32 @@ mod tests {
         }
         assert_eq!(call_key("s", " ls "), call_key("s", "ls"));
         assert_ne!(call_key("s", "ls"), call_key("t", "ls"));
+    }
+
+    #[test]
+    fn ctx_shell_picks_a_labelled_terminal() {
+        assert_eq!(split_ctx_shell("CTX_SHELL=server npm run dev"), (Some("server".into()), "npm run dev"));
+        assert_eq!(split_ctx_shell("CTX_SHELL='npm run dev' curl x"), (Some("npm run dev".into()), "curl x"));
+        assert_eq!(split_ctx_shell("CTX_SHELL=2 ls"), (Some("2".into()), "ls"));
+        assert_eq!(split_ctx_shell("CTX_SHELL=db"), (Some("db".into()), ""));
+        assert_eq!(split_ctx_shell("CTX_SHELL=a/b:c ls"), (Some("a b c".into()), "ls"));
+        // Not a literal assignment at the start: left alone.
+        for not in ["echo CTX_SHELL=x", "CTX_SHELL=$X ls", "export CTX_SHELL=x", "CTX_SHELL= ls", "CTX_SHELLX=1 ls"] {
+            assert_eq!(split_ctx_shell(not), (None, not), "{not}");
+        }
+    }
+
+    #[test]
+    fn subagents_get_a_session_tab_and_a_shell_tab() {
+        assert_eq!(
+            subagent_tabs("Claude 4db0312f", "general-purpose", "ae963b67b03cfd118"),
+            ("Claude 4db0312f general-purpose ae963b".into(), "Claude 4db0312f general-purpose ae963b shell".into())
+        );
+        assert_eq!(subagent_tabs("Claude x", "plugin:review", "a1").0, "Claude x plugin review a1");
+        assert_eq!(
+            claude_subagent_transcript("/h/.claude/projects/-w/s1.jsonl", "a9").as_deref(),
+            Some("/h/.claude/projects/-w/s1/subagents/agent-a9.jsonl")
+        );
     }
 
     #[test]

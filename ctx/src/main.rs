@@ -11,6 +11,7 @@ mod hook;
 mod instructions;
 mod integrations;
 mod launchers;
+mod sessions;
 
 use std::io::Write;
 

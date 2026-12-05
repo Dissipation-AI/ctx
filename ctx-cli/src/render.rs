@@ -85,7 +85,15 @@ pub fn render(o: &Output, st: &Style) -> Printed {
                     None => p.line(format!("window {}", w.number)),
                 }
                 for t in &w.tabs {
-                    let mut s = format!("  {} at {}", tab_words(t.number, &t.name), st.folder(&t.folder));
+                    // Children are indented under their parent (the server keeps them after it).
+                    let mut depth = 0;
+                    let mut up = t.parent;
+                    while let Some(p) = up.filter(|_| depth < 16) {
+                        depth += 1;
+                        up = list.windows.iter().flat_map(|w| &w.tabs).find(|x| x.number == p).and_then(|x| x.parent);
+                    }
+                    let mut s =
+                        format!("  {}{} at {}", "  ".repeat(depth), tab_words(t.number, &t.name), st.folder(&t.folder));
                     match t.state.as_str() {
                         "busy" => match &t.running {
                             Some(r) => s.push_str(&format!(" — busy: {r}")),
@@ -404,6 +412,7 @@ mod tests {
                     remote_host: None,
                     remote_command: None,
                     remote_name: None,
+                    parent: None,
                 }],
             }],
             caller: None,

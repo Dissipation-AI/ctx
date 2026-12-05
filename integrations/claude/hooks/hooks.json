@@ -1,11 +1,17 @@
 {
-  "description": "Note each Bash call's options (background, timeout) for ctx's shell wrapper, which runs it in the session's own tab.",
+  "description": "Note each Bash call's options (background, timeout, subagent) for ctx's shell wrapper, which runs it in the session's own tab; give each subagent a tab showing its transcript.",
   "hooks": {
     "PreToolUse": [
       {
         "matcher": "Bash",
         "hooks": [{ "type": "command", "command": "ctx", "args": ["hook", "claude"], "timeout": 10 }]
       }
+    ],
+    "SubagentStart": [
+      { "hooks": [{ "type": "command", "command": "ctx", "args": ["hook", "claude"], "timeout": 10 }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "ctx", "args": ["hook", "claude"], "timeout": 10 }] }
     ]
   }
 }

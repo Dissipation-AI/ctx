@@ -63,6 +63,11 @@ pub enum Event {
         from: u64,
         from_name: Option<String>,
     },
+    /// Placed as a child of another tab (`open tab under`).
+    Under {
+        parent: u64,
+        parent_name: Option<String>,
+    },
 }
 
 impl Event {
@@ -78,6 +83,7 @@ impl Event {
             Event::ScreenCleared => "screen_cleared",
             Event::Closed => "closed",
             Event::Copied { .. } => "copied",
+            Event::Under { .. } => "under",
         }
     }
 
@@ -124,6 +130,13 @@ impl Event {
                     from_name.clone().map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
                 );
             }
+            Event::Under { parent, parent_name } => {
+                m.insert("parent".into(), (*parent).into());
+                m.insert(
+                    "parent_name".into(),
+                    parent_name.clone().map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+                );
+            }
             Event::ScreenCleared | Event::Closed => {}
         }
         serde_json::Value::Object(m).to_string()
@@ -160,6 +173,10 @@ impl Event {
                     "opened {} by {by} like tab {from}{name}: same folder, exported variables and history",
                     local_minutes(at_ms, tz)
                 )
+            }
+            Event::Under { parent, parent_name } => {
+                let name = parent_name.as_ref().map(|n| format!(" \"{n}\"")).unwrap_or_default();
+                format!("under tab {parent}{name}")
             }
         };
         format!("[{body}]")
