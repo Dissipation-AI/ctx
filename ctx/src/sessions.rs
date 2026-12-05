@@ -163,12 +163,30 @@ extern "C" fn on_stop(_: libc::c_int) {
 /// hasn't changed for 30 minutes. A session that isn't there yet (a subagent that just started) is
 /// waited for, up to a minute.
 fn follow(name: &str) -> Out {
-    use std::io::Write;
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGINT, on_stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_stop as *const () as libc::sighandler_t);
     }
+    // The hook stops a finished session's view with ctrl-c; don't echo it as `^C`.
+    let saved = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(0, &mut t) == 0).then(|| {
+            let old = t;
+            t.c_lflag &= !libc::ECHOCTL;
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+            old
+        })
+    };
+    let out = follow_found(name);
+    if let Some(t) = saved {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+    }
+    out
+}
+
+fn follow_found(name: &str) -> Out {
+    use std::io::Write;
     let started = Instant::now();
     let found = loop {
         match ctx_sessions::resolve(&roots(), name) {
