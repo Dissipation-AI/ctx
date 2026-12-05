@@ -56,6 +56,16 @@ pub fn is_ctx_sentence(command: &str) -> bool {
     !single && !double
 }
 
+/// This very ctx, for the commands a hook writes: an older `ctx` may come first on the PATH the
+/// command runs with, and it can't talk to this server. Plain `ctx` when this isn't a `ctx` binary
+/// (the unit tests).
+fn ctx_program() -> String {
+    match std::env::current_exe() {
+        Ok(p) if p.file_name().is_some_and(|n| n == "ctx") => shell_quote(&p.display().to_string()),
+        _ => "ctx".into(),
+    }
+}
+
 /// Where a call runs, besides its session: a terminal the agent named (`CTX_SHELL=<label>`), and
 /// for a subagent, its own tabs under the parent session's.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -254,9 +264,7 @@ pub fn session_tab_folder(
 
 /// Start `ctx follow session "<session>"` in tab `tab`, without waiting.
 fn follow_in(conn: &mut Connection, tab: &str, session: &str) {
-    // This very ctx, whichever is first on the tab's PATH.
-    let ctx = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "ctx".into());
-    let command = format!("{} follow session {}", shell_quote(&ctx), shell_quote(session));
+    let command = format!("{} follow session {}", ctx_program(), shell_quote(session));
     let _ = conn.request(&Envelope {
         sentence: format!("ctx run in \"{tab}\" {} without waiting", shell_quote(&command)),
         request: Request::Run {
@@ -639,7 +647,7 @@ pub fn sentence(tab: &str, tab_folder: &str, call: &ShellCall) -> String {
         }
         _ => call.command.to_string(),
     };
-    let mut sentence = format!("ctx run in {} {}", shell_quote(tab), shell_quote(&command));
+    let mut sentence = format!("{} run in {} {}", ctx_program(), shell_quote(tab), shell_quote(&command));
     if call.background {
         sentence.push_str(" without waiting");
     } else if let Some(ms) = call.timeout_ms.filter(|ms| *ms > 0) {
@@ -913,7 +921,7 @@ pub fn rewrite_antigravity(input: &Value, tab: &str, tab_folder: &str) -> Option
         }
         _ => command.to_string(),
     };
-    let mut sentence = format!("ctx run in {} {}", shell_quote(tab), shell_quote(&command));
+    let mut sentence = format!("{} run in {} {}", ctx_program(), shell_quote(tab), shell_quote(&command));
     if args.get("Blocking").and_then(Value::as_bool) == Some(false) {
         sentence.push_str(" without waiting");
     }

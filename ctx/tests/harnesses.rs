@@ -52,7 +52,7 @@ fn check(s: &Server, prefix: &str, reply: &str, sub: bool) {
     let side = format!("{session} - side");
     assert!(has(&side, &session), "{side} under {session}: {t:?}");
     let shown = |tab: &str, text: &str| s.ctx(&["read", "last", "command", "in", tab]).stdout.contains(text);
-    assert!(shown(&side, "side-hello"), "{side} ran it");
+    assert!(shown(&side, "side-hello"), "{side} ran it: {}\nreply: {reply}", s.ctx(&["read", "last", "30", "lines", "in", &side]).stdout);
     if sub {
         let tab = t
             .iter()
