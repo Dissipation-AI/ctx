@@ -255,6 +255,7 @@ pub fn find_all(roots: &Roots) -> Vec<Found> {
     all.extend(pi::find(&roots.home));
     all.extend(antigravity::find(&roots.home));
     all.extend(codex::find(&roots.home));
+    all.extend(native::find_flat(&roots.home.join(".ctx-harness/sessions"), "ctx-harness"));
     if let Some(d) = &roots.data {
         all.extend(native::find(&d.join("sessions")));
     }

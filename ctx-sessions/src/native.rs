@@ -20,6 +20,20 @@ pub fn find(root: &Path) -> Vec<Found> {
     out
 }
 
+/// Sessions written in this format straight into `dir` by one harness (ctx-harness's own).
+pub fn find_flat(dir: &Path, harness: &str) -> Vec<Found> {
+    let mut out = Vec::new();
+    for f in crate::files(dir, ".jsonl") {
+        let Some(id) = f.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        let Some((ms, bytes)) = crate::stat(&f) else { continue };
+        // A subagent names its parent in its header.
+        let parent =
+            first_line(&f).and_then(|l| Session::from_jsonl(&l)).and_then(|s| s.header.parent.map(|p| p.session));
+        out.push(Found { id, harness: harness.into(), path: f, modified_ms: ms, bytes, parent, native: true });
+    }
+    out
+}
+
 fn first_line(path: &Path) -> Option<String> {
     use std::io::BufRead;
     let f = std::fs::File::open(path).ok()?;
