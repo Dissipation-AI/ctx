@@ -495,7 +495,7 @@ impl Terminal for Ghostty {
 
     fn insert_event_line(&mut self, text: &str, json: &str, prompt_top: Option<u64>) -> Option<u64> {
         let (_, cy) = self.cursor();
-        let (_, rows) = self.size();
+        let (cols, rows) = self.size();
         let top = self.history_rows();
         // Active-screen row (0-based) that the event goes directly above.
         let anchor = match prompt_top {
@@ -503,17 +503,22 @@ impl Terminal for Ghostty {
             _ => cy,
         };
         let line = format!("\x1b[0;2m{text}\x1b[0m");
-        let bottom_free = cy + 1 < rows && self.active_row(rows - 1, false).trim().is_empty();
+        // Rows the line takes once it wraps (a tab reopened at a narrow width it last had): make
+        // room for all of them, or the cursor lands inside the line and the shell's first output
+        // (zsh's `%` mark) writes over its tail.
+        let n = (text.chars().count() as u16).div_ceil(cols.max(1)).clamp(1, rows.saturating_sub(1).max(1));
+        let bottom_free =
+            cy + n < rows && (rows - n..rows).all(|r| self.active_row(r, false).trim().is_empty());
         let (seq, event_row) = if bottom_free {
-            // Room below: insert a line at the anchor, pushing the prompt (and cursor) down.
-            (format!("\x1b7\x1b[{r};1H\x1b[L\x1b[2K{line}\x1b8\x1b[B", r = anchor + 1), anchor)
-        } else if anchor == 0 {
-            // Prompt at the top of a full screen: nothing above to keep; insert anyway.
-            (format!("\x1b7\x1b[1;1H\x1b[L\x1b[2K{line}\x1b8\x1b[B"), 0)
+            // Room below: insert lines at the anchor, pushing the prompt (and cursor) down.
+            (format!("\x1b7\x1b[{r};1H\x1b[{n}L\x1b[2K{line}\x1b8\x1b[{n}B", r = anchor + 1), anchor)
+        } else if anchor < n {
+            // Prompt near the top of a full screen: too little above it to keep; insert anyway.
+            (format!("\x1b7\x1b[1;1H\x1b[{n}L\x1b[2K{line}\x1b8\x1b[{n}B"), 0)
         } else {
-            // Screen full: scroll everything up one row (the top row goes to scrollback), then
-            // insert a line just above the prompt, which brings the prompt back to its row.
-            (format!("\x1b7\x1b[{rows};1H\n\x1b[{r};1H\x1b[L\x1b[2K{line}\x1b8", r = anchor), anchor - 1)
+            // Screen full: scroll everything up n rows (the top rows go to scrollback), then
+            // insert lines just above the prompt, which brings the prompt back to its row.
+            (format!("\x1b7\x1b[{rows};1H{nl}\x1b[{r};1H\x1b[{n}L\x1b[2K{line}\x1b8", nl = "\n".repeat(n as usize), r = anchor - n + 1), anchor - n)
         };
         self.t.vt_write(seq.as_bytes());
         let _ = self.t.events().count();
@@ -522,7 +527,7 @@ impl Terminal for Ghostty {
         if let Ok(p) = self.t.track_grid_ref(Point::Screen(PointCoordinate { x: 0, y: event_row as u32 })) {
             self.event_pins.push((p, json.to_string()));
         }
-        prompt_top.map(|_| event_row + 1)
+        prompt_top.map(|_| event_row + n as u64)
     }
 
     fn encode_key(&mut self, key_name: &str) -> Option<Vec<u8>> {
@@ -773,6 +778,27 @@ mod tests {
         let row = t.row(0, true);
         assert!(row.contains("\x1b[") && row.contains("red"), "{row:?}");
         assert_eq!(t.row(0, false), "red plain");
+    }
+
+    #[test]
+    fn a_wrapped_event_line_keeps_the_cursor_below_it() {
+        // A tab reopened at a narrow width it last had: the banner wraps. What the shell prints
+        // next (zsh's `%` mark, then its prompt) must not land inside it, and once the tab is
+        // wider the banner reads whole.
+        let banner = "[reopened 2026-12-05 20:26 \u{b7} last active 20:25 \u{b7} server restart]";
+        for (rows, above) in [(10u16, 2usize), (5, 6)] {
+            let mut t = Ghostty::new(20, rows);
+            for i in 0..above {
+                t.write(format!("out {i}\r\n").as_bytes());
+            }
+            t.insert_event_line(banner, "{}", None);
+            assert_eq!(t.cursor().0, 0);
+            t.write(b"%");
+            t.resize(120, rows);
+            let text = t.screen(false).join("\n");
+            assert!(text.contains(banner), "{text:?}");
+            assert!(!text.contains("%]") && text.lines().any(|l| l.trim_end() == "%"), "{text:?}");
+        }
     }
 
     #[test]
