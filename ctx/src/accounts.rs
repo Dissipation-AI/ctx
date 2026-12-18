@@ -343,6 +343,9 @@ fn grant(allow: bool, to: &Grantee, write: bool, on: &Target) -> Lines {
         Target::Path(p) => PathBuf::from(p),
         Target::Agent(b) => PathBuf::from(agent(b)?.home),
     };
+    // Links resolved here, as you see them: from now on (and in the helper, which follows no
+    // link) the path names the real file.
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
     let what = match on {
         Target::Path(p) => p.clone(),
         Target::Agent(b) => format!("the agent \"{b}\"'s home ({})", path.display()),
