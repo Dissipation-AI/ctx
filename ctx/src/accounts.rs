@@ -232,7 +232,7 @@ fn unlink_in_agents(name: &str, home: &str) {
     }
 }
 
-fn pass_through(path: &Path, who: Who) {
+fn pass_through(path: &Path, who: Who) -> std::io::Result<()> {
     ctx_accounts::shared::pass_through(path, who)
 }
 
@@ -410,11 +410,15 @@ fn grant(allow: bool, to: &Grantee, write: bool, on: &Target) -> Lines {
         if show && started.elapsed().as_secs() >= 1 {
             eprint!("\r\x1b[K");
         }
-        left = done.not_owned.len();
-        // Files inside that agents wrote: the helper updates those, for the person only.
-        if left > 0 && !running_as_agent() && as_helper(&path).is_ok() {
-            left = 0;
+        // Files inside that agents wrote: the helper updates those, for the person only. What's
+        // left is what still doesn't say what was asked (the helper leaves other people's files,
+        // and files with other links, alone).
+        if !done.not_owned.is_empty() && !running_as_agent() {
+            let _ = as_helper(&path);
         }
+        // (Read-only is read where the OS has no separate "deny write".)
+        let plain = |a: Option<Access>| a.map(|a| if a == Access::ReadOnly { Access::Read } else { a });
+        left = done.not_owned.iter().filter(|p| plain(acl::access_of(p, who).ok().flatten()) != plain(access)).count();
     } else if owner_is_agent && !running_as_agent() {
         // An agent's own files: you have full access to them, and the helper changes them for you.
         as_helper(&path)?;
@@ -426,7 +430,12 @@ fn grant(allow: bool, to: &Grantee, write: bool, on: &Target) -> Lines {
         ));
     }
     if allow {
-        pass_through(&path, who);
+        pass_through(&path, who).map_err(|e| {
+            format!(
+                "{} was shared, but ctx couldn't open the way to it through every folder above, so {whom} may not reach it yet: {e}",
+                path.display()
+            )
+        })?;
     } else if !write && meta.uid() == mine {
         // Its way here may still be open (a folder it passes through toward something else), and
         // the file's own mode may let anyone read it: close it outright.

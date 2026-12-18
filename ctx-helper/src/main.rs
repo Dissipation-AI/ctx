@@ -157,12 +157,21 @@ fn become_and_exec(req: &SpawnRequest, a: &Account, tty: RawFd) -> String {
         }
         // Limits, set right after the switch: an account may lower its own hard limits but
         // never raise them again, so these hold.
+        // A limit that can't be set stops the start, unless the one in place is already as tight.
         if req.limits.processes > 0 {
-            let l = libc::rlimit { rlim_cur: req.limits.processes as _, rlim_max: req.limits.processes as _ };
-            libc::setrlimit(libc::RLIMIT_NPROC, &l);
+            let want = req.limits.processes as libc::rlim_t;
+            let l = libc::rlimit { rlim_cur: want, rlim_max: want };
+            let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &l) != 0
+                && !(libc::getrlimit(libc::RLIMIT_NPROC, &mut now) == 0 && now.rlim_max <= want)
+            {
+                return format!("couldn't limit {} to {want} processes", a.name.to_string_lossy());
+            }
         }
         if req.limits.low_priority {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            if libc::setpriority(libc::PRIO_PROCESS, 0, 10) != 0 {
+                return "couldn't lower the program's priority".into();
+            }
             #[cfg(target_os = "macos")]
             // IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE.
             setiopolicy_np(0, 0, 3);
@@ -514,14 +523,15 @@ fn to_trash(path: &Path, name: &str, owner: libc::uid_t, gone: Option<libc::uid_
             let _ = n.chown(owner, you.gid);
         }
     };
-    if let Ok(top) = acl::Node::open(&to) {
-        take(&top);
-        top.walk(&mut |e| {
-            if let acl::Entry::Node(n) = e {
-                take(n);
-            }
-        });
-    }
+    let top =
+        acl::Node::open(&to).map_err(|e| format!("{} is in the Trash, but still the agent's: {e}", to.display()))?;
+    take(&top);
+    top.walk(&mut |e| {
+        if let acl::Entry::Node(n) = e {
+            take(n);
+        }
+    })
+    .map_err(|e| format!("{} is in the Trash, but not all of it is yours yet: {e}", to.display()))?;
     Ok(to)
 }
 
@@ -580,24 +590,35 @@ fn set_locked(name: &str, locked: bool, owner: libc::uid_t) -> Result<String, St
     if !locked {
         return Ok(format!("\"{name}\" is unlocked: its tabs and programs may start again."));
     }
-    stop_everything_of(&a);
-    if runs_anything(a.uid) {
-        let pids: Vec<String> = accounts::processes_of(a.uid).iter().map(|p| p.to_string()).collect();
-        let ps = std::process::Command::new("ps")
-            .args(["-o", "pid=,stat=,command=", "-p", &pids.join(",")])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+    if let Some(ps) = still_running(&a) {
         return Err(format!("\"{name}\" is locked, but some of its processes are still running:\n{ps}"));
     }
     Ok(format!("\"{name}\" is locked: nothing of it runs, and nothing can start as it until it's unlocked."))
 }
 
+/// Stop everything `a` runs; `ps` lines for what's still running after that, if anything.
+fn still_running(a: &accounts::Account) -> Option<String> {
+    stop_everything_of(a);
+    let pids: Vec<String> = accounts::processes_of(a.uid).iter().map(|p| p.to_string()).collect();
+    if pids.is_empty() {
+        return None;
+    }
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "pid=,stat=,command=", "-p", &pids.join(",")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    Some(if ps.is_empty() { format!("processes {}", pids.join(", ")) } else { ps })
+}
+
 fn remove_account(name: &str, trash_home: bool, owner: libc::uid_t) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
     let a = agent(name, owner)?;
-    // Its programs stop first (Linux won't delete an account that still runs any).
-    stop_everything_of(&a);
+    // Its programs stop first: Linux won't delete an account that still runs any, and on
+    // macOS a program left running could still change the home while it moves to the Trash.
+    if let Some(ps) = still_running(&a) {
+        return Err(format!("\"{name}\" wasn't removed: some of its processes are still running:\n{ps}"));
+    }
     let home = PathBuf::from(&a.home);
     // Only the home ctx made for it, where every home is.
     let trash =
@@ -625,9 +646,14 @@ fn share(path: &Path, entry: EntryFor, grant: Option<Grant>, owner: libc::uid_t)
         std::io::ErrorKind::NotFound => format!("There's no {}.", path.display()),
         _ => format!("ctx won't share {}: {e}.", path.display()),
     })?;
-    let agents: Vec<u32> = accounts::agents().iter().map(|a| a.uid).collect();
+    // The same accounts `agent` accepts: never root, you, or an administrator.
+    let agents: Vec<u32> = accounts::agents()
+        .iter()
+        .filter(|a| a.uid != 0 && a.uid != owner && !accounts::is_admin(&a.name))
+        .map(|a| a.uid)
+        .collect();
     // Yours, or an agent's (you have full access to every agent's home): never anyone else's.
-    let ours = |n: &acl::Node| n.uid() == owner || agents.contains(&n.uid());
+    let ours = |n: &acl::Node| n.uid() != 0 && (n.uid() == owner || agents.contains(&n.uid()));
     if !ours(&top) {
         return Err(format!("{} isn't yours or an agent's, so ctx won't share it.", path.display()));
     }
@@ -651,10 +677,18 @@ fn share(path: &Path, entry: EntryFor, grant: Option<Grant>, owner: libc::uid_t)
     } else {
         skipped += 1;
     }
-    top.walk(&mut |e| match e {
-        acl::Entry::Node(n) if one(n, true) => changed += 1,
-        _ => skipped += 1,
-    });
+    // Folders that aren't yours or an agent's are left whole: root could open them, you couldn't.
+    top.walk_where(&mut |e| match e {
+        acl::Entry::Node(n) if one(n, true) => {
+            changed += 1;
+            true
+        }
+        _ => {
+            skipped += 1;
+            false
+        }
+    })
+    .map_err(|e| format!("ctx stopped partway through {} ({changed} changed): {e}.", path.display()))?;
     Ok(format!("{changed} changed, {skipped} left alone (not yours or an agent's, links, or files with other links)."))
 }
 

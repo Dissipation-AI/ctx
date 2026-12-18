@@ -394,7 +394,7 @@ pub fn set_locked(name: &str, locked: bool) -> Result<(), String> {
     }
     if cfg!(target_os = "macos") {
         let user = format!("/Users/{name}");
-        let disabled = is_locked(name) == Some(true);
+        let disabled = is_locked(name).ok_or_else(|| format!("Couldn't read whether \"{name}\" is locked."))?;
         if locked && !disabled {
             run("dscl", &[".", "-append", &user, "AuthenticationAuthority", DISABLED])?;
         } else if !locked && disabled {
@@ -403,7 +403,8 @@ pub fn set_locked(name: &str, locked: bool) -> Result<(), String> {
     } else {
         run("usermod", &["--expiredate", if locked { "1" } else { "" }, name])?;
     }
-    appeared(|| (is_locked(name) != Some(!locked)).then_some(()))
+    // Only a definite answer counts: "can't tell" is no proof the change took.
+    appeared(|| (is_locked(name) == Some(locked)).then_some(()))
         .ok_or_else(|| format!("\"{name}\" was {} but doesn't show it yet", if locked { "locked" } else { "unlocked" }))
 }
 
@@ -437,7 +438,9 @@ pub fn is_locked(name: &str) -> Option<bool> {
         };
         let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() / 86_400;
         // -1: never expires. shadow(5): an expiry date is the day the account stops working.
-        Some(expire >= 1 && (expire as u64) <= today)
+        // 0 is ambiguous there, but pam_unix (what logins and su go through) treats it as
+        // expired, so it counts as locked.
+        Some(expire >= 0 && (expire as u64) <= today)
     }
 }
 
@@ -447,16 +450,36 @@ pub fn is_locked(name: &str) -> Option<bool> {
 pub fn processes_of(uid: u32) -> Vec<i32> {
     #[cfg(target_os = "macos")]
     {
-        // libproc.h: PROC_UID_ONLY (effective) and PROC_RUID_ONLY (real).
-        let mut out: Vec<i32> = Vec::new();
-        for kind in [4u32, 5] {
-            let mut buf = vec![0i32; 4096];
+        // libproc.h: PROC_ALL_PIDS, PROC_UID_ONLY (effective), PROC_RUID_ONLY (real). The saved
+        // id has no filter of its own: every process's BSD info has it.
+        fn list(kind: u32, arg: u32) -> Vec<i32> {
+            // SAFETY: a null buffer asks for the size needed, in bytes.
+            let need = unsafe { libc::proc_listpids(kind, arg, std::ptr::null_mut(), 0) };
+            if need <= 0 {
+                return Vec::new();
+            }
+            // Room for processes started since.
+            let mut buf = vec![0i32; need as usize / size_of::<i32>() + 256];
             // SAFETY: a buffer of the size given, in bytes.
             let n = unsafe {
-                libc::proc_listpids(kind, uid, buf.as_mut_ptr().cast(), (buf.len() * size_of::<i32>()) as libc::c_int)
+                libc::proc_listpids(kind, arg, buf.as_mut_ptr().cast(), (buf.len() * size_of::<i32>()) as libc::c_int)
             };
-            if n > 0 {
-                out.extend(buf[..n as usize / size_of::<i32>()].iter().filter(|p| **p > 0));
+            buf.truncate(n.max(0) as usize / size_of::<i32>());
+            buf.retain(|p| *p > 0);
+            buf
+        }
+        let mut out: Vec<i32> = list(4, uid);
+        out.extend(list(5, uid));
+        for pid in list(1, 0) {
+            // SAFETY: a zeroed struct of the size given.
+            let saved = unsafe {
+                let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+                let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+                (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size)
+                    .then_some(info.pbi_svuid)
+            };
+            if saved == Some(uid) {
+                out.push(pid);
             }
         }
         out.sort_unstable();

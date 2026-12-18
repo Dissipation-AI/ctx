@@ -93,6 +93,11 @@ fn is_file_st(st: &libc::stat) -> bool {
     mode_type(st) == libc::S_IFREG as u32
 }
 
+#[allow(clippy::unnecessary_cast)] // mode_t is u16 on macOS, u32 on Linux.
+fn is_link_st(st: &libc::stat) -> bool {
+    mode_type(st) == libc::S_IFLNK as u32
+}
+
 fn fstat(fd: RawFd) -> io::Result<libc::stat> {
     // SAFETY: a zeroed stat buffer filled by fstat.
     unsafe {
@@ -101,6 +106,102 @@ fn fstat(fd: RawFd) -> io::Result<libc::stat> {
             return Err(io::Error::last_os_error());
         }
         Ok(st)
+    }
+}
+
+/// Whether only root may add, remove or rename entries in the folder `st`: root's, and not
+/// writable by anyone else, or sticky (where nobody else may remove or replace root's entries).
+#[allow(clippy::unnecessary_cast)]
+fn only_root_changes(st: &libc::stat) -> bool {
+    st.st_uid == 0 && (st.st_mode as u32 & 0o022 == 0 || st.st_mode as u32 & libc::S_ISVTX as u32 != 0)
+}
+
+/// Open `path` from `/` one name at a time, each relative to the folder before it. A link is
+/// followed only if nobody but root could have made it or could change it: owned by root, in a
+/// folder [`only_root_changes`] (macOS's `/tmp` → `private/tmp`, Debian's `/bin` → `usr/bin`).
+/// Any other link is ELOOP. Only folders, and a file or folder at the end, are ever opened (on
+/// macOS, opening a device can have effects of its own).
+fn open_strict(path: &Path) -> io::Result<OwnedFd> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    let mut cur = imp::open_at(None, c"/")?;
+    let mut cur_st = fstat(cur.as_raw_fd())?;
+    let mut todo: VecDeque<OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut links = 0;
+    while let Some(name) = todo.pop_front() {
+        let c = cstr(&name)?;
+        let last = todo.is_empty();
+        // SAFETY: a zeroed stat buffer; a name relative to a live folder descriptor.
+        let st = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstatat(cur.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            st
+        };
+        if is_link_st(&st) {
+            links += 1;
+            if links > 40 || st.st_uid != 0 || !only_root_changes(&cur_st) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+            // SAFETY: a buffer of the length given; nobody but root can change the link.
+            let n = unsafe { libc::readlinkat(cur.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            buf.truncate(n as usize);
+            let target = Path::new(OsStr::from_bytes(&buf));
+            if target.is_absolute() {
+                cur = imp::open_at(None, c"/")?;
+                cur_st = fstat(cur.as_raw_fd())?;
+            }
+            for comp in target.components().rev() {
+                match comp {
+                    Component::Normal(n) => todo.push_front(n.to_os_string()),
+                    Component::ParentDir => todo.push_front("..".into()),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if !(is_dir_st(&st) || (last && is_file_st(&st))) {
+            return Err(io::Error::from_raw_os_error(if last { libc::EINVAL } else { libc::ENOTDIR }));
+        }
+        let next = imp::open_at(Some(cur.as_raw_fd()), &c)?;
+        let next_st = fstat(next.as_raw_fd())?;
+        // Swapped for something else since the check: refuse rather than guess.
+        if mode_type(&next_st) != mode_type(&st) {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        cur = next;
+        cur_st = next_st;
+    }
+    Ok(cur)
+}
+
+/// Errors that say the process, not the file, is the problem.
+fn out_of_resources(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM))
+}
+
+fn set_errno(v: i32) {
+    // SAFETY: this thread's errno.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            *libc::__error() = v;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            *libc::__errno_location() = v;
+        }
     }
 }
 
@@ -118,11 +219,14 @@ impl Node {
                 format!("{} isn't a plain absolute path", path.display()),
             ));
         }
-        let fd = imp::open_strict(path).map_err(|e| {
+        let fd = open_strict(path).map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
                 io::Error::new(
                     e.kind(),
-                    format!("{} has a link in its path, and ctx doesn't follow links", path.display()),
+                    format!(
+                        "{} has a link in its path that an account other than root could change, and ctx doesn't follow those",
+                        path.display()
+                    ),
                 )
             } else {
                 e
@@ -162,21 +266,25 @@ impl Node {
     }
 
     /// `name` inside this folder, opened relative to its descriptor without following a link.
-    fn child(&self, name: &CStr) -> Entry {
+    /// Anything that can't be opened is skipped, unless the process is out of descriptors or
+    /// memory: that stops the walk rather than leave the rest unchanged without a word.
+    fn child(&self, name: &CStr) -> io::Result<Entry> {
         let path = self.path.join(OsStr::from_bytes(name.to_bytes()));
         match imp::open_child(self.fd.as_raw_fd(), name) {
             Ok(Some(fd)) => match fstat(fd.as_raw_fd()) {
-                Ok(st) if is_dir_st(&st) || is_file_st(&st) => Entry::Node(Node { path, fd, st }),
-                _ => Entry::Skipped(path),
+                Ok(st) if is_dir_st(&st) || is_file_st(&st) => Ok(Entry::Node(Node { path, fd, st })),
+                _ => Ok(Entry::Skipped(path)),
             },
-            _ => Entry::Skipped(path),
+            Err(e) if out_of_resources(&e) => Err(e),
+            _ => Ok(Entry::Skipped(path)),
         }
     }
 
-    /// The names in this folder (without `.` and `..`). Unreadable: none.
-    fn names(&self) -> Vec<CString> {
+    /// The names in this folder (without `.` and `..`). A folder this process may not read has
+    /// none; a listing cut short is an error.
+    fn names(&self) -> io::Result<Vec<CString>> {
         if !self.is_dir() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out = Vec::new();
         // SAFETY: a new descriptor for reading the folder, handed to fdopendir, which owns it
@@ -185,47 +293,69 @@ impl Node {
             let d =
                 libc::openat(self.fd.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
             if d < 0 {
-                return out;
+                let e = io::Error::last_os_error();
+                return if out_of_resources(&e) { Err(e) } else { Ok(out) };
             }
             let dir = libc::fdopendir(d);
             if dir.is_null() {
+                let e = io::Error::last_os_error();
                 libc::close(d);
-                return out;
+                return Err(e);
             }
             loop {
+                set_errno(0);
                 let e = libc::readdir(dir);
                 if e.is_null() {
-                    break;
+                    let err = io::Error::last_os_error();
+                    libc::closedir(dir);
+                    return if err.raw_os_error().unwrap_or(0) == 0 { Ok(out) } else { Err(err) };
                 }
                 let name = CStr::from_ptr((*e).d_name.as_ptr());
                 if name != c"." && name != c".." {
                     out.push(name.to_owned());
                 }
             }
-            libc::closedir(dir);
         }
-        out
     }
 
     /// Each thing directly inside this folder, one at a time.
-    pub fn each_child(&self, f: &mut dyn FnMut(Entry)) {
-        for name in self.names() {
-            f(self.child(&name));
+    pub fn each_child(&self, f: &mut dyn FnMut(Entry)) -> io::Result<()> {
+        for name in self.names()? {
+            f(self.child(&name)?);
         }
+        Ok(())
     }
 
     /// Everything inside this folder (not the folder itself), depth first: `f` sees each entry,
     /// then the walk goes into it if it's a folder. Links are reported, never followed.
-    pub fn walk(&self, f: &mut dyn FnMut(&Entry)) {
-        for name in self.names() {
-            let e = self.child(&name);
-            f(&e);
-            if let Entry::Node(n) = &e
+    pub fn walk(&self, f: &mut dyn FnMut(&Entry)) -> io::Result<()> {
+        self.walk_where(&mut |e| {
+            f(e);
+            true
+        })
+    }
+
+    /// [`walk`](Node::walk), going into a folder only when `f` returns true for it. One
+    /// descriptor stays open per level, and the walk runs on a list of its own rather than the
+    /// call stack, so a deep tree can't overflow it: at worst the process runs out of
+    /// descriptors, and the walk stops with that error.
+    pub fn walk_where(&self, f: &mut dyn FnMut(&Entry) -> bool) -> io::Result<()> {
+        let mut levels: Vec<(Option<Node>, std::vec::IntoIter<CString>)> = vec![(None, self.names()?.into_iter())];
+        while let Some((dir, names)) = levels.last_mut() {
+            let Some(name) = names.next() else {
+                levels.pop();
+                continue;
+            };
+            let e = dir.as_ref().unwrap_or(self).child(&name)?;
+            if f(&e)
+                && let Entry::Node(n) = e
                 && n.is_dir()
             {
-                n.walk(f);
+                let inside = n.names()?.into_iter();
+                levels.push((Some(n), inside));
             }
         }
+        Ok(())
     }
 
     /// Set `who`'s access on this file or folder alone (not what's inside). `None` removes
@@ -324,7 +454,10 @@ pub fn apply_node(top: &Node, who: Who, access: Option<Access>, seen: &mut dyn F
         }
         n += 1;
         seen(n);
-    });
+    })
+    .map_err(|e| {
+        io::Error::new(e.kind(), format!("stopped after {n} files and folders in {}: {e}", top.path().display()))
+    })?;
     Ok(done)
 }
 
@@ -362,6 +495,7 @@ pub fn pass_only_node(folder: &Node, toward: &OsStr, who: Who, spare: &dyn Fn(Wh
         if n.path().file_name() == Some(toward) || n.uid() != mine {
             return;
         }
+        // An access list that can't be read gets "nothing" too: closed rather than open.
         let named = n.named().unwrap_or_default();
         if named.iter().any(|w| *w == who || spare(*w)) {
             return;
@@ -369,7 +503,7 @@ pub fn pass_only_node(folder: &Node, toward: &OsStr, who: Who, spare: &dyn Fn(Wh
         if let Err(e) = n.set(who, Some(Access::Nothing), false) {
             first_err.get_or_insert(e);
         }
-    });
+    })?;
     first_err.map_or(Ok(()), Err)
 }
 
@@ -394,7 +528,6 @@ mod imp {
     use std::ffi::CStr;
     use std::io;
     use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-    use std::path::Path;
 
     type AclT = *mut libc::c_void;
     type EntryT = *mut libc::c_void;
@@ -480,10 +613,11 @@ mod imp {
     /// devices, enough for `fstat`, `openat` and the `acl_*_fd_np` calls.
     const OPEN_FLAGS: libc::c_int = libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
-    pub fn open_strict(path: &Path) -> io::Result<OwnedFd> {
-        let p = super::cstr(path.as_os_str())?;
-        // SAFETY: a valid path; O_NOFOLLOW_ANY refuses a link anywhere in it.
-        let fd = unsafe { libc::open(p.as_ptr(), (OPEN_FLAGS & !libc::O_NOFOLLOW) | libc::O_NOFOLLOW_ANY) };
+    /// `name` in the folder `dir` (`None`: from the current folder, for "/"), never following a
+    /// link.
+    pub fn open_at(dir: Option<RawFd>, name: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: a name relative to a live folder descriptor, or AT_FDCWD.
+        let fd = unsafe { libc::openat(dir.unwrap_or(libc::AT_FDCWD), name.as_ptr(), OPEN_FLAGS) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -523,6 +657,10 @@ mod imp {
     }
 
     pub fn become_owner(uid: u32, gid: u32) -> io::Result<()> {
+        // These values mean "the process's own identity" (root's) to pthread_setugid_np.
+        if uid == KAUTH_UID_NONE || gid == KAUTH_GID_NONE {
+            return Err(io::Error::other(format!("ctx won't act as uid {uid} / gid {gid}")));
+        }
         // SAFETY: sets this thread's own identity; the process keeps root's.
         if unsafe { pthread_setugid_np(uid, gid) } != 0 {
             return Err(io::Error::last_os_error());
@@ -535,8 +673,8 @@ mod imp {
         if unsafe { pthread_setugid_np(KAUTH_UID_NONE, KAUTH_GID_NONE) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: geteuid now reports the thread's identity again.
-        if unsafe { libc::geteuid() } != 0 {
+        // SAFETY: geteuid/getegid now report the thread's identity again.
+        if unsafe { libc::geteuid() != 0 || libc::getegid() != 0 } {
             return Err(io::Error::other("still not root"));
         }
         Ok(())
@@ -811,13 +949,15 @@ mod imp {
     //! `system.posix_acl_default` attributes (the format the kernel documents in
     //! `include/uapi/linux/posix_acl_xattr.h`, the same one `setfacl` writes), through
     //! `/proc/self/fd/<n>` of an `O_PATH` descriptor so the call reaches exactly the file opened.
-    //! Like `setfacl`, a change recalculates the mask, and a folder's first passed-on entry
-    //! starts its default list from the folder's own owner, group and other entries.
+    //! A folder's first passed-on entry starts its default list from the folder's own owner,
+    //! group and other entries, as `setfacl` does. Unlike `setfacl`, a change never widens
+    //! anyone else's access: before the mask is recalculated, each entry it limited is cut to
+    //! what the mask let through (a file made `0600` in a shared folder keeps its inherited
+    //! entries at nothing when someone else is added).
     use super::{Access, Who};
     use std::ffi::{CStr, CString};
     use std::io;
     use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-    use std::path::{Component, Path};
 
     const ACCESS: &CStr = c"system.posix_acl_access";
     const DEFAULT: &CStr = c"system.posix_acl_default";
@@ -840,33 +980,22 @@ mod imp {
         id: u32,
     }
 
-    pub fn open_strict(path: &Path) -> io::Result<OwnedFd> {
-        // From the root folder down, one name at a time, never following a link.
-        // SAFETY: opening "/" as a path-only descriptor.
-        let mut cur = unsafe { libc::open(c"/".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-        if cur < 0 {
+    /// `name` in the folder `dir` (`None`: from the current folder, for "/"): a path-only
+    /// descriptor, never following a link (a link is opened as itself).
+    pub fn open_at(dir: Option<RawFd>, name: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: a name relative to a live folder descriptor, or AT_FDCWD.
+        let fd = unsafe {
+            libc::openat(
+                dir.unwrap_or(libc::AT_FDCWD),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: a descriptor we just opened.
-        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(cur) };
-        for c in path.components() {
-            let Component::Normal(name) = c else { continue };
-            let name = super::cstr(name)?;
-            // SAFETY: a name relative to a live descriptor.
-            let next = unsafe { libc::openat(cur, name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-            if next < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: a descriptor we just opened.
-            let next_fd = unsafe { OwnedFd::from_raw_fd(next) };
-            let st = super::fstat(next)?;
-            if super::mode_type(&st) == libc::S_IFLNK {
-                return Err(io::Error::from_raw_os_error(libc::ELOOP));
-            }
-            cur = next;
-            cur_fd = next_fd;
-        }
-        Ok(cur_fd)
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     pub fn open_child(dir: RawFd, name: &CStr) -> io::Result<Option<OwnedFd>> {
@@ -890,10 +1019,17 @@ mod imp {
     }
 
     /// Change only the identity file-system checks use. Leaving root's (uid 0) drops root's
-    /// file capabilities (CAP_FOWNER, CAP_DAC_OVERRIDE…) until it returns (capabilities(7)).
-    pub fn become_owner(uid: u32, _gid: u32) -> io::Result<()> {
-        // SAFETY: setfsuid; -1 is never valid, so it only reports the current value.
+    /// file capabilities (CAP_FOWNER, CAP_DAC_OVERRIDE, CAP_FSETID…) until it returns
+    /// (capabilities(7)). The file's group comes along: without CAP_FSETID, writing an access
+    /// list clears a folder's setgid bit unless the writer is in the folder's group
+    /// (`posix_acl_update_mode`), and spaces depend on that bit.
+    pub fn become_owner(uid: u32, gid: u32) -> io::Result<()> {
+        // SAFETY: setfsgid/setfsuid; -1 is never valid, so it only reports the current value.
         unsafe {
+            libc::setfsgid(gid);
+            if libc::setfsgid(u32::MAX) as u32 != gid {
+                return Err(io::Error::other(format!("couldn't act as gid {gid}")));
+            }
             libc::setfsuid(uid);
             if libc::setfsuid(u32::MAX) as u32 != uid {
                 return Err(io::Error::other(format!("couldn't act as uid {uid}")));
@@ -906,7 +1042,8 @@ mod imp {
         // SAFETY: as above.
         unsafe {
             libc::setfsuid(0);
-            if libc::setfsuid(u32::MAX) != 0 {
+            libc::setfsgid(0);
+            if libc::setfsuid(u32::MAX) != 0 || libc::setfsgid(u32::MAX) != 0 {
                 return Err(io::Error::other("still not root"));
             }
         }
@@ -958,10 +1095,30 @@ mod imp {
         e.tag == USER || e.tag == GROUP
     }
 
-    /// Put the list in the kernel's order, with a mask that's the union of the group class
-    /// (as `setfacl` recalculates it), then write it.
+    /// The list as the kernel enforces it: each entry the mask governs (named entries and the
+    /// owning group) cut to what the mask lets through, and the mask itself dropped. Writing
+    /// this back with a recalculated mask changes nobody's access.
+    fn effective(mut es: Vec<Ent>) -> Vec<Ent> {
+        if let Some(mask) = es.iter().find(|e| e.tag == MASK).map(|e| e.perm) {
+            es.retain(|e| e.tag != MASK);
+            for e in &mut es {
+                if matches!(e.tag, USER | GROUP | GROUP_OBJ) {
+                    e.perm &= mask;
+                }
+            }
+        }
+        es
+    }
+
+    /// The list named `name`, as [`effective`] gives it.
+    fn read_effective(fd: RawFd, name: &CStr) -> io::Result<Option<Vec<Ent>>> {
+        Ok(read(fd, name)?.map(effective))
+    }
+
+    /// Put the list (as [`effective`] gives it, plus changes) in the kernel's order, with a mask
+    /// that's the union of the group class, then write it.
     fn write(fd: RawFd, name: &CStr, mut es: Vec<Ent>) -> io::Result<()> {
-        es.retain(|e| e.tag != MASK);
+        debug_assert!(!es.iter().any(|e| e.tag == MASK));
         if es.iter().any(named_entry) {
             let mask = es.iter().filter(|e| matches!(e.tag, USER | GROUP | GROUP_OBJ)).fold(0, |m, e| m | e.perm);
             es.push(Ent { tag: MASK, perm: mask, id: NO_ID });
@@ -1034,21 +1191,22 @@ mod imp {
     pub fn set(fd: RawFd, st: &libc::stat, who: Who, access: Option<Access>, _inherited: bool) -> io::Result<()> {
         let mode = st.st_mode;
         let dir = super::is_dir_st(st);
-        let existing = read(fd, ACCESS)?;
+        let existing = read_effective(fd, ACCESS)?;
         let mut acc = existing.clone().unwrap_or_else(|| from_mode(mode));
+        let had = acc.iter().any(|e| is(e, who));
         acc.retain(|e| !is(e, who));
         if let Some(a) = access {
             acc.push(entry(who, perm(a, dir || mode & 0o111 != 0)));
         }
-        // Nothing to take away from a file with no list.
-        if existing.is_some() || access.is_some() {
+        // Nothing to take away where `who` has no entry: leave the list as it is.
+        if access.is_some() || had {
             write(fd, ACCESS, acc.clone())?;
         }
         if !dir {
             return Ok(());
         }
-        let existing = read(fd, DEFAULT)?;
-        if existing.is_none() && access.is_none() {
+        let existing = read_effective(fd, DEFAULT)?;
+        if access.is_none() && !existing.as_ref().is_some_and(|d| d.iter().any(|e| is(e, who))) {
             return Ok(());
         }
         // A folder's first passed-on entry: the rest of its default list from its own.
@@ -1070,7 +1228,7 @@ mod imp {
         if access_of(fd, who)?.is_some() {
             return Ok(());
         }
-        let mut acc = read(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
+        let mut acc = read_effective(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
         acc.retain(|e| !is(e, who));
         acc.push(entry(who, X));
         write(fd, ACCESS, acc)
@@ -1080,15 +1238,17 @@ mod imp {
         if access_of(fd, who)?.is_some() {
             return Ok(());
         }
-        let mut acc = read(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
+        let mut acc = read_effective(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
         acc.retain(|e| !is(e, who));
         acc.push(entry(who, X));
-        let mut def = read(fd, DEFAULT)?
+        let mut def = read_effective(fd, DEFAULT)?
             .unwrap_or_else(|| acc.iter().filter(|e| matches!(e.tag, USER_OBJ | GROUP_OBJ | OTHER)).copied().collect());
-        write(fd, ACCESS, acc)?;
         def.retain(|e| !is(e, who));
         def.push(entry(who, 0));
-        write(fd, DEFAULT, def)
+        // "Nothing" for new files first: if the second write fails, `who` can't pass yet,
+        // rather than passing with nothing to stop it at what's made here later.
+        write(fd, DEFAULT, def)?;
+        write(fd, ACCESS, acc)
     }
 
     fn who(e: &Ent) -> Option<Who> {
@@ -1114,11 +1274,15 @@ mod imp {
     }
 
     pub fn entries(fd: RawFd) -> io::Result<Vec<(Who, Access)>> {
-        Ok(read(fd, ACCESS)?.unwrap_or_default().iter().filter_map(|e| Some((who(e)?, classify(e.perm)?))).collect())
+        Ok(read_effective(fd, ACCESS)?
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|e| Some((who(e)?, classify(e.perm)?)))
+            .collect())
     }
 
     pub fn access_of(fd: RawFd, w: Who) -> io::Result<Option<Access>> {
-        Ok(read(fd, ACCESS)?.unwrap_or_default().iter().find(|e| is(e, w)).and_then(|e| classify(e.perm)))
+        Ok(read_effective(fd, ACCESS)?.unwrap_or_default().iter().find(|e| is(e, w)).and_then(|e| classify(e.perm)))
     }
 
     /// An entry's permissions as one of ctx's states; search alone (a folder on the way to
@@ -1138,6 +1302,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::path::Path;
 
         #[test]
         fn lists_round_trip_in_the_kernels_order_with_a_mask() {
@@ -1221,6 +1386,78 @@ mod imp {
                     ]
                 );
             }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        fn mode(p: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+        }
+
+        /// A file made private in a shared folder stays private when someone else is added or
+        /// someone who isn't there is removed: the inherited entry its mask held at nothing
+        /// is cut to nothing, never widened by the recalculated mask.
+        #[test]
+        fn a_change_never_widens_what_the_mask_held_back() {
+            use crate::acl::{Access, Who, apply, apply_one, entries};
+            use std::os::unix::fs::OpenOptionsExt;
+            let d = std::env::temp_dir().join(format!("ctx-acl-mask-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            apply(&d, Who::User(4242), Some(Access::Write)).unwrap();
+            let make = |name: &str, m: u32| {
+                let p = d.join(name);
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(m).open(&p).unwrap();
+                p
+            };
+            let private = make("key", 0o600);
+            let shared = make("note", 0o644);
+            assert_eq!(mode(&private), 0o600);
+            assert_eq!(entries(&private).unwrap(), vec![(Who::User(4242), Access::Nothing)]);
+            assert_eq!(entries(&shared).unwrap(), vec![(Who::User(4242), Access::Read)]);
+            // Removing someone with no entry changes nothing at all.
+            apply_one(&private, Who::User(4300), None, false).unwrap();
+            assert_eq!(mode(&private), 0o600);
+            // Adding someone else: 4242 stays at nothing, 4243 gets what it was given.
+            apply_one(&private, Who::User(4243), Some(Access::Read), false).unwrap();
+            let mut es = entries(&private).unwrap();
+            es.sort_by_key(|(w, _)| format!("{w:?}"));
+            assert_eq!(es, vec![(Who::User(4242), Access::Nothing), (Who::User(4243), Access::Read)]);
+            assert_eq!(mode(&private), 0o640, "the group bits show the new mask; the owning group still has nothing");
+            let g = getfacl(&private).unwrap_or_default();
+            assert!(g.is_empty() || g.lines().any(|l| l == "group::---"), "{g}");
+            // The same on the 0644 file: 4242 keeps read, never gains write.
+            apply_one(&shared, Who::User(4243), Some(Access::Write), false).unwrap();
+            let mut es = entries(&shared).unwrap();
+            es.sort_by_key(|(w, _)| format!("{w:?}"));
+            assert_eq!(es, vec![(Who::User(4242), Access::Read), (Who::User(4243), Access::Write)]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Root changes a space folder's list as its owner; the folder keeps its setgid bit
+        /// (without the owner's group, the kernel would clear it).
+        #[test]
+        #[ignore = "needs root: sudo <test binary> --ignored"]
+        fn root_keeps_a_folders_setgid_bit() {
+            use crate::acl::{Access, Node, Who, apply_node};
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+            // SAFETY: getpwnam with a valid name; fields copied at once.
+            let (uid, gid) = unsafe {
+                let pw = libc::getpwnam(c"nobody".as_ptr());
+                assert!(!pw.is_null());
+                ((*pw).pw_uid, (*pw).pw_gid)
+            };
+            let d = std::env::temp_dir().join(format!("ctx-acl-sgid-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            std::os::unix::fs::chown(&d, Some(uid), Some(gid)).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o2770)).unwrap();
+            let top = Node::open(&d.canonicalize().unwrap()).unwrap();
+            apply_node(&top, Who::User(4242), Some(Access::Write), &mut |_| {}).unwrap();
+            apply_node(&top, Who::Group(4244), Some(Access::Write), &mut |_| {}).unwrap();
+            assert_eq!(mode(&d), 0o2770);
+            assert_eq!(unsafe { libc::geteuid() }, 0);
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -1309,12 +1546,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A tree `depth` folders deep inside `d`, made through descriptors.
+    fn deep_tree(d: &Path, depth: usize) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut cur = Node::open(d).unwrap().fd;
+        for _ in 0..depth {
+            // SAFETY: names relative to a live descriptor.
+            unsafe {
+                assert_eq!(libc::mkdirat(cur.as_raw_fd(), c"d".as_ptr(), 0o755), 0);
+                let next = libc::openat(cur.as_raw_fd(), c"d".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+                assert!(next >= 0);
+                cur = OwnedFd::from_raw_fd(next);
+            }
+        }
+    }
+
+    /// Walk `d` and say what happened: every `d` folder seen, or the error.
+    fn walk_deep(d: &Path) -> Result<usize, io::Error> {
+        let mut seen = 0;
+        Node::open(d)?.walk(&mut |e| {
+            if let Entry::Node(n) = e
+                && n.path().file_name() == Some(OsStr::new("d"))
+            {
+                seen += 1;
+            }
+        })?;
+        Ok(seen)
+    }
+
+    const DEPTH: usize = 300;
+
+    /// A tree deeper than the descriptors the process may hold: the walk either sees all of it or
+    /// says it stopped; it never ends quietly with part of the tree unseen. The walk keeps its
+    /// own list of levels, so depth can't overflow the stack either.
+    #[test]
+    fn a_deep_tree_is_walked_whole_or_the_walk_says_it_stopped() {
+        let d = tmp("deep");
+        deep_tree(&d, DEPTH);
+        assert_eq!(walk_deep(&d).unwrap(), DEPTH);
+        // Pruned: nothing below the top.
+        let mut pruned = 0;
+        Node::open(&d)
+            .unwrap()
+            .walk_where(&mut |_| {
+                pruned += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(pruned, 3, "f, sub and d at the top only");
+        // The same walk in a process allowed 64 descriptors (this test binary, run again).
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 64 && exec \"$0\" --exact --ignored --nocapture acl::tests::deep_walk_with_few_descriptors")
+            .arg(std::env::current_exe().unwrap())
+            .env("CTX_DEEP_WALK", &d)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains(&format!("walk: stopped, errno {}", libc::EMFILE)), "{text}");
+        let _ = std::process::Command::new("rm").arg("-rf").arg(&d).status();
+    }
+
+    /// Run by the test above in a process with few descriptors; does nothing otherwise.
+    #[test]
+    #[ignore = "run by a_deep_tree_is_walked_whole_or_the_walk_says_it_stopped"]
+    fn deep_walk_with_few_descriptors() {
+        let Some(d) = std::env::var_os("CTX_DEEP_WALK") else { return };
+        match walk_deep(Path::new(&d)) {
+            Ok(n) => println!("walk: saw {n}"),
+            Err(e) => println!("walk: stopped, errno {}", e.raw_os_error().unwrap_or(0)),
+        }
+    }
+
+    /// Links only root could make or change, such as macOS's /tmp or Debian's /bin, are followed
+    /// to the same file a plain open reaches.
+    #[test]
+    fn roots_own_links_are_followed() {
+        use std::os::unix::fs::MetadataExt;
+        let mut tried = 0;
+        for e in std::fs::read_dir("/").unwrap().flatten() {
+            let p = e.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+            if !m.file_type().is_symlink() || m.uid() != 0 {
+                continue;
+            }
+            let Ok(real) = std::fs::metadata(&p) else { continue };
+            if !real.is_dir() && !real.is_file() {
+                continue;
+            }
+            let n = Node::open(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            // dev_t is signed on macOS.
+            assert_eq!((n.st.st_dev as i64, n.st.st_ino), (real.dev() as i64, real.ino()), "{}", p.display());
+            tried += 1;
+        }
+        eprintln!("{tried} links of root's in / followed");
+        // This process's own link in its temporary folder is not.
+        let d = tmp("own-link");
+        std::os::unix::fs::symlink(&d, d.join("up")).unwrap();
+        assert!(Node::open(&d.join("up/f")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn links_in_the_path_are_refused_and_never_followed() {
         let d = tmp("links");
         std::os::unix::fs::symlink(&d, d.join("up")).unwrap();
         let e = Node::open(&d.join("up/f")).err().expect("a link in the path");
         assert!(e.to_string().contains("has a link in its path"), "{e}");
+        assert_eq!(e.raw_os_error(), None, "wrapped, with the path");
         assert!(Node::open(&d.join("up")).is_err());
         assert!(Node::open(Path::new("relative/path")).is_err());
         assert!(Node::open(&d.join("sub/../f")).is_err());
@@ -1472,7 +1812,8 @@ mod tests {
                 {
                     let _ = n.set(Who::User(1), Some(Access::Write), true);
                 }
-            });
+            })
+            .unwrap();
             if !entries(&secret).unwrap().is_empty() || !entries(secret.parent().unwrap()).unwrap().is_empty() {
                 leaked = Some(i);
                 break;

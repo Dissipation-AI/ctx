@@ -32,16 +32,21 @@ fn resolve(path: &Path) -> Option<std::path::PathBuf> {
 
 /// Let `who` pass through the folders above `path` that the caller owns, toward `path` only:
 /// everything else in those folders is closed to it (see [`acl::pass_only`]). Entries that name an
-/// agent or the agents' group already are someone's grant and are left as they are.
-pub fn pass_through(path: &Path, who: Who) {
+/// agent or the agents' group already are someone's grant and are left as they are. Goes on past
+/// a folder it couldn't change; the first error comes back at the end.
+pub fn pass_through(path: &Path, who: Who) -> std::io::Result<()> {
     let agents_gid = crate::accounts::group(crate::accounts::AGENTS_GROUP).map(|(g, _)| g);
     let spare = |w: Who| match w {
         Who::Group(g) => Some(g) == agents_gid,
         Who::User(u) => crate::accounts::by_uid(u).is_some_and(|a| crate::accounts::is_agent(&a)),
     };
+    let mut first_err = None;
     own_folders_above(path, &mut |folder, name| {
-        let _ = acl::pass_only_node(folder, name, who, &spare);
+        if let Err(e) = acl::pass_only_node(folder, name, who, &spare) {
+            first_err.get_or_insert(std::io::Error::new(e.kind(), format!("{}: {e}", folder.path().display())));
+        }
     });
+    first_err.map_or(Ok(()), Err)
 }
 
 /// Take `who` off the way to `path`: every entry for it on the folders of the caller's above
@@ -51,7 +56,7 @@ pub fn forget_passing(path: &Path, who: Who) {
     let mine = unsafe { libc::getuid() };
     own_folders_above(path, &mut |folder, toward| {
         let _ = folder.set(who, None, false);
-        folder.each_child(&mut |e| {
+        let _ = folder.each_child(&mut |e| {
             if let Entry::Node(n) = e
                 && n.path().file_name() != Some(toward)
                 && n.uid() == mine
