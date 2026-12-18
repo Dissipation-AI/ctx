@@ -382,6 +382,104 @@ fn exists(name: &str) -> bool {
     }
 }
 
+/// Lock (or unlock) an agent's account: the OS refuses every way in, not only ctx's.
+/// Linux: the account expired (`usermod --expiredate 1`), which PAM refuses for su, sudo, ssh,
+/// cron and logins whatever their credentials (a locked password alone doesn't stop key logins).
+/// macOS: `DisabledUser` in its authentication authority, as `pwpolicy -disableuser` sets it.
+/// Its running processes are the caller's to stop. Root only.
+pub fn set_locked(name: &str, locked: bool) -> Result<(), String> {
+    let a = by_name(name).ok_or_else(|| format!("There's no account \"{name}\"."))?;
+    if !is_agent(&a) {
+        return Err(format!("\"{name}\" isn't an agent's account; ctx locks only those."));
+    }
+    if cfg!(target_os = "macos") {
+        let user = format!("/Users/{name}");
+        let disabled = is_locked(name) == Some(true);
+        if locked && !disabled {
+            run("dscl", &[".", "-append", &user, "AuthenticationAuthority", DISABLED])?;
+        } else if !locked && disabled {
+            run("dscl", &[".", "-delete", &user, "AuthenticationAuthority", DISABLED])?;
+        }
+    } else {
+        run("usermod", &["--expiredate", if locked { "1" } else { "" }, name])?;
+    }
+    appeared(|| (is_locked(name) != Some(!locked)).then_some(()))
+        .ok_or_else(|| format!("\"{name}\" was {} but doesn't show it yet", if locked { "locked" } else { "unlocked" }))
+}
+
+/// The marker macOS's directory keeps for a disabled account.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DISABLED: &str = ";DisabledUser;";
+
+/// Whether the account is locked ([`set_locked`]). `None`: this process can't tell (Linux keeps
+/// expiry dates in /etc/shadow, which only root reads).
+pub fn is_locked(name: &str) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = run("dscl", &[".", "-read", &format!("/Users/{name}"), "AuthenticationAuthority"]);
+        match out {
+            Ok(text) => Some(text.contains(DISABLED)),
+            // No such attribute: an account without one isn't disabled.
+            Err(e) if e.contains("No such key") => Some(false),
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let n = CString::new(name).ok()?;
+        // SAFETY: getspnam returns static storage or null; read at once.
+        let expire = unsafe {
+            let sp = libc::getspnam(n.as_ptr());
+            if sp.is_null() {
+                return None;
+            }
+            (*sp).sp_expire
+        };
+        let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() / 86_400;
+        // -1: never expires. shadow(5): an expiry date is the day the account stops working.
+        Some(expire >= 1 && (expire as u64) <= today)
+    }
+}
+
+/// The processes running as `uid`: whose real, effective or saved user id is it (any of them
+/// lets the account signal it). Zombies included. Readable by anyone on macOS; on Linux, with
+/// `hidepid`, only root sees other accounts' processes.
+pub fn processes_of(uid: u32) -> Vec<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        // libproc.h: PROC_UID_ONLY (effective) and PROC_RUID_ONLY (real).
+        let mut out: Vec<i32> = Vec::new();
+        for kind in [4u32, 5] {
+            let mut buf = vec![0i32; 4096];
+            // SAFETY: a buffer of the size given, in bytes.
+            let n = unsafe {
+                libc::proc_listpids(kind, uid, buf.as_mut_ptr().cast(), (buf.len() * size_of::<i32>()) as libc::c_int)
+            };
+            if n > 0 {
+                out.extend(buf[..n as usize / size_of::<i32>()].iter().filter(|p| **p > 0));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // kill(-1, 0) can't answer this on Linux: it succeeds whenever any process exists.
+        let mut out = Vec::new();
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+            let Ok(status) = std::fs::read_to_string(e.path().join("status")) else { continue };
+            let ids = status.lines().find_map(|l| l.strip_prefix("Uid:")).unwrap_or_default();
+            // Real, effective, saved, file system.
+            if ids.split_whitespace().take(3).any(|id| id.parse() == Ok(uid)) {
+                out.push(pid);
+            }
+        }
+        out
+    }
+}
+
 /// Change the full name shown beside the account name. Root only.
 pub fn set_full_name(name: &str, full_name: &str) -> Result<(), String> {
     if cfg!(target_os = "macos") {
@@ -394,6 +492,15 @@ pub fn set_full_name(name: &str, full_name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processes_of_an_account() {
+        // SAFETY: getuid, getpid.
+        let (me, pid) = unsafe { (libc::getuid(), libc::getpid()) };
+        assert!(processes_of(me).contains(&pid));
+        // An id no account has runs nothing.
+        assert!(processes_of(4_000_000_000).is_empty());
+    }
 
     #[test]
     fn names() {

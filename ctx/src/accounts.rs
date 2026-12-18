@@ -23,6 +23,7 @@ pub fn run(cmd: AgentCommand, canonical: String, format: Format, interactive: bo
         AgentCommand::Remove { name, with_files } => remove(&name, with_files, interactive),
         AgentCommand::Rename { name, full_name } => rename(&name, &full_name),
         AgentCommand::Show { name } => return show(&name, format),
+        AgentCommand::Lock { name, locked } => lock(&name, locked),
         AgentCommand::Grant { allow, to, write, on } => grant(allow, &to, write, &on),
         AgentCommand::Switch { name, tab: Some(n) } => return switch_tab(&name, n, canonical),
         AgentCommand::Switch { name, tab: None } => return switch(&name, canonical, interactive),
@@ -267,6 +268,23 @@ fn remove(name: &str, with_files: bool, interactive: bool) -> Lines {
         unlink_in_agents(name, &a.home);
     }
     Ok(lines)
+}
+
+fn lock(name: &str, locked: bool) -> Lines {
+    only_you(if locked { "lock agents" } else { "unlock agents" })?;
+    agent(name)?;
+    Ok(vec![helper(HelperRequest::SetLocked { name: name.into(), locked })?])
+}
+
+/// Whether the agent is locked: from the account database where this process may read it, else
+/// from the helper. `None`: neither could say.
+fn locked(name: &str) -> Option<bool> {
+    accounts::is_locked(name).or_else(|| {
+        match ctx_protocol::helper::ask(&HelperRequest::Locked { name: name.into() }) {
+            Ok(HelperReply::Answer { yes }) => Some(yes),
+            _ => None,
+        }
+    })
 }
 
 fn rename(name: &str, full_name: &str) -> Lines {
@@ -549,6 +567,8 @@ pub struct AgentShown {
     /// The spaces it's in.
     spaces: Vec<String>,
     colour: Option<String>,
+    /// Locked (`ctx lock agent`): nothing may start as it. `None`: couldn't tell.
+    locked: Option<bool>,
     /// Problems: a ctx-agent.toml the agent replaced, a grant that no longer holds.
     warnings: Vec<String>,
     tabs: Vec<u64>,
@@ -624,6 +644,7 @@ pub fn shown(a: &Account) -> AgentShown {
         limits,
         spaces: accounts::spaces_of(&a.name).into_iter().map(|s| s.name).collect(),
         colour,
+        locked: locked(&a.name),
         warnings,
         tabs,
     }
@@ -636,6 +657,9 @@ pub fn summary(s: &AgentShown) -> String {
     let admins: Vec<&str> =
         s.home_access.iter().filter(|h| h.access.contains("write") && h.who != "you").map(|h| h.who.as_str()).collect();
     let mut line = format!("{}{full}: home {}", s.name, s.home);
+    if s.locked == Some(true) {
+        line.push_str(", locked");
+    }
     if !admins.is_empty() {
         line.push_str(&format!(", administered by {}", admins.join(", ")));
     }
@@ -685,6 +709,9 @@ fn show(name: &str, format: Format) -> Out {
                 format!(" ({})", s.full_name)
             };
             out.line(format!("Agent \"{}\"{full}: account {}, uid {}, home {}", s.name, s.name, s.uid, s.home));
+            if s.locked == Some(true) {
+                out.line(format!("  Locked: nothing may start as it (`ctx unlock agent {}`).", quote(&s.name)));
+            }
             if s.home_access.is_empty() {
                 out.line("  Nobody else may use its home.");
             }

@@ -113,6 +113,17 @@ fn reply(mut stream: &UnixStream, r: &SpawnReply) {
 /// ctx-agents, standard, and not the owner's.
 fn check(req: &SpawnRequest, owner: libc::uid_t) -> Result<Account, String> {
     agent(&req.agent, owner)?;
+    match accounts::is_locked(&req.agent) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(format!(
+                "\"{}\" is locked; `ctx unlock agent \"{}\"` lets it start again.",
+                req.agent, req.agent
+            ));
+        }
+        // Root can always tell for an account ctx made; if it can't, nothing starts.
+        None => return Err(format!("couldn't tell whether \"{}\" is locked, so it doesn't start.", req.agent)),
+    }
     let a = account(&req.agent).ok_or_else(|| format!("There's no account \"{}\".", req.agent))?;
     if req.program.is_empty() || req.argv.is_empty() {
         return Err("No program to start.".into());
@@ -328,6 +339,16 @@ fn handle(req: HelperRequest, owner: libc::uid_t) -> HelperReply {
             .and_then(|_| accounts::set_full_name(&name, &full_name))
             .map(|_| format!("\"{name}\" is called \"{full_name}\" now.")),
         HelperRequest::Share { path, entry, grant } => share(Path::new(&path), entry, grant, owner),
+        HelperRequest::SetLocked { name, locked } => set_locked(&name, locked, owner),
+        HelperRequest::Locked { name } => {
+            return match agent(&name, owner) {
+                Ok(_) => match accounts::is_locked(&name) {
+                    Some(yes) => HelperReply::Answer { yes },
+                    None => HelperReply::Refused { message: format!("couldn't tell whether \"{name}\" is locked") },
+                },
+                Err(message) => HelperReply::Refused { message },
+            };
+        }
         HelperRequest::MayAccess { account, path, write } => {
             return match agent(&account, owner) {
                 Ok(a) => HelperReply::Answer { yes: may_access(&a, &path, write) },
@@ -535,6 +556,9 @@ fn stop_everything_of(a: &accounts::Account) {
         }
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_millis(settle) {
+            // Its tabs are the helper's children: ended ones stay (as zombies, which still
+            // count as its processes) until reaped.
+            reap_ended_tabs();
             if !runs_anything(a.uid) {
                 return;
             }
@@ -543,19 +567,30 @@ fn stop_everything_of(a: &accounts::Account) {
     }
 }
 
-/// Whether any process runs as `uid` (signal 0 as that account, in a child).
+/// Whether any process runs as `uid`.
 fn runs_anything(uid: libc::uid_t) -> bool {
-    // SAFETY: fork; the child only makes system calls and exits.
-    unsafe {
-        let pid = libc::fork();
-        if pid == 0 {
-            // kill(-1, 0) as the account: success means something of its own is there to signal.
-            let found = libc::setuid(uid) == 0 && libc::kill(-1, 0) == 0;
-            libc::_exit(if found { 0 } else { 1 });
-        }
-        let mut status = 0;
-        pid > 0 && libc::waitpid(pid, &mut status, 0) > 0 && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    !accounts::processes_of(uid).is_empty()
+}
+
+/// Lock: the OS refuses every way in first, so nothing new starts, then every process it runs
+/// is stopped. Unlock: only the first part, undone.
+fn set_locked(name: &str, locked: bool, owner: libc::uid_t) -> Result<String, String> {
+    let a = agent(name, owner)?;
+    accounts::set_locked(name, locked)?;
+    if !locked {
+        return Ok(format!("\"{name}\" is unlocked: its tabs and programs may start again."));
     }
+    stop_everything_of(&a);
+    if runs_anything(a.uid) {
+        let pids: Vec<String> = accounts::processes_of(a.uid).iter().map(|p| p.to_string()).collect();
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "pid=,stat=,command=", "-p", &pids.join(",")])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        return Err(format!("\"{name}\" is locked, but some of its processes are still running:\n{ps}"));
+    }
+    Ok(format!("\"{name}\" is locked: nothing of it runs, and nothing can start as it until it's unlocked."))
 }
 
 fn remove_account(name: &str, trash_home: bool, owner: libc::uid_t) -> Result<String, String> {

@@ -136,6 +136,7 @@ ctx forbid agent "email-agent" to read ~/Context/career
 ctx allow agent "sys-admin" to write agent "email-agent"   # sys-admin administers email-agent
 ctx limit agent "email-agent" to 4 GB of memory
 ctx show agent "email-agent"
+ctx lock agent "email-agent"                               # stop it; nothing starts as it until unlocked
 ctx remove agent "email-agent" with its files              # its home goes to your Trash
 ```
 
