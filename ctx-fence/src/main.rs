@@ -128,6 +128,18 @@ fn limits(words: &[String]) -> Res<Limits> {
 }
 
 fn dispatch(args: &[String]) -> Res<i32> {
+    // ctx's spelling, `make agent named "b"`, means the same.
+    let args: Vec<String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| {
+            !(*w == "named"
+                && *i > 0
+                && matches!(args[i - 1].as_str(), "agent" | "service" | "person" | "space" | "project"))
+        })
+        .map(|(_, w)| w.clone())
+        .collect();
+    let args = args.as_slice();
     let Some(verb) = args.first() else { return Err(usage()) };
     // Not root: sentences that change things go through the helper, which asks the kernel
     // who's calling.

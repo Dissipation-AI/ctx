@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod activity;
 pub mod cold;
+pub mod fence;
 pub mod scan;
 pub mod screen;
 pub mod server;

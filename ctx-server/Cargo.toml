@@ -16,3 +16,4 @@ lz4_flex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ctx-accounts.workspace = true
+ctx-fence.workspace = true

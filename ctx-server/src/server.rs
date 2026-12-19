@@ -2154,18 +2154,23 @@ impl Server {
         let mut as_agent: Option<String> = None;
         let mut limits = ctx_protocol::helper::Limits::default();
         let mut rc_dir = self.paths.runtime.clone();
+        // ctx-fence keeps this machine's accounts: it decides who may start whom, and fences the
+        // tab and gives it its limits itself.
+        let fenced = owner.is_some() && crate::fence::present();
         if let Some(o) = &owner {
-            let acct = self.account_agent(o).ok_or_else(|| {
-                failed(format!("This tab belongs to the agent \"{o}\", which has no account on this computer now."))
-            })?;
-            let file = crate::accounts::file(&acct)
-                .map_err(|e| failed(format!("The agent \"{o}\"'s tab didn't open: {e}")))?;
+            if !fenced {
+                let acct = self.account_agent(o).ok_or_else(|| {
+                    failed(format!("This tab belongs to the agent \"{o}\", which has no account on this computer now."))
+                })?;
+                let file = crate::accounts::file(&acct)
+                    .map_err(|e| failed(format!("The agent \"{o}\"'s tab didn't open: {e}")))?;
+                limits = file.limits;
+            }
             let door =
                 self.open_door().map_err(|e| failed(format!("couldn't open the way in for agent accounts: {e}")))?;
             self.door_env(&mut env, &door);
             rc_dir = door.join("shell");
             as_agent = Some(o.clone());
-            limits = file.limits;
             // Your ~/Agents isn't the agent's to reach: its spaces are in CTX_SPACES.
             env.retain(|(k, _)| k != "CTX_AGENT" && k != "CTX_AGENTS");
             env.push(("CTX_AGENT".into(), o.clone()));
@@ -2180,6 +2185,17 @@ impl Server {
         args.extend([folder.clone(), shell.clone()]);
         args.extend(shell_argv.iter().cloned());
         let pid = match as_agent {
+            Some(agent) if fenced => {
+                let req = ctx_fence::start::Start {
+                    account: agent.clone(),
+                    folder: folder.clone(),
+                    program: shell.clone(),
+                    argv: shell_argv,
+                    env: env.clone(),
+                };
+                ctx_fence::start::request(&req, slave.as_raw_fd())
+                    .map_err(|e| failed(format!("couldn't start the agent \"{agent}\"'s shell: {e}")))?
+            }
             Some(agent) => {
                 let req = ctx_protocol::helper::SpawnRequest {
                     agent: agent.clone(),
@@ -2342,6 +2358,15 @@ impl Server {
     fn open_door(&mut self) -> io::Result<PathBuf> {
         let door = self.paths.door();
         std::fs::create_dir_all(&door)?;
+        // Doors sit in folders anyone may make things in (/tmp, /run/ctx-doors): one someone
+        // else made first, or a link, would let them change what agents' tabs run.
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::symlink_metadata(&door)?;
+            if !m.is_dir() || m.uid() != sys::uid() {
+                return Err(io::Error::other(format!("{} isn't a folder of yours", door.display())));
+            }
+        }
         set_mode(&door, 0o711);
         let shell = door.join("shell");
         write_shell_files(&shell)?;

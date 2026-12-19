@@ -47,6 +47,7 @@ ctx-server = { path = "ctx-server" }
 ctx-ask = { path = "ctx-ask" }
 ctx-mcp = { path = "ctx-mcp" }
 ctx-accounts = { path = "ctx-accounts" }
+ctx-fence = { path = "ctx-fence" }
 ctx-sessions = { path = "ctx-sessions" }
 
 [profile.release]

@@ -310,6 +310,7 @@ version = "0.1.0"
 dependencies = [
  "ctx-accounts",
  "ctx-cli",
+ "ctx-fence",
  "ctx-protocol",
  "ctx-store",
  "ghostty-vt",

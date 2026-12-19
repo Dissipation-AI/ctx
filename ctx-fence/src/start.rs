@@ -189,7 +189,18 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
         })
         .cloned()
         .collect();
-    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap_or_default();
+    // The asker's PATH, without folders in its own home (the account can't reach them).
+    let asker_home = sys::Machine.user(&asker_name).map(|u| u.home);
+    let path = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| {
+            v.split(':')
+                .filter(|p| asker_home.as_ref().is_none_or(|h| !std::path::Path::new(p).starts_with(h)))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .unwrap_or_default();
     env.retain(|(k, _)| k != "PATH");
     env.extend(session.env());
     env.extend(crate::door::environment(&d, &a.name, &path));

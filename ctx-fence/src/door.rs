@@ -36,6 +36,9 @@ pub fn paths(d: &Desired, a: &Account) -> Paths {
         ["/usr", "/etc", "/opt", "/var/lib", "/proc", "/sys"].iter().map(PathBuf::from).collect();
     // /etc/resolv.conf is a link into this folder on systemd-resolved machines: no DNS without it.
     read.push("/run/systemd/resolve".into());
+    // ctx's doors: the shell setup and socket of the ctx that started a tab (ctx-protocol
+    // SHARED_DOORS; nothing secret, and each owner's folder is theirs).
+    read.push("/run/ctx-doors".into());
     read.extend(m.door.read.iter().map(|p| expand(p, name)));
     // The ctx folders of the accounts it observes (apply gives it read access there).
     for b in d.accounts.values().filter(|b| b.state == State::Active && b.name != a.name && a.observes_name(&b.name)) {
@@ -93,10 +96,12 @@ pub fn may_start(name: &str) -> Res<(Desired, Account)> {
 /// (private per account, from pam_namespace), the spaces folder, and machine.toml's PATH folders
 /// first.
 pub fn environment(d: &Desired, name: &str, path: &str) -> Vec<(String, String)> {
-    let path: Vec<&str> =
-        path.split(':').filter(|p| !p.is_empty() && !d.machine.door.path.iter().any(|x| x == p)).collect();
     let mut first: Vec<String> = d.machine.door.path.clone();
-    first.extend(path.iter().map(|p| p.to_string()));
+    for p in path.split(':') {
+        if !p.is_empty() && !first.iter().any(|x| x == p) {
+            first.push(p.to_string());
+        }
+    }
     vec![
         ("PATH".into(), first.join(":")),
         ("XDG_RUNTIME_DIR".into(), runtime_dir(name).display().to_string()),
