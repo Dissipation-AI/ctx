@@ -47,6 +47,11 @@ pub enum AgentCommand {
     Show {
         name: String,
     },
+    /// Lock (the OS refuses every way in; its processes stop) or unlock.
+    Lock {
+        name: String,
+        locked: bool,
+    },
     /// `allow` (allow = true) or `forbid` (false) reading or writing.
     Grant {
         allow: bool,
@@ -111,6 +116,11 @@ pub const EXAMPLES: &[(&str, &str)] = &[
         "Also: 200 processes, low priority, normal priority, nothing.",
     ),
     ("ctx rename agent \"email-agent\" to \"Email\"", "The full name shown beside the account name."),
+    (
+        "ctx lock agent \"email-agent\"",
+        "Stop everything it runs, and let nothing start as it (no tab, login or scheduled job) until it's unlocked. Its files stay.",
+    ),
+    ("ctx unlock agent \"email-agent\"", "It may start again; nothing it ran is restarted."),
     (
         "ctx reset agent \"email-agent\"",
         "Rewrite its ctx-agent.toml as yours, with the defaults (after it replaced the file).",
@@ -224,7 +234,7 @@ pub fn parse(tokens: &[Token], cwd: &crate::parse::Context) -> Option<Result<Par
     let third = w.get(2).map(String::as_str);
     let is_ours = match first {
         "make" | "remove" => matches!(second, Some("agent" | "space")),
-        "rename" | "show" | "limit" | "reset" => second == Some("agent"),
+        "rename" | "show" | "limit" | "reset" | "lock" | "unlock" => second == Some("agent"),
         "add" | "take" => second == Some("agent"),
         "list" => second == Some("spaces"),
         "allow" | "forbid" => true,
@@ -331,6 +341,12 @@ fn sentence(t: &[Token], w: &[String], cwd: &crate::parse::Context) -> Result<(A
             no_more(t, 3)?;
             let c = format!("ctx show agent {}", quote(&name));
             Ok((AgentCommand::Show { name }, c))
+        }
+        verb @ ("lock" | "unlock") => {
+            let name = name_at(t, 2, "agent", &format!("ctx {verb} agent \"email-agent\""))?;
+            no_more(t, 3)?;
+            let c = format!("ctx {verb} agent {}", quote(&name));
+            Ok((AgentCommand::Lock { name, locked: verb == "lock" }, c))
         }
         "reset" => {
             let name = name_at(t, 2, "agent", "ctx reset agent \"email-agent\"")?;
@@ -472,6 +488,10 @@ mod tests {
     fn forms() {
         assert_eq!(p("make agent named b").unwrap().command, AgentCommand::Make { name: "b".into() });
         assert_eq!(p("set up agent b").unwrap().command, AgentCommand::SetUp { name: "b".into() });
+        assert_eq!(p("lock agent b").unwrap().command, AgentCommand::Lock { name: "b".into(), locked: true });
+        assert_eq!(p("unlock agent \"b\"").unwrap().command, AgentCommand::Lock { name: "b".into(), locked: false });
+        assert!(p("lock agent").is_err());
+        assert!(p("lock agent b now").is_err());
         assert!(p("set up agent").is_err());
         assert!(p("make agent b from ~/Agents/b").is_err());
         assert_eq!(

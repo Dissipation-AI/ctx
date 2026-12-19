@@ -23,6 +23,7 @@ pub fn run(cmd: AgentCommand, canonical: String, format: Format, interactive: bo
         AgentCommand::Remove { name, with_files } => remove(&name, with_files, interactive),
         AgentCommand::Rename { name, full_name } => rename(&name, &full_name),
         AgentCommand::Show { name } => return show(&name, format),
+        AgentCommand::Lock { name, locked } => lock(&name, locked),
         AgentCommand::Grant { allow, to, write, on } => grant(allow, &to, write, &on),
         AgentCommand::Switch { name, tab: Some(n) } => return switch_tab(&name, n, canonical),
         AgentCommand::Switch { name, tab: None } => return switch(&name, canonical, interactive),
@@ -231,7 +232,7 @@ fn unlink_in_agents(name: &str, home: &str) {
     }
 }
 
-fn pass_through(path: &Path, who: Who) {
+fn pass_through(path: &Path, who: Who) -> std::io::Result<()> {
     ctx_accounts::shared::pass_through(path, who)
 }
 
@@ -267,6 +268,23 @@ fn remove(name: &str, with_files: bool, interactive: bool) -> Lines {
         unlink_in_agents(name, &a.home);
     }
     Ok(lines)
+}
+
+fn lock(name: &str, locked: bool) -> Lines {
+    only_you(if locked { "lock agents" } else { "unlock agents" })?;
+    agent(name)?;
+    Ok(vec![helper(HelperRequest::SetLocked { name: name.into(), locked })?])
+}
+
+/// Whether the agent is locked: from the account database where this process may read it, else
+/// from the helper. `None`: neither could say.
+fn locked(name: &str) -> Option<bool> {
+    accounts::is_locked(name).or_else(|| {
+        match ctx_protocol::helper::ask(&HelperRequest::Locked { name: name.into() }) {
+            Ok(HelperReply::Answer { yes }) => Some(yes),
+            _ => None,
+        }
+    })
 }
 
 fn rename(name: &str, full_name: &str) -> Lines {
@@ -343,6 +361,9 @@ fn grant(allow: bool, to: &Grantee, write: bool, on: &Target) -> Lines {
         Target::Path(p) => PathBuf::from(p),
         Target::Agent(b) => PathBuf::from(agent(b)?.home),
     };
+    // Links resolved here, as you see them: from now on (and in the helper, which follows no
+    // link) the path names the real file.
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
     let what = match on {
         Target::Path(p) => p.clone(),
         Target::Agent(b) => format!("the agent \"{b}\"'s home ({})", path.display()),
@@ -389,11 +410,15 @@ fn grant(allow: bool, to: &Grantee, write: bool, on: &Target) -> Lines {
         if show && started.elapsed().as_secs() >= 1 {
             eprint!("\r\x1b[K");
         }
-        left = done.not_owned.len();
-        // Files inside that agents wrote: the helper updates those, for the person only.
-        if left > 0 && !running_as_agent() && as_helper(&path).is_ok() {
-            left = 0;
+        // Files inside that agents wrote: the helper updates those, for the person only. What's
+        // left is what still doesn't say what was asked (the helper leaves other people's files,
+        // and files with other links, alone).
+        if !done.not_owned.is_empty() && !running_as_agent() {
+            let _ = as_helper(&path);
         }
+        // (Read-only is read where the OS has no separate "deny write".)
+        let plain = |a: Option<Access>| a.map(|a| if a == Access::ReadOnly { Access::Read } else { a });
+        left = done.not_owned.iter().filter(|p| plain(acl::access_of(p, who).ok().flatten()) != plain(access)).count();
     } else if owner_is_agent && !running_as_agent() {
         // An agent's own files: you have full access to them, and the helper changes them for you.
         as_helper(&path)?;
@@ -405,7 +430,12 @@ fn grant(allow: bool, to: &Grantee, write: bool, on: &Target) -> Lines {
         ));
     }
     if allow {
-        pass_through(&path, who);
+        pass_through(&path, who).map_err(|e| {
+            format!(
+                "{} was shared, but ctx couldn't open the way to it through every folder above, so {whom} may not reach it yet: {e}",
+                path.display()
+            )
+        })?;
     } else if !write && meta.uid() == mine {
         // Its way here may still be open (a folder it passes through toward something else), and
         // the file's own mode may let anyone read it: close it outright.
@@ -546,6 +576,8 @@ pub struct AgentShown {
     /// The spaces it's in.
     spaces: Vec<String>,
     colour: Option<String>,
+    /// Locked (`ctx lock agent`): nothing may start as it. `None`: couldn't tell.
+    locked: Option<bool>,
     /// Problems: a ctx-agent.toml the agent replaced, a grant that no longer holds.
     warnings: Vec<String>,
     tabs: Vec<u64>,
@@ -621,6 +653,7 @@ pub fn shown(a: &Account) -> AgentShown {
         limits,
         spaces: accounts::spaces_of(&a.name).into_iter().map(|s| s.name).collect(),
         colour,
+        locked: locked(&a.name),
         warnings,
         tabs,
     }
@@ -633,6 +666,9 @@ pub fn summary(s: &AgentShown) -> String {
     let admins: Vec<&str> =
         s.home_access.iter().filter(|h| h.access.contains("write") && h.who != "you").map(|h| h.who.as_str()).collect();
     let mut line = format!("{}{full}: home {}", s.name, s.home);
+    if s.locked == Some(true) {
+        line.push_str(", locked");
+    }
     if !admins.is_empty() {
         line.push_str(&format!(", administered by {}", admins.join(", ")));
     }
@@ -682,6 +718,9 @@ fn show(name: &str, format: Format) -> Out {
                 format!(" ({})", s.full_name)
             };
             out.line(format!("Agent \"{}\"{full}: account {}, uid {}, home {}", s.name, s.name, s.uid, s.home));
+            if s.locked == Some(true) {
+                out.line(format!("  Locked: nothing may start as it (`ctx unlock agent {}`).", quote(&s.name)));
+            }
             if s.home_access.is_empty() {
                 out.line("  Nobody else may use its home.");
             }

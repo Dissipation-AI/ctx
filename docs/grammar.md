@@ -327,6 +327,8 @@ ctx help ["<text>"]
 - `ctx show agent "email-agent"`: Its account, administrators, grants, limits and tabs.
 - `ctx limit agent "email-agent" to 8 GB of memory`: Also: 200 processes, low priority, normal priority, nothing.
 - `ctx rename agent "email-agent" to "Email"`: The full name shown beside the account name.
+- `ctx lock agent "email-agent"`: Stop everything it runs, and let nothing start as it (no tab, login or scheduled job) until it's unlocked. Its files stay.
+- `ctx unlock agent "email-agent"`: It may start again; nothing it ran is restarted.
 - `ctx reset agent "email-agent"`: Rewrite its ctx-agent.toml as yours, with the defaults (after it replaced the file).
 - `ctx set up agent "email-agent"`: Install ctx's hooks and skills for each agent program it can run (done when it's made; again after you add or update one).
 - `ctx remove agent "email-agent"`: Delete the account; its home stays. Add `with its files` to trash it too.
