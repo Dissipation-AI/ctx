@@ -413,15 +413,18 @@ pub fn set_locked(name: &str, locked: bool) -> Result<(), String> {
 const DISABLED: &str = ";DisabledUser;";
 
 /// Whether the account is locked ([`set_locked`]). `None`: this process can't tell (Linux keeps
-/// expiry dates in /etc/shadow, which only root reads).
+/// expiry dates in /etc/shadow, which only root reads; macOS may hide the attribute from others).
 pub fn is_locked(name: &str) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
         let out = run("dscl", &[".", "-read", &format!("/Users/{name}"), "AuthenticationAuthority"]);
         match out {
             Ok(text) => Some(text.contains(DISABLED)),
-            // No such attribute: an account without one isn't disabled.
-            Err(e) if e.contains("No such key") => Some(false),
+            // No such attribute: an account without one isn't disabled. Only root can be sure it
+            // is missing: other accounts may not be shown it (seen on GitHub's macOS 15 runners,
+            // where a disabled agent read as "No such key" to its admin), so they ask root.
+            // SAFETY: geteuid has no preconditions.
+            Err(e) if e.contains("No such key") => (unsafe { libc::geteuid() } == 0).then_some(false),
             Err(_) => None,
         }
     }
