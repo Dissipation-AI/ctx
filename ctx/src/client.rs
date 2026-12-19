@@ -223,8 +223,7 @@ fn start_through_app(program: &std::path::Path) -> Result<(), NoServer> {
     if out.status.success() { Ok(()) } else { Err(NoServer(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
 }
 
-/// Start the server as a LaunchAgent (never as our own child: it would inherit this terminal's
-/// macOS permissions).
+/// Start the server for this account.
 fn start_server(paths: &Paths) -> Result<(), NoServer> {
     if Paths::is_custom() {
         return Err(NoServer(format!(
@@ -234,12 +233,42 @@ fn start_server(paths: &Paths) -> Result<(), NoServer> {
     }
     let exe = std::env::current_exe().map_err(|e| NoServer(format!("Couldn't find the ctx program: {e}")))?;
     let exe = exe.canonicalize().unwrap_or(exe);
-    if let Some(app) = app_program(&exe, paths) {
+    if cfg!(target_os = "macos") { start_launchd(&exe, paths) } else { start_detached(&exe, paths) }
+}
+
+/// Linux: no launchd and, for agents, no systemd user manager (CTXOS turns it off for them), so
+/// the server is a detached child in its own session, outliving this command (logind's default
+/// KillUserProcesses=no) and staying in the account's slice and confinement.
+fn start_detached(exe: &std::path::Path, paths: &Paths) -> Result<(), NoServer> {
+    use std::os::unix::process::CommandExt;
+    let _ = std::fs::create_dir_all(&paths.data);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.server_log())
+        .map_err(|e| NoServer(format!("Couldn't open {}: {e}", paths.server_log().display())))?;
+    let err = log.try_clone().map_err(|e| NoServer(e.to_string()))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("server").stdin(std::process::Stdio::null()).stdout(log).stderr(err);
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut child = cmd.spawn().map_err(|e| NoServer(format!("Couldn't start the ctx server: {e}")))?;
+    // Reaped by a thread so it never lingers as a zombie of this (short-lived) client.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// macOS: start the server as a LaunchAgent (never as our own child: it would inherit this
+/// terminal's macOS permissions).
+fn start_launchd(exe: &std::path::Path, paths: &Paths) -> Result<(), NoServer> {
+    if let Some(app) = app_program(exe, paths) {
         return start_through_app(&app);
     }
     let _ = std::fs::create_dir_all(&paths.data);
     let plist_file = plist_path();
-    let wanted = plist(&exe, &paths.server_log());
+    let wanted = plist(exe, &paths.server_log());
     let uid = ctx_server::sys::uid();
     let domain = format!("gui/{uid}");
     // Registered already (CTX.app registers its own copy with SMAppService): just start it,
