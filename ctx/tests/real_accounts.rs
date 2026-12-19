@@ -343,7 +343,21 @@ fn agents_are_accounts_and_the_os_decides_what_they_reach() {
     let o = s.ctx(&["switch", "to", "agent", &b]);
     assert!(o.code != 0 && format!("{}{}", o.stdout, o.stderr).contains("is locked"), "{} {}", o.stdout, o.stderr);
     let o = s.ctx(&["show", "agent", &b]).ok().stdout.clone();
-    assert!(o.contains("Locked: nothing may start as it"), "{o}");
+    let dscl = |sudo: bool| {
+        let mut c = Command::new(if sudo { "sudo" } else { "dscl" });
+        if sudo {
+            c.args(["-n", "dscl"]);
+        }
+        let out = c.args([".", "-read", &format!("/Users/{b}"), "AuthenticationAuthority"]).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    assert!(
+        o.contains("Locked: nothing may start as it"),
+        "{o}\nAuthenticationAuthority as you: {}as root: {}helper: {}",
+        if cfg!(target_os = "macos") { dscl(false) } else { String::new() },
+        if cfg!(target_os = "macos") { dscl(true) } else { String::new() },
+        log()
+    );
     assert!(s.ctx(&["list", "agents"]).ok().stdout.contains(&format!("{b}: home {}, locked", home_of(&b).display())));
     if cfg!(target_os = "linux") {
         // Not only ctx: root's su into it is refused too (its account has expired).
