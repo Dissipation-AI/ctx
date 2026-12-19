@@ -419,12 +419,14 @@ pub fn is_locked(name: &str) -> Option<bool> {
     {
         let out = run("dscl", &[".", "-read", &format!("/Users/{name}"), "AuthenticationAuthority"]);
         match out {
-            Ok(text) => Some(text.contains(DISABLED)),
-            // No such attribute: an account without one isn't disabled. Only root can be sure it
-            // is missing: other accounts may not be shown it (seen on GitHub's macOS 15 runners,
-            // where a disabled agent read as "No such key" to its admin), so they ask root.
+            Ok(text) if text.contains(DISABLED) => Some(true),
+            Ok(text) if text.contains("AuthenticationAuthority:") => Some(false),
+            // No such attribute (dscl says so on stderr and still exits 0): an account without one
+            // isn't disabled. Only root can be sure it is missing: other accounts may not be shown
+            // it (GitHub's macOS 15 runner: a disabled agent's attribute read as "No such key" to
+            // its admin, as ";DisabledUser;" to root), so they ask the helper.
             // SAFETY: geteuid has no preconditions.
-            Err(e) if e.contains("No such key") => (unsafe { libc::geteuid() } == 0).then_some(false),
+            Ok(_) => (unsafe { libc::geteuid() } == 0).then_some(false),
             Err(_) => None,
         }
     }
