@@ -138,6 +138,16 @@ pub enum HelperRequest {
         entry: EntryFor,
         grant: Option<Grant>,
     },
+    /// Lock an agent's account (the OS refuses every way in, and its processes are stopped),
+    /// or unlock it (it may start again; nothing is restarted).
+    SetLocked {
+        name: String,
+        locked: bool,
+    },
+    /// Whether an agent's account is locked.
+    Locked {
+        name: String,
+    },
     /// Whether an agent's account may read (or write) `path`, as the OS would answer it.
     MayAccess {
         account: String,
@@ -154,8 +164,9 @@ pub enum HelperReply {
     Refused { message: String },
 }
 
-/// The helper's own version: what it understands. 1 started tabs; 2 makes and removes accounts.
-pub const HELPER_VERSION: u32 = 3;
+/// The helper's own version: what it understands. 1 started tabs; 2 makes and removes accounts;
+/// 4 locks and unlocks them.
+pub const HELPER_VERSION: u32 = 4;
 
 /// Ask the helper something (no terminal attached). Only the owner's account gets answers.
 pub fn ask(req: &HelperRequest) -> Result<HelperReply, String> {
