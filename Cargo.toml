@@ -11,6 +11,7 @@ members = [
     "ctx-launch",
     "ctx-helper",
     "ctx-accounts",
+    "ctx-fence",
     "ctx-sessions",
 ]
 

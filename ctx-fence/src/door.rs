@@ -1,0 +1,309 @@
+//! The door: the one way anything starts as an account, and where its fences go on. sshd runs
+//! `ctx-fence door` as its forced command for `ctx-agents` (already the account, by then); the
+//! helper runs [`enter`] after it has become the account for a tab. Either way: check the
+//! account may start, fence it (no_new_privs, seccomp, then Landlock), and exec. The fences pass
+//! to every child and can't be removed.
+
+use crate::config::{self, Account, Desired, GrantAccess, Kind, State};
+use crate::sys::{Fail, Res};
+use std::path::PathBuf;
+
+const SFTP: &str = "/usr/lib/openssh/sftp-server";
+
+/// The account's own runtime folder (ctx's socket): made at login by `ctx-fence pam-session`.
+pub fn runtime_dir(name: &str) -> PathBuf {
+    PathBuf::from("/run/ctx-fence/run").join(name)
+}
+
+/// The folders the account may read (and execute from) and read and write.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct Paths {
+    pub read: Vec<PathBuf>,
+    pub write: Vec<PathBuf>,
+}
+
+/// `{name}` in a machine.toml door path is the account's name.
+fn expand(p: &str, name: &str) -> PathBuf {
+    PathBuf::from(p.replace("{name}", name))
+}
+
+/// What `a` may reach (ctx-os SPEC "ctxos launch" step 6, plus what it observes).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn paths(d: &Desired, a: &Account) -> Paths {
+    let m = &d.machine;
+    let name = &a.name;
+    let mut read: Vec<PathBuf> =
+        ["/usr", "/etc", "/opt", "/var/lib", "/proc", "/sys"].iter().map(PathBuf::from).collect();
+    // /etc/resolv.conf is a link into this folder on systemd-resolved machines: no DNS without it.
+    read.push("/run/systemd/resolve".into());
+    read.extend(m.door.read.iter().map(|p| expand(p, name)));
+    // The ctx folders of the accounts it observes (apply gives it read access there).
+    for b in d.accounts.values().filter(|b| b.state == State::Active && b.name != a.name && a.observes_name(&b.name)) {
+        read.push(m.home_root.join(&b.name).join(crate::plan::CTX_DATA));
+    }
+    let mut write: Vec<PathBuf> = vec![
+        m.home_root.join(name),
+        "/tmp".into(),
+        "/var/tmp".into(),
+        "/dev/shm".into(),
+        runtime_dir(name),
+        m.spaces_root.clone(),
+    ];
+    if let Some(s) = &m.scratch_root {
+        write.push(s.join(name));
+    }
+    write.extend(m.door.write.iter().map(|p| expand(p, name)));
+    for dev in
+        ["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/pts", "/dev/ptmx"]
+    {
+        write.push(dev.into());
+    }
+    for e in std::fs::read_dir("/dev").into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("nvidia") {
+            write.push(e.path());
+        }
+    }
+    for g in &a.grants {
+        match g.access {
+            GrantAccess::Read => read.push(g.path.clone()),
+            GrantAccess::Write => write.push(g.path.clone()),
+        }
+    }
+    Paths { read, write }
+}
+
+/// The record, and `name`'s file in it, if `name` may start now: active, fenced (an agent or a
+/// service; people aren't fenced) and not locked.
+pub fn may_start(name: &str) -> Res<(Desired, Account)> {
+    let d = Desired::load(&config::etc()).map_err(|e| Fail::noperm(format!("the record doesn't load: {e}")))?;
+    let a = d.accounts.get(name).cloned().ok_or_else(|| Fail::noperm(format!("{name} isn't in the record")))?;
+    if a.kind == Kind::Human {
+        return Err(Fail::noperm(format!("{name} is a person: the door fences agents and services")));
+    }
+    if a.state != State::Active {
+        return Err(Fail::noperm(format!("{name} isn't active")));
+    }
+    if crate::plan::lock_path(name).exists() {
+        return Err(Fail::noperm(format!("{name} is locked")));
+    }
+    Ok((d, a))
+}
+
+/// The environment the door gives every account it starts: its own runtime folder, `/tmp`
+/// (private per account, from pam_namespace), the spaces folder, and machine.toml's PATH folders
+/// first.
+pub fn environment(d: &Desired, name: &str, path: &str) -> Vec<(String, String)> {
+    let path: Vec<&str> =
+        path.split(':').filter(|p| !p.is_empty() && !d.machine.door.path.iter().any(|x| x == p)).collect();
+    let mut first: Vec<String> = d.machine.door.path.clone();
+    first.extend(path.iter().map(|p| p.to_string()));
+    vec![
+        ("PATH".into(), first.join(":")),
+        ("XDG_RUNTIME_DIR".into(), runtime_dir(name).display().to_string()),
+        ("TMPDIR".into(), "/tmp".into()),
+        // ctx's own name for where spaces are (ctx-accounts::accounts::spaces_dir).
+        ("CTX_SPACES_DIR".into(), d.machine.spaces_root.display().to_string()),
+    ]
+}
+
+/// sshd's forced command: the caller is the account already.
+pub fn ssh() -> Res<i32> {
+    let name = crate::caller::login_name();
+    let (d, a) = may_start(&name)?;
+    let user = crate::sys::Observe::user(&crate::sys::Machine, &name).ok_or_else(|| Fail::noperm("no such account"))?;
+    let shell = if user.shell.is_empty() { "/bin/bash".to_string() } else { user.shell.clone() };
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    // SAFETY: single-threaded; nothing else reads the environment meanwhile.
+    unsafe {
+        for (k, v) in environment(&d, &name, &path) {
+            std::env::set_var(k, v);
+        }
+    }
+    confine(&d, &a)?;
+    let command = std::env::var("SSH_ORIGINAL_COMMAND").ok();
+    let argv: Vec<String> = match command.as_deref().map(str::trim) {
+        None | Some("") => {
+            // A login shell: argv[0] starting with '-'.
+            let base = shell.rsplit('/').next().unwrap_or("sh");
+            vec![shell.clone(), format!("-{base}")]
+        }
+        Some(c) if c == SFTP || c == "internal-sftp" || c.starts_with(&format!("{SFTP} ")) => {
+            vec![SFTP.into(), SFTP.into()]
+        }
+        Some(c) => vec![shell.clone(), shell.clone(), "-c".into(), c.into()],
+    };
+    exec(&argv)
+}
+
+/// execv(argv[0]) with argv[1..] as its argument vector; returns only on failure.
+pub fn exec(argv: &[String]) -> Res<i32> {
+    use std::ffi::CString;
+    let prog = CString::new(argv[0].clone()).map_err(|_| Fail::failed("bad program"))?;
+    let args: Vec<CString> = argv[1..]
+        .iter()
+        .map(|s| CString::new(s.clone()).map_err(|_| Fail::usage("an argument holds a NUL byte")))
+        .collect::<Res<_>>()?;
+    let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    // SAFETY: NUL-terminated strings and a null-terminated vector that outlive the call.
+    unsafe { libc::execv(prog.as_ptr(), ptrs.as_ptr()) };
+    Err(Fail::failed(format!("couldn't run {}: {}", argv[0], std::io::Error::last_os_error())))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn confine(_d: &Desired, _a: &Account) -> Res<()> {
+    Err(Fail::config("the door fences with Landlock and seccomp, which only Linux has"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn confine(d: &Desired, a: &Account) -> Res<()> {
+    // SAFETY: prctl with constant arguments.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(Fail::failed("couldn't set no_new_privs"));
+    }
+    seccomp::apply().map_err(|e| Fail::config(format!("seccomp: {e}")))?;
+    landlock(d, a)
+}
+
+#[cfg(target_os = "linux")]
+fn landlock(d: &Desired, a: &Account) -> Res<()> {
+    use landlock::{
+        ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
+        path_beneath_rules,
+    };
+    let abi = ABI::V6;
+    let p = paths(d, a);
+    let err = |e: landlock::RulesetError| Fail::config(format!("Landlock (ABI 6 or newer needed): {e}"));
+    let status = Ruleset::default()
+        // No weaker fallback: a kernel without ABI 6 refuses the login.
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(abi))
+        .map_err(err)?
+        .scope(Scope::from_all(abi))
+        .map_err(err)?
+        .create()
+        .map_err(err)?
+        .add_rules(path_beneath_rules(&p.read, AccessFs::from_read(abi)))
+        .map_err(err)?
+        .add_rules(path_beneath_rules(&p.write, AccessFs::from_all(abi)))
+        .map_err(err)?
+        .restrict_self()
+        .map_err(err)?;
+    if status.ruleset != landlock::RulesetStatus::FullyEnforced {
+        return Err(Fail::config(format!("Landlock isn't fully enforced here ({:?})", status.ruleset)));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub mod seccomp {
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
+        TargetArch,
+    };
+    use std::collections::BTreeMap;
+
+    /// Syscalls that return EPERM (SPEC "the door" step 5).
+    pub fn denied() -> Vec<i64> {
+        vec![
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_move_mount,
+            libc::SYS_open_tree,
+            libc::SYS_fsopen,
+            libc::SYS_fsmount,
+            libc::SYS_fsconfig,
+            libc::SYS_bpf,
+            libc::SYS_keyctl,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_perf_event_open,
+            libc::SYS_userfaultfd,
+            libc::SYS_kexec_load,
+            libc::SYS_kexec_file_load,
+            libc::SYS_init_module,
+            libc::SYS_finit_module,
+            libc::SYS_delete_module,
+            libc::SYS_acct,
+            libc::SYS_swapon,
+            libc::SYS_swapoff,
+        ]
+    }
+
+    /// Every namespace flag `clone` takes.
+    pub const NAMESPACES: [u64; 8] = [
+        libc::CLONE_NEWNS as u64,
+        libc::CLONE_NEWCGROUP as u64,
+        libc::CLONE_NEWUTS as u64,
+        libc::CLONE_NEWIPC as u64,
+        libc::CLONE_NEWUSER as u64,
+        libc::CLONE_NEWPID as u64,
+        libc::CLONE_NEWNET as u64,
+        0x80, // CLONE_NEWTIME
+    ];
+
+    fn arch() -> Result<TargetArch, String> {
+        TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("{e:?}"))
+    }
+
+    /// The filters, in the order they're installed. Each one kills the process on another
+    /// architecture's system calls (i386 or arm32 compatibility).
+    pub fn programs() -> Result<Vec<BpfProgram>, String> {
+        let e = |e: seccompiler::BackendError| e.to_string();
+        let mut rules: BTreeMap<i64, Vec<SeccompRule>> = denied().into_iter().map(|n| (n, Vec::new())).collect();
+        // clone with any namespace flag: one rule per flag (rules are alternatives).
+        let clone_rules = NAMESPACES
+            .iter()
+            .map(|f| {
+                SeccompRule::new(vec![
+                    SeccompCondition::new(0, SeccompCmpArgLen::Qword, SeccompCmpOp::MaskedEq(*f), *f).map_err(e)?,
+                ])
+                .map_err(e)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        rules.insert(libc::SYS_clone, clone_rules);
+        let deny = SeccompFilter::new(rules, SeccompAction::Allow, SeccompAction::Errno(libc::EPERM as u32), arch()?)
+            .map_err(e)?;
+        // clone3 passes its flags in memory the filter can't read: ENOSYS makes libc use clone.
+        let clone3 = SeccompFilter::new(
+            [(libc::SYS_clone3, Vec::new())].into(),
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::ENOSYS as u32),
+            arch()?,
+        )
+        .map_err(e)?;
+        let mut out: Vec<BpfProgram> = vec![deny.try_into().map_err(e)?, clone3.try_into().map_err(e)?];
+        if cfg!(target_arch = "x86_64") {
+            out.push(no_x32());
+        }
+        Ok(out)
+    }
+
+    /// x32 system calls share x86_64's architecture number but set bit 30 of the call number:
+    /// kill the process on any.
+    fn no_x32() -> BpfProgram {
+        use seccompiler::sock_filter;
+        const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+        const JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+        const RET_K: u16 = 0x06; // BPF_RET | BPF_K
+        vec![
+            sock_filter { code: LD_W_ABS, jt: 0, jf: 0, k: 0 }, // seccomp_data.nr
+            sock_filter { code: JSET_K, jt: 0, jf: 1, k: 0x4000_0000 },
+            sock_filter { code: RET_K, jt: 0, jf: 0, k: 0x8000_0000 }, // SECCOMP_RET_KILL_PROCESS
+            sock_filter { code: RET_K, jt: 0, jf: 0, k: 0x7fff_0000 }, // SECCOMP_RET_ALLOW
+        ]
+    }
+
+    pub fn apply() -> Result<(), String> {
+        for p in programs()? {
+            seccompiler::apply_filter(&p).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
