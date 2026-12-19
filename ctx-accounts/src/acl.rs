@@ -258,6 +258,8 @@ impl Node {
         self.st.st_gid
     }
     /// Hard links to it (a file with more than one is also somewhere else).
+    // st_nlink is u16 on macOS, u32 or u64 on Linux depending on the architecture.
+    #[allow(clippy::unnecessary_cast)]
     pub fn nlink(&self) -> u64 {
         self.st.st_nlink as u64
     }

@@ -507,8 +507,7 @@ impl Terminal for Ghostty {
         // room for all of them, or the cursor lands inside the line and the shell's first output
         // (zsh's `%` mark) writes over its tail.
         let n = (text.chars().count() as u16).div_ceil(cols.max(1)).clamp(1, rows.saturating_sub(1).max(1));
-        let bottom_free =
-            cy + n < rows && (rows - n..rows).all(|r| self.active_row(r, false).trim().is_empty());
+        let bottom_free = cy + n < rows && (rows - n..rows).all(|r| self.active_row(r, false).trim().is_empty());
         let (seq, event_row) = if bottom_free {
             // Room below: insert lines at the anchor, pushing the prompt (and cursor) down.
             (format!("\x1b7\x1b[{r};1H\x1b[{n}L\x1b[2K{line}\x1b8\x1b[{n}B", r = anchor + 1), anchor)
@@ -518,7 +517,14 @@ impl Terminal for Ghostty {
         } else {
             // Screen full: scroll everything up n rows (the top rows go to scrollback), then
             // insert lines just above the prompt, which brings the prompt back to its row.
-            (format!("\x1b7\x1b[{rows};1H{nl}\x1b[{r};1H\x1b[{n}L\x1b[2K{line}\x1b8", nl = "\n".repeat(n as usize), r = anchor - n + 1), anchor - n)
+            (
+                format!(
+                    "\x1b7\x1b[{rows};1H{nl}\x1b[{r};1H\x1b[{n}L\x1b[2K{line}\x1b8",
+                    nl = "\n".repeat(n as usize),
+                    r = anchor - n + 1
+                ),
+                anchor - n,
+            )
         };
         self.t.vt_write(seq.as_bytes());
         let _ = self.t.events().count();
