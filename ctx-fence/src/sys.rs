@@ -136,6 +136,8 @@ pub trait Observe {
     /// `lstat`.
     fn stat(&self, path: &Path) -> Option<Stat>;
     fn read(&self, path: &Path) -> Option<Vec<u8>>;
+    /// Where a link points.
+    fn read_link(&self, path: &Path) -> Option<PathBuf>;
     fn list(&self, dir: &Path) -> Vec<String>;
     /// Whether the account's expiry date has passed (`None`: can't tell).
     fn expired(&self, name: &str) -> Option<bool>;
@@ -263,6 +265,9 @@ impl Observe for Machine {
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
         std::fs::read(path).ok()
     }
+    fn read_link(&self, path: &Path) -> Option<PathBuf> {
+        std::fs::read_link(path).ok()
+    }
     fn list(&self, dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir)
             .into_iter()
@@ -316,7 +321,7 @@ impl Observe for Machine {
 }
 
 /// A fake machine for tests: everything in maps.
-#[cfg(test)]
+#[cfg(any(test, feature = "fake"))]
 #[derive(Default, Clone)]
 pub struct Fake {
     pub users: BTreeMap<String, User>,
@@ -330,7 +335,7 @@ pub struct Fake {
     pub quotas: BTreeMap<PathBuf, BTreeMap<u32, u64>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fake"))]
 impl Observe for Fake {
     fn user(&self, name: &str) -> Option<User> {
         self.users.get(name).cloned()
@@ -352,6 +357,9 @@ impl Observe for Fake {
     }
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
         self.files.get(path).map(|f| f.1.clone())
+    }
+    fn read_link(&self, path: &Path) -> Option<PathBuf> {
+        self.files.get(path).filter(|f| f.0.link).map(|f| PathBuf::from(String::from_utf8_lossy(&f.1).into_owned()))
     }
     fn list(&self, dir: &Path) -> Vec<String> {
         self.files
@@ -390,6 +398,25 @@ impl Observe for Fake {
         v.extend(self.passes.iter().filter(|g| g.0 == path).map(|g| g.1));
         v
     }
+}
+
+/// One machine-wide lock for sentences that change things: two makes can't take the same uid,
+/// and an apply never runs beside a remove. `lock` doesn't wait for it: the kill switch is
+/// never late. A machine's own tools take it too, and the hooks it runs don't (their
+/// caller holds it).
+pub fn exclusive() -> Res<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let _ = std::fs::create_dir_all("/run/ctx-fence");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/run/ctx-fence/ctx-fence.lock")
+        .map_err(|e| Fail::failed(format!("/run/ctx-fence/ctx-fence.lock: {e}")))?;
+    // SAFETY: flock on a descriptor we hold; released when the file closes at exit.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(Fail::failed("couldn't take /run/ctx-fence/ctx-fence.lock"));
+    }
+    Ok(f)
 }
 
 /// Write `content` to `path` atomically: a temporary file beside it, then a rename. Root's

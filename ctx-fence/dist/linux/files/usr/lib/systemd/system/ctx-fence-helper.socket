@@ -1,0 +1,14 @@
+[Unit]
+Description=ctx-fence helper: account sentences and tab starts for accounts other than root
+
+[Socket]
+ListenStream=/run/ctx-fence/helper.sock
+# Anyone may connect; the kernel tells the helper who did, and each sentence checks its caller.
+SocketMode=0666
+DirectoryMode=0755
+Accept=yes
+MaxConnections=64
+MaxConnectionsPerSource=16
+
+[Install]
+WantedBy=sockets.target

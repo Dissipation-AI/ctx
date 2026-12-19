@@ -17,3 +17,7 @@ toml.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
 seccompiler = "0.5.0"
+
+[features]
+# The in-memory machine the planner's tests use, for other crates' tests.
+fake = []

@@ -6,6 +6,9 @@
 //! Why not sudo: the door sets no_new_privs (Landlock requires it), which stops every setuid
 //! program. A socket needs none.
 //!
+//! It also starts tabs as accounts for ctx (`crate::start`): a request that is a JSON object with
+//! a terminal attached, not an array of words.
+//!
 //! Protocol: the client sends one line, a JSON array of strings (the words after `ctx-fence`).
 //! The helper answers with frames: a tag byte (`o` stdout, `e` stderr), a decimal length, `\n`,
 //! that many bytes; and finally `x<code>\n`.
@@ -102,8 +105,15 @@ pub fn serve() -> Res<i32> {
     let sock = unsafe { UnixStream::from_raw_fd(0) };
     let uid = peer_uid(sock.as_raw_fd()).ok_or_else(|| Fail::failed("couldn't tell who connected"))?;
     sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let mut line = String::new();
-    BufReader::new((&sock).take(64 * 1024)).read_line(&mut line).map_err(|e| Fail::failed(e.to_string()))?;
+    let (first, tty) = crate::start::receive(sock.as_raw_fd()).ok_or_else(|| Fail::failed("no request"))?;
+    // A tab to start (with its terminal attached): this process holds its session until it ends.
+    if let Some(s) = crate::start::parse(&first) {
+        sock.set_read_timeout(None).ok();
+        crate::start::serve(&sock, uid, s, tty);
+        return Ok(0);
+    }
+    drop(tty);
+    let line = String::from_utf8_lossy(&first).into_owned();
     let mut out = &sock;
     let mut frame = |tag: u8, body: &[u8]| {
         let _ = out.write_all(&[tag]);

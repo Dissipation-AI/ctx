@@ -1,0 +1,5 @@
+# ctx-fence's helper opens a session with this service when it starts a tab as an account, as
+# sshd does for a login: the account's slice (pam_systemd), private /tmp (pam_namespace) and
+# whatever the machine adds. ctx-fence has checked the account and the caller; no password.
+account   include   common-account
+session   include   common-session

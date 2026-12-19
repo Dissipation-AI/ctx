@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then
+	systemctl disable -q --now ctx-fence-helper.socket || true
+	pam-auth-update --package --remove ctx-fence || true
+fi
+exit 0

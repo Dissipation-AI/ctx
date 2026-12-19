@@ -440,6 +440,11 @@ pub enum Change {
 /// Change `name`'s file under the caller's authority, commit, apply, run the hooks.
 pub fn change(name: &str, c: &Change) -> Res<i32> {
     let who = caller::authority()?;
+    change_as(name, c, &who)
+}
+
+/// [`change`] under `who`'s authority (checked here).
+pub fn change_as(name: &str, c: &Change, who: &Authority) -> Res<i32> {
     who.may_manage(name)?;
     apply::require_clean()?;
     let d = Desired::load(&config::etc()).map_err(Fail::config)?;
@@ -490,9 +495,7 @@ pub fn change(name: &str, c: &Change) -> Res<i32> {
             format!("{name} {} the group {group}", if *on { "joins" } else { "leaves" })
         }
         Change::Manages { namespace, on } => {
-            if !matches!(who, Authority::You(_)) {
-                return Err(Fail::noperm("only you give or take a namespace"));
-            }
+            // An executive gives namespaces too; pm_allows below checks that.
             toggle(&mut a.manages, namespace, *on);
             format!("{name} {} {namespace}", if *on { "manages" } else { "no longer manages" })
         }

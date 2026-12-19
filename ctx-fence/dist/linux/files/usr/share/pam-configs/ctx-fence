@@ -1,0 +1,8 @@
+Name: ctx-fence: private /tmp and a runtime folder for fenced accounts
+Default: yes
+Priority: 1
+Session-Type: Additional
+Session:
+	[success=2 default=ignore]	pam_succeed_if.so quiet user notingroup ctx-agents
+	required	pam_namespace.so
+	required	pam_exec.so quiet /usr/bin/ctx-fence pam-session

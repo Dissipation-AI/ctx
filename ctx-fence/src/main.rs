@@ -1,22 +1,10 @@
 //! `ctx-fence`: accounts for agents, services and people, kept in a git record, fenced by the
 //! door. See ctx's SPEC.md, "Terminal, accounts, machine".
 
-mod accounts;
-mod apply;
-mod caller;
-mod config;
-mod door;
-mod helper;
-mod hooks;
-mod lock;
-mod ls;
-mod pam;
-mod plan;
-mod sys;
-
-use accounts::{Change, MakeArgs};
-use config::{GrantAccess, Kind, Limits};
-use sys::{Fail, Res};
+use ctx_fence::accounts::{self, Change, MakeArgs};
+use ctx_fence::config::{self, GrantAccess, Kind, Limits};
+use ctx_fence::sys::{self, Fail, Res};
+use ctx_fence::{apply, caller, door, helper, lock, ls, pam};
 
 const USAGE: &str = r##"ctx-fence: accounts for agents, services and people, and the door they start through.
 
@@ -28,7 +16,7 @@ const USAGE: &str = r##"ctx-fence: accounts for agents, services and people, and
   allow agent "a" to read|write "/path" | space "s" | project "s/p"
   forbid agent "a" to read|write "/path" | space "s" | project "s/p"   (forbid … to write leaves read)
   allow|forbid agent "a" to join group "g"
-  allow|forbid agent "a" to manage "namespace"         only you give namespaces
+  allow|forbid agent "a" to manage "namespace"         you, or an executive
   allow|forbid agent "a" to maintain service "s"
   allow|forbid agent "a" to observe agent "b"         or "namespace/*"
   limit agent "a" to 8G of memory | 4G of swap | 50G of disk | 200 processes | cpu weight 100 | nothing
@@ -48,24 +36,6 @@ fn main() {
         }
     };
     std::process::exit(code);
-}
-
-/// One machine-wide lock for sentences that change things: two makes can't take the same uid,
-/// and an apply never runs beside a remove. `lock` doesn't wait for it: the kill switch is
-/// never late.
-fn exclusive() -> Res<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    let _ = std::fs::create_dir_all("/run/ctx-fence");
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/run/ctx-fence/ctx-fence.lock")
-        .map_err(|e| Fail::failed(format!("/run/ctx-fence/ctx-fence.lock: {e}")))?;
-    // SAFETY: flock on a descriptor we hold; released when the file closes at exit.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(Fail::failed("couldn't take /run/ctx-fence/ctx-fence.lock"));
-    }
-    Ok(f)
 }
 
 fn usage() -> Fail {
@@ -128,7 +98,7 @@ fn permission(words: &[String], on: bool) -> Res<i32> {
         ("observe", [ns]) if ns.ends_with("/*") => Change::Observes { target: ns.clone(), on },
         _ => return Err(usage()),
     };
-    let _l = exclusive()?;
+    let _l = sys::exclusive()?;
     accounts::change(&who, &c)
 }
 
@@ -168,7 +138,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
     match verb.as_str() {
         "make" => match rest {
             [w, s] if w == "space" => {
-                let _l = exclusive()?;
+                let _l = sys::exclusive()?;
                 accounts::space_new(&name(s)?)
             }
             [w, target, flags @ ..] if w == "project" => {
@@ -183,7 +153,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
                         _ => return Err(usage()),
                     }
                 }
-                let _l = exclusive()?;
+                let _l = sys::exclusive()?;
                 accounts::project_new(target, repo, scoped)
             }
             [k, ..] if kind_word(k).is_some() => {
@@ -198,7 +168,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
                     }
                 }
                 let who = caller::authority()?;
-                let _l = exclusive()?;
+                let _l = sys::exclusive()?;
                 let a = accounts::make(&m, &who)?;
                 println!("Made {} (uid {}).", a.name, a.uid);
                 Ok(0)
@@ -210,7 +180,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
             if !more.is_empty() {
                 return Err(usage());
             }
-            let _l = exclusive()?;
+            let _l = sys::exclusive()?;
             accounts::remove(&n)
         }
         "lock" => {
@@ -227,7 +197,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
             if !more.is_empty() {
                 return Err(usage());
             }
-            let _l = exclusive()?;
+            let _l = sys::exclusive()?;
             lock::unlock(&n)
         }
         "allow" => permission(rest, true),
@@ -239,7 +209,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
                 return Err(usage());
             }
             let l = limits(l)?;
-            let _l = exclusive()?;
+            let _l = sys::exclusive()?;
             accounts::change(&n, &Change::Limits(l))
         }
         "rename" => {
@@ -248,7 +218,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
             if to != "to" {
                 return Err(usage());
             }
-            let _l = exclusive()?;
+            let _l = sys::exclusive()?;
             accounts::change(&n, &Change::FullName(full.clone()))
         }
         "colour" => {
@@ -258,7 +228,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
                 [c] => Some(c.clone()),
                 _ => return Err(usage()),
             };
-            let _l = exclusive()?;
+            let _l = sys::exclusive()?;
             accounts::change(&n, &Change::Colour(colour))
         }
         "show" => {
@@ -295,8 +265,8 @@ fn dispatch(args: &[String]) -> Res<i32> {
                     _ => return Err(usage()),
                 }
             }
-            let _l = exclusive()?;
             o.caller = caller::authority()?.name();
+            let _l = sys::exclusive()?;
             apply::apply(&o)
         }
         "door" => door::ssh(),
