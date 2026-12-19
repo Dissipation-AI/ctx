@@ -11,6 +11,18 @@ ctx is a terminal whose server keeps every shell as a **tab** with a number and 
 
 If ctx's hook is installed, your shell tool already runs each command in a tab named for your session (`Claude 4db0312f`, `Antigravity 8c1e…`). The tool reports "a pre-tool hook changed the arguments" each time; that is the hook, and it's expected. Plain commands work as usual and the tab keeps your folder and exported variables between calls. A background command gets its own copy of the tab, so a server you start keeps running after you finish. You don't need ctx sentences for ordinary work.
 
+### More terminals of your own: `CTX_SHELL`
+
+Start a command with `CTX_SHELL=<label>` to run it in another terminal of your session, `<session tab> - <label>`, opened on first use with your folder and exported variables, and kept between calls like your main one:
+
+```
+CTX_SHELL=web cd site && bun run build        # a terminal for the site, its own folder
+CTX_SHELL=api cd api && source .venv/bin/activate
+CTX_SHELL=api pytest -x                        # still in api/, venv still active
+```
+
+A terminal busy with a running program refuses the call (pick another label, or `ctx read`/`ctx wait` it; type into a REPL with the `interactive-programs` skill). A background command's note says which label reaches its tab. Each terminal keeps its own folder.
+
 ## CTX folders
 
 Every tab has these folders in its environment:

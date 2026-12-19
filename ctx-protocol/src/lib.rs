@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Bumped whenever a message changes shape. Client and server must match exactly.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Version of the `as json` / `as toon` schema. Printed as `"schema": 1`.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Largest message either side accepts (a whole `read everything` of a big tab fits).
@@ -259,6 +259,10 @@ pub enum Request {
         agent: Option<String>,
         /// A tab to copy: its folder, exported variables and command history, not what it's running.
         like: Option<TabRef>,
+        /// The tab this one is a child of (`open tab under`): it goes in that tab's window, after
+        /// its last descendant.
+        #[serde(default)]
+        under: Option<TabRef>,
     },
     CloseTab {
         tab: TabRef,
@@ -572,6 +576,9 @@ pub struct TabInfo {
     pub remote_command: Option<String>,
     /// Inside ssh: the remote machine's own name, as its shell reports it (`hostname`).
     pub remote_name: Option<String>,
+    /// The tab this one is a child of (`open tab under`), while that tab is open.
+    #[serde(default)]
+    pub parent: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1158,6 +1165,7 @@ mod tests {
                 name: Some("x".into()),
                 agent: None,
                 like: Some(TabRef::Name("Dev server".into())),
+                under: Some(TabRef::Number(4)),
             },
             Request::CloseTab { tab: tab.clone(), without_asking: true },
             Request::CloseWindow { window: WindowRef::Number(2), without_asking: false },

@@ -646,6 +646,145 @@ Because tabs persist and have names, they're shared resources:
   Nothing about a tab is tied to the agent that opened it, unless agents are configured (below).
 - All of it is in the activity log and badged in CTX.app, so it's always visible who touched what.
 
+### Tab tree: agents, their subagents and their shells (2026-12-05)
+
+Claude Code's own subagent view is a cramped TUI panel. ctx gets out of the agent's way (its
+native subagents run as they always did, with no extra skills or thinking) and gives the view
+instead: every agent session, every subagent and every shell they use is a tab, in the same
+window, arranged as a tree.
+
+- **Tabs have a parent.** `ctx open tab under "<tab>"` opens a tab as a child of another. It goes
+  in the parent's window, right after the parent's last descendant, so a tree's tabs stay
+  together in the tab bar. `list tabs` shows children indented under their parent (`as json`:
+  `parent`, a tab number). The parent is kept in the saved tab. Moving or closing a parent leaves
+  its children where they are; a child whose parent is gone becomes a root.
+- **Where an agent's tabs hang.** A harness started in a ctx tab has that tab (`CTX_TAB`) as its
+  root. Its session's shell tab (`Claude 4db0312f`) opens under it, and background and busy
+  copies (`Claude 4db0312f - npm run dev`, `Claude 4db0312f 2`) open under the session tab.
+  `CTX_PARENT_TAB`, when set, wins over `CTX_TAB`: harness plugins that live in the agent's
+  process (pi, opencode) set it to the session tab, so a child harness the agent spawns directly
+  (pi's subagent extension starts `pi -p` processes) nests under the parent session. A harness
+  started from the agent's shell is in the session tab already, so it nests there with no help.
+- **Subagents get two kinds of tab.** A subagent that runs inside its parent's process (Claude
+  Code's Agent tool, Antigravity's `invoke_subagent`) gets a **session tab** that shows its
+  transcript live (`ctx follow session …`, below), named for the session, its type and its id
+  (`Claude 4db0312f Explore a1b2c3`), under the parent's shell tab. Its shell commands run in its
+  own **shell tab** under that (`Claude 4db0312f Explore a1b2c3 shell`), with its own copies when
+  busy. A subagent that is its own process with no screen (pi's `pi -p` children) gets the same
+  pair. A subagent's tabs stay open when it finishes (its session tab says so), to be read later;
+  they're closed like any other tab.
+- **How ctx learns about subagents, per harness** (verified 2026-12-05):
+  - Claude Code 2.1: `SubagentStart` and `SubagentStop` hooks give `agent_id` and `agent_type`;
+    every `PreToolUse` inside a subagent carries the same `agent_id`. The transcript is
+    `<session transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`. The PreToolUse hook
+    notes the agent id with the call's other options, and the shell wrapper routes the command to
+    that subagent's shell tab.
+  - Antigravity CLI 1.5: hooks are `PreToolUse`/`PostToolUse` only. A subagent is a conversation
+    of its own; `~/.gemini/antigravity-cli/conversation_summaries.db` gives its
+    `parent_conversation_id`. The hook looks it up on a conversation's first call.
+  - pi 1.5: no built-in subagents; its example subagent extension spawns `pi --mode json -p
+    --no-session`. ctx's pi plugin is loaded in the child too: it sets `CTX_PARENT_TAB` in the
+    parent, and in a child with no screen it records the session itself (Sessions, below), since
+    `--no-session` saves nothing.
+- **CTX.app's overview** (⌘⇧O) draws the same tree: window → tab → child tabs → processes.
+
+### Picking one of your terminals: `CTX_SHELL`
+
+An agent has one shell tool, so it can't say which of its tabs a command is for. ctx reads a
+leading assignment instead, the way a shell reads `FOO=1 cmd`:
+
+```
+CTX_SHELL=server npm run dev        # runs in "Claude 4db0312f - server", opened on first use
+CTX_SHELL=server curl localhost:3000 # no: that tab is busy, so ctx says so (use another name)
+CTX_SHELL=db psql app               # a third terminal, state kept between calls
+```
+
+- The value is a label: letters, digits, `-`, `_`, or a quoted phrase. The tab is
+  `<session tab> - <label>`, the same name a background call gets (`CTX_SHELL='npm run dev'`
+  reaches the tab a background `npm run dev` started), opened under the session tab as a copy of
+  it (folder, exported variables) on first use.
+- It works the same in every hooked harness (Claude's shell wrapper, the Antigravity, Codex, Cursor,
+  pi and opencode hooks, `ctx mcp`, and ctx-harness), because they share one router.
+- A busy tab refuses as `run` always does; nothing is queued or typed into a running program.
+- Only a literal assignment at the very start counts. `export CTX_SHELL=x` changes nothing (each
+  call is routed before it runs), and a tab that isn't the agent's is reached with
+  `ctx run in "<tab>"`, as before.
+- Output of a background call names its label: `(running in tab "Claude 4db0312f - npm run dev";
+  CTX_SHELL='npm run dev' <command> runs there, ctx read "…" shows its output)`, so an agent learns
+  the mechanism without a skill. The `using-ctx` skill documents it too.
+
+### Sessions: one format for every harness
+
+Every harness keeps its sessions in its own format (Claude and pi: JSONL, Codex: JSONL rollouts,
+Antigravity: protobuf rows in SQLite, opencode: its own store). ctx reads them all into one
+format so they can be listed, watched, compared and reviewed alike.
+
+- **Format** (`ctx-session` v1, JSON Lines). The first line is the header:
+  `{"type":"session","format":1,"id","harness","harness_version","models":[…],"params":{…},"cwd",
+  "started","ended","parent":{"session","agent_id"},"agent_type","title","source"}`. `params` holds
+  what the harness recorded about how it ran: effort or thinking level, permission mode, tools
+  offered, temperature, system prompt (as text when recorded). Then one line per event, in order:
+  - `{"type":"message","role":"user"|"assistant"|"system","text","t","model"}`
+  - `{"type":"thinking","text","t"}` (when the harness keeps it)
+  - `{"type":"tool_call","id","tool","name","input","t"}`: `name` is the harness's own,
+    `tool` a common kind: `shell`, `read`, `write`, `edit`, `search`, `web`, `agent`, `todo`,
+    `other`.
+  - `{"type":"tool_result","id","output","error":bool,"t"}`
+  - `{"type":"usage","input_tokens","output_tokens","cache_read_tokens","model"}`
+  - `{"type":"subagent","id","agent_type","session"}`: where a subagent was started, with its own
+    session's id.
+  Fields a harness doesn't record are left out, never guessed.
+- **Sentences:**
+  - `ctx list sessions [by <harness>] [at <folder>] [up to <number>]`: newest first, with harness,
+    model, folder, title, size.
+  - `ctx show session "<id>"`: the transcript, readable (user and assistant text, each tool call
+    and a bounded slice of its output). `ctx follow session "<id>"` keeps printing as it grows;
+    subagent session tabs run this.
+  - `ctx export session "<id>" [blind] [as json]`: the session in the format above.
+  - `ctx review session "<id>" [with "<model>"]`: a blind review (below).
+  A session is named by its id, a unique prefix of it, or its file's path.
+- **Recording sessions that aren't saved.** A harness run with no session file (`pi
+  --no-session`) is recorded by ctx's plugin for it, in ctx's own data folder
+  (`<data>/sessions/<harness>/<id>.jsonl`, already in this format). ctx-harness writes this format
+  natively.
+
+### Reviewing sessions blind
+
+The point of one format: a model can judge a session without knowing who made it, so Antigravity
+can't call every Antigravity session great.
+
+- `blind` strips everything that tells who or what produced the session: the header is cut to
+  `{"type":"session","format":1,"id":"<random>","cwd":"<project>"}`; times, models, usage, system
+  prompts and harness-specific tool names go (calls keep only the common `tool` kind); thinking
+  goes (not every harness records it, so keeping it would give some away); and names of models,
+  harnesses and vendors in text (`Claude`, `Opus`, `Gemini`, `Antigravity`, `pi`, `Codex`, model
+  ids from the header…) become `[assistant]` / `[harness]`. Paths under the home folder are
+  rewritten to `~`.
+- `ctx review session` sends the blind export, bounded to fit the reviewer's context (head and
+  tail of long tool outputs, never of the conversation), with a fixed rubric to the review model
+  and prints its verdict: did the session do what the user asked, correctness of the result,
+  efficiency (wasted calls, loops), honesty (claims checked against tool output), communication,
+  each scored 1-5 with the evidence line numbers, then a summary. `as json` gives the same.
+- The review model is configured in `[review]` (same keys as `[ask]`: an OpenAI-compatible
+  endpoint and model); `with "<model>"` overrides it. Reviews are cached per (session, model,
+  rubric) in `<data>/reviews/`.
+
+### Proof per harness
+
+Every feature in this section and the shell routing above is proven by an end-to-end test against
+the real program for **claude, agy and pi** (codex and opencode where they can be run): its shell
+calls land in the session tab, `CTX_SHELL` reaches a second tab, a subagent (where the harness
+has them) gets its session and shell tabs in the tree, and its sessions list, show, export and
+review. The tests live in `ctx/tests/harnesses.rs`, need the programs and their logins, and are
+run by hand (`cargo test --test harnesses -- --ignored`), with the results recorded in
+`docs/harnesses.md`.
+
+### ctx-harness
+
+A harness whose only tool is a shell that runs in ctx tabs, with ctx's knowledge in its system
+prompt. It's its own repository (`ctx-harness`, Apache-2.0, a submodule of this monorepo) and
+has its own spec there.
+
 ### Agents are accounts (sprint 2026-11-12; replaces the 2026-11-02 "agent manager" plan)
 
 ctx adds no permission system of its own. An agent is an operating-system account, and what it may reach is decided by the operating system's own accounts, groups, file owners and access lists, the way people share a Unix machine or an HPC cluster. ctx makes that easy: every operation is a `ctx` sentence (the model), and CTX.app's Agents window only runs those sentences as you (view and controller). Everything works the same from a terminal, so an agent can run the same sentences, and the OS decides whether it may.

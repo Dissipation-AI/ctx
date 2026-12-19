@@ -289,6 +289,7 @@ fn execute(s: Sentence, caller: Caller) -> Out {
         Command::ListLaunchers => launchers::list(format),
         Command::ListAgents => crate::agents::list(format),
         Command::Agent(c) => crate::accounts::run(c, s.canonical, format, caller == Caller::Cli),
+        Command::Session(c) => crate::sessions::run(c, format),
         Command::Ask { question, about, within_ms } => ask::run(&question, about, within_ms, format),
         Command::Mcp => {
             if caller == Caller::Mcp {

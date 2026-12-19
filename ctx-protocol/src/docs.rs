@@ -25,6 +25,7 @@ fn tab() -> TabInfo {
         remote_host: None,
         remote_command: None,
         remote_name: None,
+        parent: None,
     }
 }
 

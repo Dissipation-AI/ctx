@@ -152,6 +152,9 @@ pub struct Config {
 
     pub ask: AskConfig,
 
+    /// `ctx review session`: the model that reviews sessions blind.
+    pub review: ReviewConfig,
+
     /// Programs that are agents: the activity log names them, and `ctx` called from one counts
     /// as an agent's call.
     pub agent_programs: Vec<String>,
@@ -203,8 +206,19 @@ impl Folders {
 }
 
 /// Programs ctx treats as agents unless `agent_programs` says otherwise.
-pub const AGENT_PROGRAMS: &[&str] =
-    &["claude", "codex", "gemini", "agy", "antigravity", "cursor-agent", "aider", "opencode", "goose"];
+pub const AGENT_PROGRAMS: &[&str] = &[
+    "claude",
+    "codex",
+    "gemini",
+    "agy",
+    "antigravity",
+    "cursor-agent",
+    "aider",
+    "opencode",
+    "goose",
+    "pi",
+    "ctx-harness",
+];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -215,6 +229,30 @@ pub struct AskConfig {
     pub max_context_tokens: u32,
     pub max_model_calls: u32,
     pub time_limit: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewConfig {
+    /// Any OpenAI-compatible endpoint; empty: the `[ask]` endpoint.
+    pub endpoint: String,
+    pub model: String,
+    pub api_key_env: String,
+    /// The most of a session sent at once (tool outputs are cut to fit, the conversation never is).
+    pub max_context_tokens: u32,
+    pub time_limit: String,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        ReviewConfig {
+            endpoint: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            max_context_tokens: 200_000,
+            time_limit: "5 minutes".into(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -238,6 +276,7 @@ impl Default for Config {
             assist: true,
             assist_command: "bro".into(),
             ask: AskConfig::default(),
+            review: ReviewConfig::default(),
             agent_programs: AGENT_PROGRAMS.iter().map(|s| s.to_string()).collect(),
             folders: Folders::default(),
             app: toml::Table::new(),

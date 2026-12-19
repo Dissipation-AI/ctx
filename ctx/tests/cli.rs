@@ -583,6 +583,147 @@ fn a_copy_keeps_folder_exported_variables_and_history() {
 }
 
 #[test]
+fn child_tabs_stay_under_their_parent() {
+    let s = Server::start("tree");
+    s.ctx(&["open", "tab", "named", "Root"]).ok();
+    s.ctx(&["open", "tab", "named", "Other"]).ok();
+    s.ctx(&["open", "tab", "under", "Root", "named", "Kid"]).ok();
+    s.ctx(&["open", "tab", "under", "Kid", "named", "Grandkid"]).ok();
+    s.ctx(&["open", "tab", "under", "Root", "named", "Kid2"]).ok();
+    // After the parent's last descendant, indented by depth; JSON names the parent.
+    let list = s.ctx(&["list", "tabs"]).ok().stdout.clone();
+    let at = |n: &str| list.find(n).unwrap();
+    assert!(at("\"Root\"") < at("\"Kid\"") && at("\"Kid\"") < at("\"Grandkid\""), "{list}");
+    assert!(at("\"Grandkid\"") < at("\"Kid2\"") && at("\"Kid2\"") < at("\"Other\""), "{list}");
+    assert!(list.contains("\n      tab 4 \"Grandkid\""), "{list}");
+    let json: serde_json::Value = serde_json::from_str(&s.ctx(&["list", "tabs", "as", "json"]).ok().stdout).unwrap();
+    let tabs = json["windows"][0]["tabs"].as_array().unwrap();
+    let parent_of = |n: &str| tabs.iter().find(|t| t["name"] == n).unwrap()["parent"].clone();
+    assert_eq!(parent_of("Kid"), serde_json::json!(1));
+    assert_eq!(parent_of("Grandkid"), serde_json::json!(3));
+    assert_eq!(parent_of("Root"), serde_json::Value::Null);
+    // The record says so; a copy under a tab works too; a window can't be under a tab.
+    assert!(s.ctx(&["read", "Kid"]).ok().stdout.contains("[under tab 1 \"Root\"]"));
+    s.ctx(&["open", "tab", "like", "Kid", "under", "Kid", "named", "Kid copy"]).ok();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&s.ctx(&["list", "tabs", "as", "json"]).ok().stdout).unwrap()
+            ["windows"][0]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "Kid copy")
+            .unwrap()["parent"],
+        serde_json::json!(3)
+    );
+    assert_ne!(s.ctx(&["open", "window", "under", "Root"]).code, 0);
+    // Closing a parent leaves its children; they become roots.
+    s.ctx(&["close", "Root", "without", "asking"]).ok();
+    let json: serde_json::Value = serde_json::from_str(&s.ctx(&["list", "tabs", "as", "json"]).ok().stdout).unwrap();
+    let kid = json["windows"][0]["tabs"].as_array().unwrap().iter().find(|t| t["name"] == "Kid").unwrap().clone();
+    assert_eq!(kid["parent"], serde_json::Value::Null);
+}
+
+/// The tree a Claude session makes: its shell tab under the tab Claude runs in, a `CTX_SHELL`
+/// terminal under that, and for a subagent a tab following its transcript with its own shell tab.
+#[test]
+fn claude_subagents_and_ctx_shell_get_their_own_tabs() {
+    let s = Server::start("subagents");
+    s.ctx(&["open", "tab", "named", "Where Claude runs"]).ok();
+    let session = "abc12345-xyz";
+    let project = s.home.join(".claude/projects/-w");
+    std::fs::create_dir_all(project.join(session).join("subagents")).unwrap();
+    let transcript = project.join(format!("{session}.jsonl"));
+    std::fs::write(&transcript, "").unwrap();
+    let env = [("CLAUDE_CODE_SESSION_ID", session), ("CTX_TAB", "1")];
+    let cwd_file = s.home.join("claude-cwd");
+    let quote = |c: &str| format!("'{}'", c.replace('\'', "'\"'\"'"));
+    let call = |command: &str, agent: Option<&str>| {
+        let mut input = serde_json::json!({
+            "session_id": session, "tool_name": "Bash", "cwd": "/tmp", "transcript_path": transcript,
+            "tool_input": {"command": command, "timeout": 20000},
+        });
+        if let Some(a) = agent {
+            input["agent_id"] = a.into();
+            input["agent_type"] = "Explore".into();
+        }
+        s.ctx_with(&env, &["hook", "claude"], Some(&input.to_string())).ok();
+        let line = format!(
+            "source /nowhere/shell-snapshots/snapshot-zsh-1-x.sh 2>/dev/null || true && eval {} < /dev/null && pwd -P >| {}",
+            quote(command),
+            cwd_file.display()
+        );
+        s.ctx_with(&env, &["hook", "claude-shell", &line], None)
+    };
+    let json =
+        || -> serde_json::Value { serde_json::from_str(&s.ctx(&["list", "tabs", "as", "json"]).ok().stdout).unwrap() };
+    let tab = |name: &str| {
+        json()["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| w["tabs"].as_array().unwrap().clone())
+            .find(|t| t["name"] == name)
+    };
+    let parent_name = |name: &str| {
+        let p = tab(name).unwrap_or_else(|| panic!("no tab {name}: {}", json()))["parent"].as_u64()?;
+        json()["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| w["tabs"].as_array().unwrap().clone())
+            .find(|t| t["number"] == p)
+            .and_then(|t| t["name"].as_str().map(str::to_string))
+    };
+    assert_eq!(call("export V=kept; echo main", None).stdout, "main\n");
+    assert_eq!(parent_name("Claude abc12345").as_deref(), Some("Where Claude runs"));
+    // CTX_SHELL: a terminal of the session's own, a copy of it, kept between calls.
+    let o = call("CTX_SHELL=srv echo $V; cd /usr", None);
+    assert_eq!(o.stdout, "kept\n", "{}", o.stderr);
+    assert_eq!(call("CTX_SHELL=srv pwd", None).stdout, "/usr\n");
+    assert_eq!(
+        std::fs::read_to_string(&cwd_file).unwrap(),
+        format!("{}\n", s.home.canonicalize().unwrap().display()),
+        "Claude keeps its folder"
+    );
+    assert_eq!(parent_name("Claude abc12345 - srv").as_deref(), Some("Claude abc12345"));
+    let home = s.home.canonicalize().unwrap().display().to_string();
+    assert_eq!(call("pwd -P", None).stdout, format!("{home}\n"), "the session tab kept its own folder");
+    // A subagent: SubagentStart opens a tab following its transcript; its commands run in its shell tab.
+    let agent = "a1b2c3d4e5";
+    std::fs::write(
+        project.join(session).join("subagents").join(format!("agent-{agent}.jsonl")),
+        format!("{}\n", serde_json::json!({"type":"user","sessionId":session,"agentId":agent,"message":{"role":"user","content":"find the config file"}})),
+    )
+    .unwrap();
+    let start = serde_json::json!({"hook_event_name": "SubagentStart", "session_id": session, "agent_id": agent,
+        "agent_type": "Explore", "transcript_path": transcript, "cwd": "/tmp"});
+    s.ctx_with(&env, &["hook", "claude"], Some(&start.to_string())).ok();
+    let sub = "Claude abc12345 Explore a1b2c3";
+    assert_eq!(parent_name(sub).as_deref(), Some("Claude abc12345"));
+    screen_shows(&s, sub, "user: find the config file");
+    assert_eq!(call("echo from-subagent", Some(agent)).stdout, "from-subagent\n");
+    assert_eq!(parent_name(&format!("{sub} shell")).as_deref(), Some(sub), "{}", s.ctx(&["list", "tabs"]).stdout);
+    // Its tabs follow the session tab in the window: session, its terminal and subagent, then others.
+    let names: Vec<String> = json()["windows"][0]["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    let at = |n: &str| names.iter().position(|x| x == n).unwrap();
+    assert!(
+        at("Where Claude runs") < at("Claude abc12345")
+            && at("Claude abc12345") < at(sub)
+            && at(sub) < at(&format!("{sub} shell")),
+        "{names:?}"
+    );
+    // SubagentStop: the transcript tab stops following and says so.
+    let stop = serde_json::json!({"hook_event_name": "SubagentStop", "session_id": session, "agent_id": agent, "agent_type": "Explore"});
+    s.ctx_with(&env, &["hook", "claude"], Some(&stop.to_string())).ok();
+    screen_shows(&s, sub, "[session finished]");
+}
+
+#[test]
 fn claude_calls_run_in_the_session_tab_through_the_shell_wrapper() {
     let s = Server::start("hook-copies");
     let cwd_file = s.home.join("claude-cwd");

@@ -95,6 +95,7 @@ pub enum P {
     AllowingAnyArguments,
     SignedBy,
     Like,
+    Under,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -323,6 +324,12 @@ pub const VERBS: &[Verb] = &[
             Ph(ph(P::At, &["at"], Kind::Folder, "starting folder")),
             Ph(ph(P::Named, &["named"], Kind::Name, "a name for the new tab or window")),
             Ph(ph(P::Like, &["like"], Kind::Tab, "copy that tab's folder, exported variables and history (tabs only)")),
+            Ph(ph(
+                P::Under,
+                &["under"],
+                Kind::Tab,
+                "a child of that tab: in its window, after its last child (tabs only)",
+            )),
             Ph(AS),
         ],
         examples: &[
@@ -336,6 +343,10 @@ pub const VERBS: &[Verb] = &[
             (
                 "ctx open tab like \"Dev server\"",
                 "A copy beside it: same folder, exported variables and history, without what it's running.",
+            ),
+            (
+                "ctx open tab under \"Dev server\" named \"Dev server logs\"",
+                "A child of that tab, shown under it in the tab tree and kept beside it in its window.",
             ),
         ],
         hidden: false,

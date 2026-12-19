@@ -21,7 +21,7 @@ fn failed(out: &mut Out, msg: &str) -> i32 {
 }
 
 /// "1 minute", "90 seconds" → milliseconds.
-fn time_limit(s: &str) -> Option<u64> {
+pub(crate) fn time_limit(s: &str) -> Option<u64> {
     let w: Vec<&str> = s.split_whitespace().collect();
     let n: u64 = match w.first()? {
         &"a" | &"an" | &"one" => 1,

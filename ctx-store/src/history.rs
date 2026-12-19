@@ -50,6 +50,8 @@ pub struct History {
     pub unfinished: Option<u64>,
     /// Remote target if the tab ended inside ssh.
     pub ssh_target: Option<String>,
+    /// The tab this one was opened under (`open tab under`).
+    pub parent: Option<u64>,
     pub tz: i64,
 }
 
@@ -85,6 +87,7 @@ impl History {
                 match &event {
                     Event::SshStarted { target } => self.ssh_target = Some(target.clone()),
                     Event::SshEnded { .. } => self.ssh_target = None,
+                    Event::Under { parent, .. } => self.parent = Some(*parent),
                     _ => {}
                 }
                 let line = event_line(&event.json(at_ms), &event.line(at_ms, self.tz));

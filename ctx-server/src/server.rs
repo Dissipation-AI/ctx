@@ -1394,8 +1394,8 @@ impl Server {
             Request::Find { text, filter, limit } => self.find(key, &text, filter, limit),
             Request::Status => ok(Output::Status(self.status(key))),
             Request::OpenWindow { folder, name } => self.open_window(key, folder, name),
-            Request::OpenTab { window, folder, name, agent, like } => {
-                self.open_tab(key, window, folder, name, agent, like)
+            Request::OpenTab { window, folder, name, agent, like, under } => {
+                self.open_tab(key, window, folder, name, agent, like, under)
             }
             Request::CloseTab { tab, without_asking } => self.close_tab(key, &tab, without_asking),
             Request::CloseWindow { window, without_asking } => self.close_window(&window, without_asking),
@@ -1488,6 +1488,7 @@ impl Server {
             remote_host: t.ssh_target.clone(),
             remote_command: t.remote_command(),
             remote_name: t.remote_name(),
+            parent: t.parent.filter(|p| self.tabs.contains_key(p)),
         }
     }
 
@@ -1829,6 +1830,7 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_tab(
         &mut self,
         key: usize,
@@ -1837,8 +1839,14 @@ impl Server {
         name: Option<String>,
         agent: Option<String>,
         like: Option<TabRef>,
+        under: Option<TabRef>,
     ) -> Handled {
         let source = match like.as_ref().map(|t| self.resolve(key, t)) {
+            Some(Ok(n)) => Some(n),
+            Some(Err(e)) => return Handled::Reply(Response::Error(e)),
+            None => None,
+        };
+        let parent = match under.as_ref().map(|t| self.resolve(key, t)) {
             Some(Ok(n)) => Some(n),
             Some(Err(e)) => return Handled::Reply(Response::Error(e)),
             None => None,
@@ -1878,7 +1886,7 @@ impl Server {
                 Ok(w) => w,
                 Err(e) => return Handled::Reply(Response::Error(e)),
             },
-            None => match source.and_then(|n| self.tabs.get(&n)) {
+            None => match parent.or(source).and_then(|n| self.tabs.get(&n)) {
                 Some(t) => t.window,
                 None => self.default_window(key),
             },
@@ -1914,17 +1922,65 @@ impl Server {
                 );
             }
             return match self.copy_tab(src, w, &folder, name, &by, src_owner) {
-                Ok(o) => self.when_ready(key, o),
+                Ok(o) => {
+                    self.place_under(o.tab, parent);
+                    self.when_ready(key, o)
+                }
                 Err(e) => Handled::Reply(Response::Error(e)),
             };
         }
         let owner = agent.or_else(|| self.principal(key).map(str::to_string));
         match self.spawn_tab(None, w, &folder, name, &by, owner, None) {
-            Ok(o) => self.when_ready(key, o),
+            Ok(o) => {
+                self.place_under(o.tab, parent);
+                self.when_ready(key, o)
+            }
             Err(e) => {
                 self.windows.retain(|w| !w.tabs.is_empty());
                 Handled::Reply(Response::Error(e))
             }
+        }
+    }
+
+    /// Make tab `child` a child of `parent`: recorded, and (in the parent's window) moved to just
+    /// after the parent's last descendant, so a tree's tabs stay together.
+    fn place_under(&mut self, child: Option<u64>, parent: Option<u64>) {
+        let (Some(child), Some(parent)) = (child, parent) else { return };
+        if child == parent {
+            return;
+        }
+        let parent_name = self.tabs.get(&parent).and_then(|t| t.name.clone());
+        let parent_window = self.tabs.get(&parent).map(|t| t.window);
+        let (n, tz) = self.cx();
+        if let Some(t) = self.tabs.get_mut(&child) {
+            t.parent = Some(parent);
+            let cx = Ctx { index: &self.index, config: &self.config, tz, now_ms: n };
+            t.add_event(Event::Under { parent, parent_name }, &cx);
+            let _ = t.log.flush();
+        }
+        let Some(window) = self.tabs.get(&child).map(|t| t.window).filter(|w| Some(*w) == parent_window) else {
+            return;
+        };
+        let descends = |mut n: u64| {
+            for _ in 0..64 {
+                if n == parent {
+                    return true;
+                }
+                match self.tabs.get(&n).and_then(|t| t.parent) {
+                    Some(p) => n = p,
+                    None => return false,
+                }
+            }
+            false
+        };
+        let Some(w) = self.windows.iter().position(|x| x.number == window) else { return };
+        let mut order = self.windows[w].tabs.clone();
+        order.retain(|n| *n != child);
+        let Some(last) = order.iter().rposition(|n| descends(*n)) else { return };
+        order.insert(last + 1, child);
+        if order != self.windows[w].tabs {
+            self.windows[w].tabs = order;
+            self.broadcast_tabs();
         }
     }
 
@@ -1996,6 +2052,7 @@ impl Server {
             columns,
             rows,
             copied_from: Some((src, from_name)),
+            parent: None,
         };
         let mut o = self.spawn_tab(Some(number), window, folder, name, by, None, Some(r))?;
         // Beside the tab it copies, when they share a window.
@@ -2170,6 +2227,7 @@ impl Server {
             location: format!("{}@{}", sys::username(), sys::hostname()),
             opened_by: reopen.as_ref().map(|r| r.opened_by.clone()).unwrap_or_else(|| opened_by.to_string()),
             owner: owner.clone(),
+            parent: reopen.as_ref().and_then(|r| r.parent),
             opened_ms: reopen.as_ref().map(|r| r.opened_ms).unwrap_or(now),
             master,
             launch_pid: pid,
@@ -2794,6 +2852,7 @@ impl Server {
             columns: h.columns,
             rows: h.rows,
             copied_from: None,
+            parent: h.parent,
         };
         self.spawn_tab(Some(n), window, &h.folder, name, by, None, Some(r))
     }
@@ -4264,6 +4323,8 @@ struct Reopening {
     rows: u16,
     /// Set for a copy (`open tab like`): the tab copied and its name.
     copied_from: Option<(u64, Option<String>)>,
+    /// The tab it was a child of.
+    parent: Option<u64>,
 }
 
 /// Variables that belong to the old process and aren't restored.
