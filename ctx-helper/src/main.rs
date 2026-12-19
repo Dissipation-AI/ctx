@@ -113,6 +113,17 @@ fn reply(mut stream: &UnixStream, r: &SpawnReply) {
 /// ctx-agents, standard, and not the owner's.
 fn check(req: &SpawnRequest, owner: libc::uid_t) -> Result<Account, String> {
     agent(&req.agent, owner)?;
+    match accounts::is_locked(&req.agent) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(format!(
+                "\"{}\" is locked; `ctx unlock agent \"{}\"` lets it start again.",
+                req.agent, req.agent
+            ));
+        }
+        // Root can always tell for an account ctx made; if it can't, nothing starts.
+        None => return Err(format!("couldn't tell whether \"{}\" is locked, so it doesn't start.", req.agent)),
+    }
     let a = account(&req.agent).ok_or_else(|| format!("There's no account \"{}\".", req.agent))?;
     if req.program.is_empty() || req.argv.is_empty() {
         return Err("No program to start.".into());
@@ -144,13 +155,23 @@ fn become_and_exec(req: &SpawnRequest, a: &Account, tty: RawFd) -> String {
         {
             return format!("couldn't become {}", a.name.to_string_lossy());
         }
-        // Limits, set while still root so the agent can't raise them back.
+        // Limits, set right after the switch: an account may lower its own hard limits but
+        // never raise them again, so these hold.
+        // A limit that can't be set stops the start, unless the one in place is already as tight.
         if req.limits.processes > 0 {
-            let l = libc::rlimit { rlim_cur: req.limits.processes as _, rlim_max: req.limits.processes as _ };
-            libc::setrlimit(libc::RLIMIT_NPROC, &l);
+            let want = req.limits.processes as libc::rlim_t;
+            let l = libc::rlimit { rlim_cur: want, rlim_max: want };
+            let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &l) != 0
+                && !(libc::getrlimit(libc::RLIMIT_NPROC, &mut now) == 0 && now.rlim_max <= want)
+            {
+                return format!("couldn't limit {} to {want} processes", a.name.to_string_lossy());
+            }
         }
         if req.limits.low_priority {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            if libc::setpriority(libc::PRIO_PROCESS, 0, 10) != 0 {
+                return "couldn't lower the program's priority".into();
+            }
             #[cfg(target_os = "macos")]
             // IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE.
             setiopolicy_np(0, 0, 3);
@@ -327,6 +348,16 @@ fn handle(req: HelperRequest, owner: libc::uid_t) -> HelperReply {
             .and_then(|_| accounts::set_full_name(&name, &full_name))
             .map(|_| format!("\"{name}\" is called \"{full_name}\" now.")),
         HelperRequest::Share { path, entry, grant } => share(Path::new(&path), entry, grant, owner),
+        HelperRequest::SetLocked { name, locked } => set_locked(&name, locked, owner),
+        HelperRequest::Locked { name } => {
+            return match agent(&name, owner) {
+                Ok(_) => match accounts::is_locked(&name) {
+                    Some(yes) => HelperReply::Answer { yes },
+                    None => HelperReply::Refused { message: format!("couldn't tell whether \"{name}\" is locked") },
+                },
+                Err(message) => HelperReply::Refused { message },
+            };
+        }
         HelperRequest::MayAccess { account, path, write } => {
             return match agent(&account, owner) {
                 Ok(a) => HelperReply::Answer { yes: may_access(&a, &path, write) },
@@ -399,7 +430,8 @@ fn make_account(name: &str, full_name: &str, files: &[StarterFile], owner: libc:
         }
     }
     // You keep full access to everything in it, now and later.
-    acl::apply(&home_path, acl::Who::User(owner), Some(acl::Access::Write))
+    acl::Node::open(&home_path)
+        .and_then(|n| acl::apply_node(&n, acl::Who::User(owner), Some(acl::Access::Write), &mut |_| {}))
         .map_err(|e| undo(format!("couldn't give you access to {home}: {e}")))?;
     Ok(format!("Made the agent \"{name}\" (account {}, uid {}) with its home at {home}.", a.name, a.uid))
 }
@@ -427,7 +459,8 @@ fn make_space(name: &str, owner: libc::uid_t) -> Result<String, String> {
     // New files keep the space's group (setgid: Linux needs it, macOS does it anyway).
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770));
     for who in [acl::Who::Group(gid), acl::Who::User(owner)] {
-        acl::apply(&dir, who, Some(acl::Access::Write))
+        acl::Node::open(&dir)
+            .and_then(|n| acl::apply_node(&n, who, Some(acl::Access::Write), &mut |_| {}))
             .map_err(|e| undo(format!("couldn't open {} to the space: {e}", dir.display())))?;
     }
     Ok(format!(
@@ -466,7 +499,6 @@ fn with_full_disk_access(e: String, sign: &str) -> String {
 }
 
 fn to_trash(path: &Path, name: &str, owner: libc::uid_t, gone: Option<libc::uid_t>) -> Result<PathBuf, String> {
-    use std::os::unix::fs::MetadataExt;
     let you = accounts::by_uid(owner).ok_or("There's no owner account.")?;
     let trash = PathBuf::from(&you.home).join(".Trash");
     let _ = std::fs::create_dir_all(&trash);
@@ -482,16 +514,24 @@ fn to_trash(path: &Path, name: &str, owner: libc::uid_t, gone: Option<libc::uid_
         }
         let _ = std::fs::remove_dir(path);
     }
-    let mut take = |p: &Path| {
-        if let Some(m) = lstat(p)
-            && (m.is_dir() || m.nlink() == 1)
-            && (Some(m.uid()) == gone || accounts::by_uid(m.uid()).is_some_and(|a| accounts::is_agent(&a)))
+    // Through descriptors, never following a link: an agent's link inside can't turn this
+    // into a chown of some other file.
+    let take = |n: &acl::Node| {
+        if (n.is_dir() || n.nlink() == 1)
+            && (Some(n.uid()) == gone || accounts::by_uid(n.uid()).is_some_and(|a| accounts::is_agent(&a)))
         {
-            let _ = chown(p, owner, you.gid);
+            let _ = n.chown(owner, you.gid);
         }
     };
-    take(&to);
-    acl::each_inside(&to, &mut take);
+    let top =
+        acl::Node::open(&to).map_err(|e| format!("{} is in the Trash, but still the agent's: {e}", to.display()))?;
+    take(&top);
+    top.walk(&mut |e| {
+        if let acl::Entry::Node(n) = e {
+            take(n);
+        }
+    })
+    .map_err(|e| format!("{} is in the Trash, but not all of it is yours yet: {e}", to.display()))?;
     Ok(to)
 }
 
@@ -526,6 +566,9 @@ fn stop_everything_of(a: &accounts::Account) {
         }
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_millis(settle) {
+            // Its tabs are the helper's children: ended ones stay (as zombies, which still
+            // count as its processes) until reaped.
+            reap_ended_tabs();
             if !runs_anything(a.uid) {
                 return;
             }
@@ -534,26 +577,48 @@ fn stop_everything_of(a: &accounts::Account) {
     }
 }
 
-/// Whether any process runs as `uid` (signal 0 as that account, in a child).
+/// Whether any process runs as `uid`.
 fn runs_anything(uid: libc::uid_t) -> bool {
-    // SAFETY: fork; the child only makes system calls and exits.
-    unsafe {
-        let pid = libc::fork();
-        if pid == 0 {
-            // kill(-1, 0) as the account: success means something of its own is there to signal.
-            let found = libc::setuid(uid) == 0 && libc::kill(-1, 0) == 0;
-            libc::_exit(if found { 0 } else { 1 });
-        }
-        let mut status = 0;
-        pid > 0 && libc::waitpid(pid, &mut status, 0) > 0 && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    !accounts::processes_of(uid).is_empty()
+}
+
+/// Lock: the OS refuses every way in first, so nothing new starts, then every process it runs
+/// is stopped. Unlock: only the first part, undone.
+fn set_locked(name: &str, locked: bool, owner: libc::uid_t) -> Result<String, String> {
+    let a = agent(name, owner)?;
+    accounts::set_locked(name, locked)?;
+    if !locked {
+        return Ok(format!("\"{name}\" is unlocked: its tabs and programs may start again."));
     }
+    if let Some(ps) = still_running(&a) {
+        return Err(format!("\"{name}\" is locked, but some of its processes are still running:\n{ps}"));
+    }
+    Ok(format!("\"{name}\" is locked: nothing of it runs, and nothing can start as it until it's unlocked."))
+}
+
+/// Stop everything `a` runs; `ps` lines for what's still running after that, if anything.
+fn still_running(a: &accounts::Account) -> Option<String> {
+    stop_everything_of(a);
+    let pids: Vec<String> = accounts::processes_of(a.uid).iter().map(|p| p.to_string()).collect();
+    if pids.is_empty() {
+        return None;
+    }
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "pid=,stat=,command=", "-p", &pids.join(",")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    Some(if ps.is_empty() { format!("processes {}", pids.join(", ")) } else { ps })
 }
 
 fn remove_account(name: &str, trash_home: bool, owner: libc::uid_t) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
     let a = agent(name, owner)?;
-    // Its programs stop first (Linux won't delete an account that still runs any).
-    stop_everything_of(&a);
+    // Its programs stop first: Linux won't delete an account that still runs any, and on
+    // macOS a program left running could still change the home while it moves to the Trash.
+    if let Some(ps) = still_running(&a) {
+        return Err(format!("\"{name}\" wasn't removed: some of its processes are still running:\n{ps}"));
+    }
     let home = PathBuf::from(&a.home);
     // Only the home ctx made for it, where every home is.
     let trash =
@@ -575,11 +640,21 @@ fn remove_account(name: &str, trash_home: bool, owner: libc::uid_t) -> Result<St
 }
 
 fn share(path: &Path, entry: EntryFor, grant: Option<Grant>, owner: libc::uid_t) -> Result<String, String> {
-    use std::os::unix::fs::MetadataExt;
-    let Some(top) = lstat(path) else { return Err(format!("There's no {}.", path.display())) };
-    let agents: Vec<u32> = accounts::agents().iter().map(|a| a.uid).collect();
+    // Opened once, with no link anywhere in the path (root following a link could reach any
+    // file); every change below goes through descriptors, never through the path again.
+    let top = acl::Node::open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("There's no {}.", path.display()),
+        _ => format!("ctx won't share {}: {e}.", path.display()),
+    })?;
+    // The same accounts `agent` accepts: never root, you, or an administrator.
+    let agents: Vec<u32> = accounts::agents()
+        .iter()
+        .filter(|a| a.uid != 0 && a.uid != owner && !accounts::is_admin(&a.name))
+        .map(|a| a.uid)
+        .collect();
     // Yours, or an agent's (you have full access to every agent's home): never anyone else's.
-    if !(top.uid() == owner || agents.contains(&top.uid())) || top.file_type().is_symlink() {
+    let ours = |n: &acl::Node| n.uid() != 0 && (n.uid() == owner || agents.contains(&n.uid()));
+    if !ours(&top) {
         return Err(format!("{} isn't yours or an agent's, so ctx won't share it.", path.display()));
     }
     let who = match entry {
@@ -592,23 +667,28 @@ fn share(path: &Path, entry: EntryFor, grant: Option<Grant>, owner: libc::uid_t)
         Grant::ReadOnly => acl::Access::ReadOnly,
         Grant::Nothing => acl::Access::Nothing,
     });
+    // Each change is made as the file's owner (acl::Node::set does that for root), so the OS
+    // itself refuses anything that owner couldn't change.
+    let one =
+        |n: &acl::Node, inside: bool| ours(n) && (n.is_dir() || n.nlink() == 1) && n.set(who, access, inside).is_ok();
     let (mut changed, mut skipped) = (0, 0);
-    let mut one = |p: &Path, inside: bool| {
-        let ok = lstat(p).is_some_and(|m| {
-            !m.file_type().is_symlink()
-                && (m.uid() == owner || agents.contains(&m.uid()))
-                && (m.is_dir() || m.nlink() == 1)
-        });
-        if ok && acl::apply_one(p, who, access, inside).is_ok() {
-            changed += 1;
-        } else {
-            skipped += 1;
-        }
-    };
-    one(path, false);
-    if top.is_dir() {
-        acl::each_inside(path, &mut |p| one(p, true));
+    if one(&top, false) {
+        changed += 1;
+    } else {
+        skipped += 1;
     }
+    // Folders that aren't yours or an agent's are left whole: root could open them, you couldn't.
+    top.walk_where(&mut |e| match e {
+        acl::Entry::Node(n) if one(n, true) => {
+            changed += 1;
+            true
+        }
+        _ => {
+            skipped += 1;
+            false
+        }
+    })
+    .map_err(|e| format!("ctx stopped partway through {} ({changed} changed): {e}.", path.display()))?;
     Ok(format!("{changed} changed, {skipped} left alone (not yours or an agent's, links, or files with other links)."))
 }
 
