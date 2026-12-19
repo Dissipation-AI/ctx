@@ -790,13 +790,13 @@ has its own spec there.
 ctx had become an everything command: a terminal like tmux, plus making accounts, sharing folders, spaces, locking and limits. CTXOS (the Debian image in `ctx-os`) then built a second copy of the account side, with stronger fences, and the two disagreed: a tab you opened as an agent from ctx ran with none of the fences CTXOS gives the same agent over SSH. The fix is one tool per job, each behaving the same on a Mac and on Linux:
 
 1. **`ctx`, the terminal.** Tabs, windows, recording, saved tabs, `run`, `read`, `ask`, ssh, sessions. It never makes, changes or removes an account. Opening a tab as another account (`ctx switch to agent "b"`, File ▸ New Tab As) stays a ctx sentence, but ctx doesn't become the account itself: it hands the tab's terminal to the accounts tool's door (below) and shows what comes back.
-2. **`ctx-accounts`, the accounts tool** (a second binary from this repo, installed on the Mac and on Linux; the name may change before it ships). Everything in "Agents are accounts" below that changes the OS moves here: making, removing, locking and limiting agents, granting paths, spaces and projects, and the root helper. Its sentences keep ctx's grammar (`ctx-accounts make agent named "b"`). It owns:
-   - **The record.** One file per account and one per space, in a git repo owned by root: `/etc/ctx-accounts` on Linux, `/Library/Application Support/ctx-accounts` on macOS. The format is CTXOS's agent and space TOML (`ctx-os/SPEC.md`, "The agent TOML" and "Spaces and projects"), without the CTXOS-only tables. `ctx-accounts apply` makes the machine match it. `ctx-agent.toml` in agents' homes goes: colour and limits live in the record, outside the agent's reach, so the rule about believing that file only while the agent doesn't own it goes too.
+2. **`ctx-fence`, the accounts tool** (a second binary from this repo, installed on the Mac and on Linux). It is a program, not a skill (checked 2026-12-19): a skill is instructions a model follows, and the door runs where no model is (sshd, ctx's helper, Paperclip's runs) and must hold even against the agent it starts. Debian 13's `setpriv` can apply `no_new_privs`, Landlock file rules and a seccomp filter loaded from a file, and `runuser` opens a PAM session, but `setpriv` has no Landlock scopes (abstract sockets, signals) and no way to build a filter that checks `clone`'s flags, and neither checks who is asking or reads the record. So `ctx-fence` keeps its own door, using the `landlock` and `seccompiler` crates. A skill does teach agents and PMs how to use it. Everything in "Agents are accounts" below that changes the OS moves here: making, removing, locking and limiting agents, granting paths, spaces and projects, and the root helper. Its sentences keep ctx's grammar (`ctx-fence make agent named "b"`). It owns:
+   - **The record.** One file per account and one per space, in a git repo owned by root: `/etc/ctx-fence` on Linux, `/Library/Application Support/ctx-fence` on macOS. The format is CTXOS's agent and space TOML (`ctx-os/SPEC.md`, "The agent TOML" and "Spaces and projects"), without the CTXOS-only tables. `ctx-fence apply` makes the machine match it. `ctx-agent.toml` in agents' homes goes: colour and limits live in the record, outside the agent's reach, so the rule about believing that file only while the agent doesn't own it goes too.
    - **The door.** The only way any process starts as an account that isn't the caller's: ctx's switch, Paperclip's runs, and SSH logins (sshd runs the door as its forced command for agents). The door opens a login session for the account (PAM on Linux, so the account's slice limits, private `/tmp` and anything a machine adds through PAM apply), sets its groups and folder, applies the account's fences, and runs the program. On Linux the fences are `no_new_privs`, a Landlock rule set built from the account's home, spaces, projects and grants, and a seccomp filter (what `ctxos launch` does today). On macOS they are the account, its groups and file access lists, and the limits the server enforces; macOS offers nothing like Landlock to an unprivileged tool. A program started through the door can't tell which caller asked for it, and nothing that started it can loosen its fences.
    - **The helper.** The root part. One socket, the caller known by the kernel's peer credentials, as now. On Linux it is socket-activated (a root process per request, none idle); on macOS it stays a launchd daemon. It replaces both `ctx-helper` and CTXOS's gate.
    - **Delegation.** An account with `manages` may make, change and remove accounts inside its namespaces, never giving more than it holds (CTXOS's PM rule, now on both platforms).
-   - **Hooks.** After each change, `ctx-accounts` runs the programs in `hooks.d/` beside the record with the account's name and what changed. That is how a machine adds its own steps (CTXOS registers a new agent with Paperclip and delivers its secrets) without the accounts tool knowing about it, and without ctx behaving differently on CTXOS.
-3. **The machine** (on CTXOS: `ctxos`, the image, Paperclip as a service, secret delivery, the firewall, the merger). It uses `ctx-accounts`; it doesn't make accounts itself.
+   - **Hooks.** After each change, `ctx-fence` runs the programs in `hooks.d/` beside the record with the account's name and what changed. That is how a machine adds its own steps (CTXOS registers a new agent with Paperclip and delivers its secrets) without the accounts tool knowing about it, and without ctx behaving differently on CTXOS.
+3. **The machine** (on CTXOS: `ctxos`, the image, Paperclip as a service, secret delivery, the firewall, the merger). It uses `ctx-fence`; it doesn't make accounts itself.
 
 **Agents run in ctx tabs.** An agent program (claude, pi, codex…) always runs in a ctx tab as its agent, started through the door, whether you started it by switching to the agent or Paperclip started it for a ticket. So every run is visible in CTX.app, recorded, and fenced the same way.
 
@@ -804,11 +804,11 @@ ctx had become an everything command: a terminal like tmux, plus making accounts
 - **Maintainer of** a service account: a service (software that runs on its own, such as a bridge or a bot) runs as its own account with only the access it needs. Its maintainer is an agent that may change the service's code (it gets the service's project, with merge rights on CTXOS) and may switch into the service account to run and debug it, with exactly the service's access. It is the agent tickets about that service go to.
 - **Observer of** an account: may read that account's tabs, recordings and logs (its ctx data folder and its journal), not the rest of its home, so its logins and keys stay private. A PM observes the agents and services it oversees. "Tabs follow files" below changes accordingly: an account sees another's tabs if it is that account's observer or administrator.
 
-**Spaces have projects on both platforms.** ctx's flat spaces (`ctx-space-<name>`, one shared folder per space) are replaced by CTXOS's model in `ctx-accounts`: a space holds projects, each with its own git repo and shared folder, and access is read or write per space or per project (`ctx-os/SPEC.md`, "Spaces and projects"). On macOS the spaces folder is `/Users/Shared/Spaces`; groups and access lists use `dseditgroup` and `chmod +a`.
+**Spaces have projects on both platforms.** ctx's flat spaces (`ctx-space-<name>`, one shared folder per space) are replaced by CTXOS's model in `ctx-fence`: a space holds projects, each with its own git repo and shared folder, and access is read or write per space or per project (`ctx-os/SPEC.md`, "Spaces and projects"). On macOS the spaces folder is `/Users/Shared/Spaces`; groups and access lists use `dseditgroup` and `chmod +a`.
 
 **The ctx server on Linux** starts as a detached child of the first `ctx` command an account runs, not as a systemd unit (decided 2026-12-19). It therefore inherits the fences of whoever started it, and stays inside the account's slice. A systemd user unit would escape the fences, and a system unit would need them written a second time.
 
-What follows in "Agents are accounts" still describes the rules; where it says `ctx make agent`, `ctx allow`, `ctx lock` and so on, read `ctx-accounts`. Its `ctx-agent.toml` and flat spaces are superseded as above.
+What follows in "Agents are accounts" still describes the rules; where it says `ctx make agent`, `ctx allow`, `ctx lock` and so on, read `ctx-fence`. Its `ctx-agent.toml` and flat spaces are superseded as above.
 
 ### Agents are accounts (sprint 2026-11-12; replaces the 2026-11-02 "agent manager" plan)
 
@@ -1366,8 +1366,8 @@ ctx/
   integrations/   per-agent instruction templates, plugins/extensions, hooks
   ctx-ask/        `ask`: narrowing, chunking, model client, citation verification, prompts
   ctx/            the single `ctx` binary (cli + `ctx server`)
-  ctx-accounts/   the `ctx-accounts` binary (record, apply, the door) and its library (ACL walks, OS accounts)
-  ctx-helper/     the accounts tool's root helper (moves under ctx-accounts with the split)
+  ctx-fence/      the `ctx-fence` binary: record, apply, the door, its root helper (replaces ctx-helper)
+  ctx-accounts/   library under ctx-fence: ACL walks, OS accounts per platform
   ctx-launch/     tiny launcher for tab shells: disclaimed spawn, setsid, controlling tty
   launchers/      template + builder for `ctx make launcher` (C source, build script, signing)
   shell/          zsh integration scripts (embedded into the binary at build time)
@@ -1403,7 +1403,7 @@ The sentence parser is hand-written (see Command reference → Implementation no
 13. Later: redaction of saved records. Tokens and API keys in output are replaced with
     `[redacted]` in records, `read` and `find`, using the shared `redact` crate that `ask` already
     uses.
-14. The split (2026-12-19, see "Terminal, accounts, machine"): `ctx-accounts` with the record,
+14. The split (2026-12-19, see "Terminal, accounts, machine"): `ctx-fence` with the record,
     `apply`, the door and the helper; account and space sentences move out of `ctx`; spaces with
     projects on macOS; maintainer and observer; CTXOS's account code (`ctx-os`) folded into it.
 
