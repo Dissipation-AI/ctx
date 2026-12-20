@@ -15,6 +15,7 @@ sudo "$here/scripts/install.sh" "$USER" >/dev/null
 sudo "$here/ctx-fence/dist/macos/install.sh" "$USER"
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -S /var/run/ctx-fence-helper.sock ] && break; sleep 1; done
 [ -S /var/run/ctx-fence-helper.sock ] || fail "no helper socket"
+sudo ctx-fence apply
 
 step "make, as the owner, through the helper"
 ctx-fence make agent named "$A" called "CTX fence self-test"
