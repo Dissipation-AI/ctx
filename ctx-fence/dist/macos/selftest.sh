@@ -1,0 +1,58 @@
+#!/bin/sh
+# ctx-fence on a real Mac (CI's runner): install, make an agent through the helper as the owner,
+# apply, open a tab as it from ctx, lock (the tab ends, new ones are refused), unlock, remove,
+# uninstall. Makes and deletes a throwaway account. Run as the owner, who may sudo:
+#   cargo build --release && ctx-fence/dist/macos/selftest.sh
+set -eu
+here=$(cd "$(dirname "$0")/../../.." && pwd)
+A=cf-selftest
+fail() { echo "FAIL: $*" >&2; exit 1; }
+step() { echo "== $*"; }
+export PATH="/usr/local/bin:$PATH"
+
+step install
+sudo "$here/scripts/install.sh" "$USER" >/dev/null
+sudo "$here/ctx-fence/dist/macos/install.sh" "$USER"
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -S /var/run/ctx-fence-helper.sock ] && break; sleep 1; done
+[ -S /var/run/ctx-fence-helper.sock ] || fail "no helper socket"
+sudo ctx-fence apply
+
+step "make, as the owner, through the helper"
+ctx-fence make agent named "$A" called "CTX fence self-test"
+uid=$(dscl . -read "/Users/$A" UniqueID | awk '{print $2}')
+[ -n "$uid" ] || fail "no account"
+[ "$(dscl . -read "/Users/$A" PrimaryGroupID | awk '{print $2}')" = "$uid" ] || fail "not its own group"
+dscl . -read "/Users/$A" IsHidden | grep -q 1 || fail "not hidden"
+id -Gn "$A" | tr ' ' '\n' | grep -qx ctx-agents || fail "not in ctx-agents"
+[ "$(stat -f '%u %Lp' "/Users/$A")" = "$uid 700" ] || fail "home: $(stat -f '%u %Lp' "/Users/$A")"
+git -C "/Library/Application Support/ctx-fence" log --oneline | grep -q "$A" || fail "not committed"
+sudo ctx-fence check || { sudo ctx-fence apply dry run; fail "the Mac doesn't match the record after make"; }
+
+step "a tab as the agent, from ctx"
+ctx restart server >/dev/null 2>&1 || true
+out=$(ctx switch to agent "$A") || fail "switch: $out"
+echo "$out"
+tab=$(echo "$out" | sed -n 's/^Opened tab \([0-9]*\).*/\1/p')
+[ -n "$tab" ] || fail "no tab number"
+got=$(ctx run in tab "$tab" "id -un; echo T=\$TMPDIR" within 20 seconds)
+echo "$got" | grep -qx "$A" || fail "tab isn't $A: $got"
+echo "$got" | grep -q "T=/var/folders/" || fail "TMPDIR isn't the account's own: $got"
+
+step lock
+sudo ctx-fence lock agent "$A" because "self-test"
+sleep 1
+ctx list tabs | grep -q "tab $tab " && fail "tab $tab still open after lock"
+sudo dscl . -read "/Users/$A" AuthenticationAuthority 2>/dev/null | grep -q DisabledUser || fail "not disabled"
+ctx switch to agent "$A" 2>&1 | grep -q "locked" || fail "a locked agent's tab opened"
+sudo ctx-fence unlock agent "$A"
+sudo dscl . -read "/Users/$A" AuthenticationAuthority 2>/dev/null | grep -q DisabledUser && fail "still disabled"
+
+step remove
+sudo ctx-fence remove agent "$A"
+dscl . -read "/Users/$A" UniqueID >/dev/null 2>&1 && fail "account still there"
+[ -e "/Users/$A" ] && fail "home still there"
+
+step uninstall
+sudo "$here/ctx-fence/dist/macos/install.sh" --remove
+sudo "$here/scripts/install.sh" --remove >/dev/null
+echo "ctx-fence macOS self-test passed"

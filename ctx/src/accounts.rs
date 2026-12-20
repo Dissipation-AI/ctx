@@ -18,6 +18,16 @@ use std::path::{Path, PathBuf};
 
 pub fn run(cmd: AgentCommand, canonical: String, format: Format, interactive: bool) -> Out {
     let mut out = Out::default();
+    // Where ctx-fence keeps the accounts, ctx only opens tabs as them (and sets up its own hooks
+    // and skills inside one); every change to an account is ctx-fence's.
+    if ctx_server::fence::present() && !matches!(cmd, AgentCommand::Switch { .. } | AgentCommand::SetUp { .. }) {
+        let canonical = canonical.strip_prefix("ctx ").unwrap_or(&canonical);
+        out.err(format!(
+            "On this machine ctx-fence keeps the accounts, and ctx doesn't change them. Try: ctx-fence {canonical}\n(`ctx-fence help` lists its sentences.)"
+        ));
+        out.ctx_error = true;
+        return out.code(1);
+    }
     let r = match cmd {
         AgentCommand::Make { name } => make(&name),
         AgentCommand::Remove { name, with_files } => remove(&name, with_files, interactive),

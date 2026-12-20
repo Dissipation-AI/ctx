@@ -1,0 +1,12 @@
+[Unit]
+Description=ctx-fence helper request
+CollectMode=inactive-or-failed
+
+# A tab started for ctx keeps its request's process (which holds the login session) until the
+# tab ends, so there is no time limit here; PAM moves that process into the account's session.
+[Service]
+ExecStart=/usr/bin/ctx-fence helper
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+MemoryMax=512M

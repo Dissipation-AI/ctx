@@ -25,6 +25,9 @@ fn path_hash(p: &std::path::Path) -> u64 {
     h
 }
 
+/// Where doors go on Linux when ctx-fence is installed (its tmpfiles make it, sticky like /tmp).
+pub const SHARED_DOORS: &str = "/run/ctx-doors";
+
 fn short_socket(dir: &std::path::Path, prefix: &str) -> PathBuf {
     let p = dir.join("server.sock");
     if p.as_os_str().len() < 100 {
@@ -113,11 +116,15 @@ impl Paths {
             data: PathBuf::from(home).join("Library/Application Support/ctx"),
             runtime: user_temp.join(format!("ctx-{uid}")),
             config: config_home.join("ctx/config.toml"),
-            door: PathBuf::from(if cfg!(target_os = "macos") {
-                format!("/private/tmp/ctx-agents-{uid}")
+            door: if cfg!(target_os = "macos") {
+                PathBuf::from(format!("/private/tmp/ctx-agents-{uid}"))
+            } else if std::path::Path::new(SHARED_DOORS).is_dir() {
+                // ctx-fence gives every account a private /tmp, so agents' tabs couldn't see a
+                // door there; its package makes this folder, which its fences let them read.
+                PathBuf::from(SHARED_DOORS).join(uid.to_string())
             } else {
-                format!("/tmp/ctx-agents-{uid}")
-            }),
+                PathBuf::from(format!("/tmp/ctx-agents-{uid}"))
+            },
         }
     }
 }

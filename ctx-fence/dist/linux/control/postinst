@@ -1,0 +1,25 @@
+#!/bin/sh
+# ctx-fence postinst: the record's folders, PAM, the helper's socket, and sshd's door.
+set -e
+[ "$1" = configure ] || exit 0
+R=/etc/ctx-fence
+mkdir -p $R/agents.d $R/spaces.d $R/hooks.d /var/lib/ctx-fence
+chmod 0755 $R; chmod 0700 /var/lib/ctx-fence
+[ -d $R/.git ] || git -C $R init -q
+# What git never holds: locks are state, and hooks belong to the packages that ship them.
+for l in lock.d/ hooks.d/; do
+	grep -qxF "$l" $R/.gitignore 2>/dev/null || echo "$l" >>$R/.gitignore
+done
+getent group ctx-agents >/dev/null || groupadd --system ctx-agents
+getent group ctx-humans >/dev/null || groupadd --system ctx-humans
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/ctx-fence.conf
+pam-auth-update --package --enable ctx-fence
+systemctl enable -q ctx-fence-helper.socket
+if [ -d /run/systemd/system ] && ! systemd-detect-virt -q --chroot; then
+	systemctl daemon-reload
+	systemctl start ctx-fence-helper.socket
+	systemctl restart systemd-logind.service || true
+	install -d -m 0755 /run/sshd
+	if sshd -t; then systemctl reload ssh.service || true; else echo "ctx-fence: sshd -t failed; sshd not reloaded" >&2; fi
+fi
+exit 0
