@@ -152,7 +152,8 @@ pub fn space_folders(d: &Desired, os: &dyn Observe) -> Vec<Folder> {
     let root = Folder {
         path: d.machine.spaces_root.clone(),
         uid: 0,
-        group: "root".into(),
+        // gid 0's name: macOS calls it wheel.
+        group: if os.mac() { "wheel" } else { "root" }.into(),
         mode: 0o711,
         entries: Vec::new(),
         remove: Vec::new(),
