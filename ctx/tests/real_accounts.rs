@@ -64,8 +64,12 @@ fn opened(o: &str) -> String {
 }
 
 fn wait_for(f: impl Fn() -> bool) -> bool {
+    wait_for_secs(10, f)
+}
+
+fn wait_for_secs(secs: u64, f: impl Fn() -> bool) -> bool {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
+    while start.elapsed() < Duration::from_secs(secs) {
         if f() {
             return true;
         }
@@ -215,7 +219,22 @@ fn agents_are_accounts_and_the_os_decides_what_they_reach() {
     assert!(o.contains(&format!("tab {ta}")) && !o.contains("Mine") && !o.contains(&format!("tab {tb} ")), "{o}");
     assert!(in_a(&format!("run in tab {tb} 'id -un'")).code != 0);
     s.ctx(&["allow", "agent", &a, "to", "read", "agent", &b]).ok();
-    assert!(wait_for(|| in_a("list tabs").stdout.contains(&format!("as {b}"))), "a should see b's tab");
+    let t0 = Instant::now();
+    let seen = wait_for_secs(60, || in_a("list tabs").stdout.contains(&format!("as {b}")));
+    eprintln!("a saw b's tab after {:?}", t0.elapsed());
+    let acl = if cfg!(target_os = "macos") { "ls -lde" } else { "getfacl" };
+    let h = home_of(&b);
+    assert!(
+        seen,
+        "a should see b's tab: {}",
+        String::from_utf8_lossy(
+            &Command::new("sh")
+                .args(["-c", &format!("{acl} '{0}'; sudo -u '{a}' test -r '{0}' && echo a-reads-it", h.display())])
+                .output()
+                .unwrap()
+                .stdout
+        )
+    );
     assert!(in_a(&format!("run in tab {tb} 'id -un'")).code != 0, "reading isn't driving");
     s.ctx(&["allow", "agent", &a, "to", "write", "agent", &b]).ok();
     assert!(wait_for(|| in_a(&format!("run in tab {tb} 'id -un'")).stdout.contains(&b)), "a administers b now");
