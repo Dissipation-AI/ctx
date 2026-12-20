@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Bumped whenever a message changes shape. Client and server must match exactly.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Version of the `as json` / `as toon` schema. Printed as `"schema": 1`.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Largest message either side accepts (a whole `read everything` of a big tab fits).
@@ -263,6 +263,15 @@ pub enum Request {
         /// its last descendant.
         #[serde(default)]
         under: Option<TabRef>,
+    },
+    /// A piped tab (SPEC, "Agents run in ctx tabs"): it shows a program that runs on pipes, not
+    /// a terminal, and can't be typed into. The asker runs the program and, on this connection,
+    /// then sends what passes through its pipes (`StreamIn::Fed`) and how it ended
+    /// (`StreamIn::Ended`). The tab closes when the connection does.
+    Piped {
+        /// The program and its arguments, as one line for people to read.
+        command: String,
+        folder: String,
     },
     CloseTab {
         tab: TabRef,
@@ -826,12 +835,31 @@ pub enum StreamIn {
         rows: u16,
     },
     Detach,
+    /// After `Request::Piped`: bytes that passed through one of the program's pipes.
+    Fed {
+        from: Pipe,
+        bytes: Vec<u8>,
+    },
+    /// After `Request::Piped`: bytes the sender couldn't pass on to the tab (it was too slow).
+    Lost(u64),
+    /// After `Request::Piped`: the program ended, with this exit status (128 + n: signal n).
+    Ended {
+        status: Option<i32>,
+    },
     /// CTX.app sends further requests on the same connection. The reply carries the same `id`
     /// (some replies come later than others: opening a tab answers once its shell is ready).
     Request {
         id: u64,
         envelope: Envelope,
     },
+}
+
+/// One of a piped program's standard streams.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pipe {
+    Input,
+    Output,
+    Errors,
 }
 
 /// Server → client after `Attach` or `Subscribe`.

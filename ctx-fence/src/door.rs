@@ -140,9 +140,23 @@ pub fn ssh() -> Res<i32> {
         Some(c) if c == SFTP || c == "internal-sftp" || c.starts_with(&format!("{SFTP} ")) => {
             vec![SFTP.into(), SFTP.into()]
         }
-        Some(c) => vec![shell.clone(), shell.clone(), "-c".into(), c.into()],
+        // A command (Paperclip's runs among them): on plain pipes as always, shown in a piped tab
+        // of the account's ctx server when ctx is here (SPEC, "Agents run in ctx tabs").
+        Some(c) => match on_path("ctx") {
+            Some(ctx) => vec![ctx.clone(), ctx, "piped".into(), shell.clone(), "-c".into(), c.into()],
+            None => vec![shell.clone(), shell.clone(), "-c".into(), c.into()],
+        },
     };
     exec(&argv)
+}
+
+/// `program`'s full path on the account's PATH, if it's there.
+fn on_path(program: &str) -> Option<String> {
+    let path = std::env::var("PATH").ok()?;
+    path.split(':').filter(|d| d.starts_with('/')).map(|d| format!("{d}/{program}")).find(|p| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// execv(argv[0]) with argv[1..] as its argument vector; returns only on failure.
