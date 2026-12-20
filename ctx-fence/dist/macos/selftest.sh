@@ -42,10 +42,10 @@ step lock
 sudo ctx-fence lock agent "$A" because "self-test"
 sleep 1
 ctx list tabs | grep -q "tab $tab " && fail "tab $tab still open after lock"
-dscl . -read "/Users/$A" AuthenticationAuthority 2>/dev/null | grep -q DisabledUser || fail "not disabled"
+sudo dscl . -read "/Users/$A" AuthenticationAuthority 2>/dev/null | grep -q DisabledUser || fail "not disabled"
 ctx switch to agent "$A" 2>&1 | grep -q "locked" || fail "a locked agent's tab opened"
 sudo ctx-fence unlock agent "$A"
-dscl . -read "/Users/$A" AuthenticationAuthority 2>/dev/null | grep -q DisabledUser && fail "still disabled"
+sudo dscl . -read "/Users/$A" AuthenticationAuthority 2>/dev/null | grep -q DisabledUser && fail "still disabled"
 
 step remove
 sudo ctx-fence remove agent "$A"
