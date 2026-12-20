@@ -229,11 +229,17 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
     drop(tty);
     sys::log(&format!("start {} for {asker_name}: pid {pid}, {}", a.name, s.program));
     answer(&Started::Pid(pid));
-    let mut status = 0;
-    // SAFETY: waits for our own child.
-    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-    {}
+    // macOS: the account's memory limit is held here while the tab lives (no slice to hold it).
+    #[cfg(target_os = "macos")]
+    crate::memwatch::until_exit(pid, &a.name, user.uid);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut status = 0;
+        // SAFETY: waits for our own child.
+        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {}
+    }
     drop(session);
 }
 
@@ -307,7 +313,7 @@ fn child(d: &Desired, a: &Account, user: &sys::User, s: &Start, env: &[(String, 
 
 /// macOS has no account slice: the limits it can hold are set on the process, right after the
 /// switch (an account may lower its own hard limits, never raise them). Memory is watched by
-/// ctx's server; disk and swap can't hold there (`apply` says so).
+/// this helper while the tab lives (`memwatch`); disk and swap can't hold there (`apply` says so).
 #[cfg(target_os = "macos")]
 fn mac_limits(d: &Desired, a: &Account) -> Result<(), String> {
     let l =

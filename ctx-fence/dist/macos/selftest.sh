@@ -38,6 +38,17 @@ got=$(ctx run in tab "$tab" "id -un; echo T=\$TMPDIR" within 20 seconds)
 echo "$got" | grep -qx "$A" || fail "tab isn't $A: $got"
 echo "$got" | grep -q "T=/var/folders/" || fail "TMPDIR isn't the account's own: $got"
 
+step "memory limit: the largest command over it stops, and the tab says so"
+sudo ctx-fence limit agent "$A" to 300M of memory
+sleep 11   # the watcher reads the record every 10 seconds
+ctx run in tab "$tab" "python3 -c 'import time; a = b\"x\" * (600 << 20); time.sleep(60)'; echo rc=\$?" within 40 seconds >/dev/null 2>&1 || true
+got=$(ctx read last 30 lines in tab "$tab" 2>&1 || true)
+echo "$got" | grep -q "over its limit of 300 MB: stopped" || fail "memory over the limit not stopped: $got"
+echo "$got" | grep -q "rc=137" || fail "the command didn't end by SIGKILL: $got"
+got=$(ctx run in tab "$tab" "echo still-here" within 20 seconds)
+echo "$got" | grep -qx still-here || fail "the tab's shell went with the command: $got"
+sudo ctx-fence limit agent "$A" to nothing
+
 step lock
 sudo ctx-fence lock agent "$A" because "self-test"
 sleep 1
