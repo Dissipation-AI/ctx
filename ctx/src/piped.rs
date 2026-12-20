@@ -65,11 +65,19 @@ pub fn run(argv: &[String]) -> ! {
     let sender = std::thread::spawn({
         let lost = lost.clone();
         move || {
+            // The stdin copier may hold a sender for ever (input nobody closes), so the end of the
+            // program, not of every sender, ends this.
             let Some(mut conn) = open(&line, &folder) else {
-                for _ in rx {} // nothing to show it in: drain so the copiers never wait
+                // Nothing to show it in: drain so the copiers never wait.
+                for c in rx {
+                    if matches!(c, Copy::Ended(_)) {
+                        return;
+                    }
+                }
                 return;
             };
             for c in rx {
+                let last = matches!(c, Copy::Ended(_));
                 let n = lost.swap(0, Ordering::Relaxed);
                 if n > 0 && write_message(&mut conn.stream, &StreamIn::Lost(n)).is_err() {
                     break;
@@ -78,7 +86,7 @@ pub fn run(argv: &[String]) -> ! {
                     Copy::Fed(from, bytes) => StreamIn::Fed { from, bytes },
                     Copy::Ended(status) => StreamIn::Ended { status },
                 };
-                if write_message(&mut conn.stream, &msg).is_err() {
+                if write_message(&mut conn.stream, &msg).is_err() || last {
                     break;
                 }
             }

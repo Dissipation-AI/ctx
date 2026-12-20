@@ -1024,4 +1024,29 @@ fn piped_programs_keep_their_pipes_and_show_in_a_tab() {
     let _ = child.wait();
     let o = refused.expect("tab 3 should refuse typing");
     assert_ne!(o.code, 0);
+
+    // A program that ends while its input is still open (an SSH client whose stdin nobody
+    // closes) ends the command, as it would without ctx.
+    let mut cmd = Command::new(common::ctx_bin());
+    cmd.args(["piped", "sh", "-c", "echo done"])
+        .current_dir(&s.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    s.envs(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let held = child.stdin.take();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break Some(st);
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(held);
+    assert_eq!(status.and_then(|s| s.code()), Some(0), "ctx piped waited for an input nobody closed");
 }
