@@ -265,6 +265,9 @@ fn folder(f: &plan::Folder) -> Result<(), String> {
             }
         }
     }
+    for u in &f.pass_users {
+        node.allow_passing(Who::User(*u)).map_err(at)?;
+    }
     // What's inside: the space's other groups come off (the folder itself is clean already).
     if f.deep {
         for g in &f.remove {

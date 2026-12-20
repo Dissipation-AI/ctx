@@ -129,8 +129,19 @@ pub fn ssh() -> Res<i32> {
             std::env::set_var(k, v);
         }
     }
+    // A key limited to one command (`command="…"` on its line) gets that command, as sshd itself
+    // would give it without the door's ForceCommand, with what was asked in SSH_ORIGINAL_COMMAND.
+    let keys = std::fs::read_to_string(std::path::Path::new(AUTHORIZED_KEYS).join(&name)).unwrap_or_default();
+    let auth = match std::env::var_os("SSH_USER_AUTH") {
+        Some(p) => Some(std::fs::read_to_string(&p).map_err(|e| Fail::noperm(format!("SSH_USER_AUTH: {e}")))?),
+        None => None,
+    };
+    let forced = key_command(&keys, auth.as_deref())?;
     confine(&d, &a)?;
-    let command = std::env::var("SSH_ORIGINAL_COMMAND").ok();
+    let command = match forced {
+        Some(c) => Some(c),
+        None => std::env::var("SSH_ORIGINAL_COMMAND").ok(),
+    };
     let argv: Vec<String> = match command.as_deref().map(str::trim) {
         None | Some("") => {
             // A login shell: argv[0] starting with '-'.
@@ -148,6 +159,105 @@ pub fn ssh() -> Res<i32> {
         },
     };
     exec(&argv)
+}
+
+/// Root's key files for accounts behind the door (dist's sshd drop-in: `AuthorizedKeysFile`).
+pub const AUTHORIZED_KEYS: &str = "/etc/ssh/authorized_keys";
+
+/// The `command="…"` of the key this login used, if its line has one. `keys` is the account's
+/// authorized key file; `auth` is sshd's `ExposeAuthInfo` file (`publickey <type> <base64>`
+/// lines). sshd's ForceCommand (the door) overrides a key's command, so the door applies it.
+/// Fails closed: if any line has a command and the key used can't be known, nothing runs.
+pub fn key_command(keys: &str, auth: Option<&str>) -> Res<Option<String>> {
+    let lines: Vec<KeyLine> = keys.lines().filter_map(parse_key_line).collect();
+    if !lines.iter().any(|l| l.command.is_some()) {
+        return Ok(None);
+    }
+    let Some(auth) = auth else {
+        return Err(Fail::noperm(
+            "a key here is limited to one command, but sshd didn't say which key was used (ExposeAuthInfo)",
+        ));
+    };
+    let used: Vec<(&str, &str)> = auth
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some("publickey")).then_some(())?;
+            Some((w.next()?, w.next()?))
+        })
+        .collect();
+    let matched: Vec<&KeyLine> =
+        lines.iter().filter(|l| used.iter().any(|(t, k)| *t == l.kind && *k == l.key)).collect();
+    if matched.is_empty() {
+        return Err(Fail::noperm("the key used isn't in the account's key file"));
+    }
+    let commands: Vec<&Option<String>> = matched.iter().map(|l| &l.command).collect();
+    if commands.windows(2).any(|w| w[0] != w[1]) {
+        return Err(Fail::noperm("the keys used carry different commands"));
+    }
+    Ok(commands[0].clone())
+}
+
+#[derive(Debug, PartialEq)]
+struct KeyLine {
+    command: Option<String>,
+    kind: String,
+    key: String,
+}
+
+/// One authorized_keys line (sshd(8) AUTHORIZED_KEYS FILE FORMAT): `[options] type base64 [comment]`.
+fn parse_key_line(line: &str) -> Option<KeyLine> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let is_type = |w: &str| w.starts_with("ssh-") || w.starts_with("ecdsa-") || w.starts_with("sk-");
+    let (opts, rest) = if is_type(line.split_whitespace().next()?) {
+        ("", line)
+    } else {
+        // Options run to the first space outside double quotes; `\"` is a quote inside one.
+        let (mut quoted, mut escaped, mut end) = (false, false, line.len());
+        for (i, c) in line.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ' ' | '\t' if !quoted => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (&line[..end], line[end..].trim_start())
+    };
+    let mut w = rest.split_whitespace();
+    let (kind, key) = (w.next()?.to_string(), w.next()?.to_string());
+    let mut command = None;
+    let mut rest = opts;
+    while !rest.is_empty() {
+        let (opt, tail) = split_option(rest);
+        if let Some(v) = opt.strip_prefix("command=\"").and_then(|v| v.strip_suffix('"')) {
+            command = Some(v.replace("\\\"", "\""));
+        }
+        rest = tail;
+    }
+    Some(KeyLine { command, kind, key })
+}
+
+/// The first option of a comma-separated list (commas inside quotes don't count), and the rest.
+fn split_option(s: &str) -> (&str, &str) {
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => return (&s[..i], &s[i + 1..]),
+            _ => {}
+        }
+    }
+    (s, "")
 }
 
 /// `program`'s full path on the account's PATH, if it's there.
@@ -332,5 +442,45 @@ pub mod seccomp {
             seccompiler::apply_filter(&p).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAPERCLIP: &str = "restrict,pty,from=\"127.0.0.1\" ssh-ed25519 AAAApaper paperclip\n";
+    const MERGER: &str = "restrict,from=\"127.0.0.1\",command=\"/usr/bin/ctxos-merger upload-pack \\\"x,y\\\"\" ssh-ed25519 AAAAmerge merger\n";
+
+    #[test]
+    fn no_command_lines_means_nothing_forced_even_without_auth_info() {
+        assert_eq!(key_command(PAPERCLIP, None).unwrap(), None);
+        assert_eq!(key_command("", None).unwrap(), None);
+    }
+
+    #[test]
+    fn the_used_keys_command_is_applied() {
+        let keys = format!("{PAPERCLIP}{MERGER}");
+        let got = key_command(&keys, Some("publickey ssh-ed25519 AAAAmerge\n")).unwrap();
+        assert_eq!(got.as_deref(), Some("/usr/bin/ctxos-merger upload-pack \"x,y\""));
+        assert_eq!(key_command(&keys, Some("publickey ssh-ed25519 AAAApaper\n")).unwrap(), None);
+    }
+
+    #[test]
+    fn unknown_key_or_missing_auth_info_fails_closed() {
+        let keys = format!("{PAPERCLIP}{MERGER}");
+        assert!(key_command(&keys, None).is_err());
+        assert!(key_command(&keys, Some("publickey ssh-ed25519 AAAAother\n")).is_err());
+        assert!(key_command(&keys, Some("password\n")).is_err());
+    }
+
+    #[test]
+    fn plain_lines_and_comments_parse() {
+        let l = parse_key_line("ssh-ed25519 AAAA c").unwrap();
+        assert_eq!((l.kind.as_str(), l.key.as_str(), l.command), ("ssh-ed25519", "AAAA", None));
+        assert!(parse_key_line("# x").is_none());
+        let l = parse_key_line("command=\"a b\",restrict ecdsa-sha2-nistp256 BBBB").unwrap();
+        assert_eq!(l.command.as_deref(), Some("a b"));
+        assert_eq!(l.kind, "ecdsa-sha2-nistp256");
     }
 }
