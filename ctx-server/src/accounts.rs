@@ -9,12 +9,21 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// How long an answer about access is reused. Grants change rarely, and each answer costs the
-/// helper a fork.
+/// helper a fork. A grant on the home itself shows at once: it changes the home's ctime, which
+/// the answer is kept with.
 const FRESH: Duration = Duration::from_secs(5);
+
+/// (who, whose home, write) -> (yes, asked at, the home's ctime then).
+type Answers = HashMap<(String, String, bool), (bool, Instant, Option<(i64, i64)>)>;
 
 #[derive(Default)]
 pub struct Access {
-    answers: HashMap<(String, String, bool), (bool, Instant)>,
+    answers: Answers,
+}
+
+/// When `home`'s inode last changed (its permissions and access list among them).
+fn changed(home: &str) -> Option<(i64, i64)> {
+    std::fs::metadata(home).ok().map(|m| (m.ctime(), m.ctime_nsec()))
 }
 
 /// The agent account called `name`: in `ctx-agents`, standard, not you.
@@ -69,8 +78,10 @@ impl Access {
             return true;
         }
         let k = (who.name.clone(), whose.home.clone(), write);
-        if let Some((yes, at)) = self.answers.get(&k)
+        let now = changed(&whose.home);
+        if let Some((yes, at, then)) = self.answers.get(&k)
             && at.elapsed() < FRESH
+            && *then == now
         {
             return *yes;
         }
@@ -82,7 +93,7 @@ impl Access {
             }),
             Ok(HelperReply::Answer { yes: true })
         );
-        self.answers.insert(k, (yes, Instant::now()));
+        self.answers.insert(k, (yes, Instant::now(), now));
         yes
     }
 

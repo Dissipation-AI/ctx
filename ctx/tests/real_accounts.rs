@@ -64,12 +64,8 @@ fn opened(o: &str) -> String {
 }
 
 fn wait_for(f: impl Fn() -> bool) -> bool {
-    wait_for_secs(10, f)
-}
-
-fn wait_for_secs(secs: u64, f: impl Fn() -> bool) -> bool {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(secs) {
+    while start.elapsed() < Duration::from_secs(10) {
         if f() {
             return true;
         }
@@ -220,7 +216,7 @@ fn agents_are_accounts_and_the_os_decides_what_they_reach() {
     assert!(in_a(&format!("run in tab {tb} 'id -un'")).code != 0);
     s.ctx(&["allow", "agent", &a, "to", "read", "agent", &b]).ok();
     let t0 = Instant::now();
-    let seen = wait_for_secs(60, || in_a("list tabs").stdout.contains(&format!("as {b}")));
+    let seen = wait_for(|| in_a("list tabs").stdout.contains(&format!("as {b}")));
     eprintln!("a saw b's tab after {:?}", t0.elapsed());
     let acl = if cfg!(target_os = "macos") { "ls -lde" } else { "getfacl" };
     let h = home_of(&b);
