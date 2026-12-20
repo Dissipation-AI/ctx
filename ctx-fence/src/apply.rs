@@ -150,7 +150,7 @@ pub fn apply(o: &Options) -> Res<i32> {
 
 /// Record `hash` as applied: to the accounts in `only`, or to all and as the full apply.
 fn record(d: &Desired, hash: &str, only: Option<&[String]>) -> Res<()> {
-    let now = sys::run(&["date", "-Is"]).unwrap_or_default();
+    let now = sys::run(&["date", "-Iseconds"]).unwrap_or_default();
     let line = format!("{hash} {}\n", now.trim());
     let names: Vec<&String> = match only {
         Some(o) => o.iter().collect(),
@@ -283,7 +283,10 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
         Step::Run { argv, .. } => {
             let v: Vec<&str> = argv.iter().map(String::as_str).collect();
             // Clearing an expiry reopens the account: not if a lock came after the plan.
-            if let ["usermod", "--expiredate", "", name] = v.as_slice() {
+            if let ["usermod", "--expiredate", "", name]
+            | ["dscl", ".", "-delete", name, "AuthenticationAuthority", ";DisabledUser;"] = v.as_slice()
+            {
+                let name = name.trim_start_matches("/Users/");
                 return sys::with_flock(&plan::opening(), || {
                     if plan::lock_path(name).exists() { Ok(()) } else { sys::run(&v).map(|_| ()) }
                 })?;

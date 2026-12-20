@@ -18,7 +18,7 @@ pub fn lock_as(name: &str, reason: &str, who: &caller::Authority) -> Res<i32> {
     let (_, a) = Desired::load_one(&config::etc(), name).map_err(Fail::config)?;
     let started = Instant::now();
     // 1. The marker: whatever happens next, apply and launch treat it as locked.
-    let when = sys::run(&["date", "-Is"]).unwrap_or_default();
+    let when = sys::run(&["date", "-Iseconds"]).unwrap_or_default();
     let marker = format!("reason: {}\nby: {}\nat: {}\n", reason.replace('\n', " "), who.name(), when.trim());
     // From here every step runs even if one before it failed: a lock that stops halfway would
     // leave the account running. What failed is reported at the end.
@@ -28,7 +28,7 @@ pub fn lock_as(name: &str, reason: &str, who: &caller::Authority) -> Res<i32> {
     let closed = sys::with_flock(&plan::opening(), || -> Result<Vec<String>, String> {
         sys::write_atomic(&plan::lock_path(name), marker.as_bytes(), 0o644)?;
         let mut failed = Vec::new();
-        if let Err(e) = sys::run(&["usermod", "--expiredate", "1", name]) {
+        if let Err(e) = closed_to_logins(name, true) {
             failed.push(format!("expiring the account: {e}"));
         }
         Ok(failed)
@@ -39,19 +39,7 @@ pub fn lock_as(name: &str, reason: &str, who: &caller::Authority) -> Res<i32> {
         Ok(Err(e)) | Err(e) => {
             sys::write_atomic(&plan::lock_path(name), marker.as_bytes(), 0o644)
                 .unwrap_or_else(|e2| failed.push(format!("writing the lock marker: {e2}")));
-            let disable = if cfg!(target_os = "macos") {
-                sys::run(&[
-                    "dscl",
-                    ".",
-                    "-append",
-                    &format!("/Users/{name}"),
-                    "AuthenticationAuthority",
-                    ";DisabledUser;",
-                ])
-            } else {
-                sys::run(&["usermod", "--expiredate", "1", name])
-            };
-            if let Err(e3) = disable {
+            if let Err(e3) = closed_to_logins(name, true) {
                 failed.push(format!("expiring the account: {e3}"));
             }
             failed.push(e);
@@ -94,7 +82,7 @@ pub fn unlock(name: &str) -> Res<i32> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Fail::failed(e.to_string())),
         _ => {}
     }
-    sys::run(&["usermod", "--expiredate", "", name])?;
+    closed_to_logins(name, false).map_err(Fail::failed)?;
     let notes = crate::hooks::run("unlock", name);
     sys::log(&format!("unlock {name} by {}", who.name()));
     println!("Unlocked {name}. Nothing was restarted.");
@@ -128,4 +116,23 @@ fn remove_tree(p: &std::path::Path) -> Result<(), String> {
         return Ok(());
     }
     sys::run(&["rm", "-rf", "--one-file-system", "--", &p.display().to_string()]).map(|_| ())
+}
+
+/// Close (or open) the account to every way in that the OS checks: Linux expires it (PAM then
+/// refuses su, sudo, ssh and cron), macOS disables it (`;DisabledUser;`, as `pwpolicy
+/// -disableuser`). Root only.
+pub fn closed_to_logins(name: &str, closed: bool) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        let rec = format!("/Users/{name}");
+        let now = ctx_accounts::accounts::is_locked(name)
+            .ok_or_else(|| format!("couldn't read whether {name} is disabled"))?;
+        if now != closed {
+            let op = if closed { "-append" } else { "-delete" };
+            sys::run(&["dscl", ".", op, &rec, "AuthenticationAuthority", ";DisabledUser;"])?;
+            let _ = sys::run(&["dscacheutil", "-flushcache"]);
+        }
+        Ok(())
+    } else {
+        sys::run(&["usermod", "--expiredate", if closed { "1" } else { "" }, name]).map(|_| ())
+    }
 }
