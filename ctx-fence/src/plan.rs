@@ -168,6 +168,19 @@ pub fn space_folders(d: &Desired, os: &dyn Observe) -> Vec<Folder> {
     for s in d.spaces.values() {
         out.extend(folders_of(d, s, merger));
     }
+    // An account granted a path inside a space passes through the space's folders above it, as
+    // the repo owner does on its way to `repo`; without that its grant couldn't be reached (the
+    // folders are closed to everyone outside the space's groups).
+    for a in d.accounts.values() {
+        for g in &a.grants {
+            for f in out.iter_mut() {
+                let open = f.mode & 0o001 != 0;
+                if !open && g.path != f.path && g.path.starts_with(&f.path) && !f.pass_users.contains(&a.uid) {
+                    f.pass_users.push(a.uid);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -1385,6 +1398,26 @@ manages = ["nng"]
             assert_eq!(get(p).pass_users, vec![20100], "{p}");
         }
         assert!(get("/srv/spaces/t/open/shared").pass_users.is_empty() && root.pass_users.is_empty());
+        // An account granted a folder inside a project passes through the folders above it (not
+        // the spaces root, open to all already, nor the granted folder, which its grant covers).
+        let mut d = d.clone();
+        d.accounts.insert(
+            "nng-alpha".into(),
+            parse_account(
+                "nng-alpha",
+                &alpha("[[grant]]\npath = \"/srv/spaces/t/closed/shared/review\"\naccess = \"read\"\n"),
+            )
+            .unwrap(),
+        );
+        let uid = d.accounts["nng-alpha"].uid;
+        let all2 = space_folders(&d, &f);
+        let get2 = |p: &str| all2.iter().find(|x| x.path == Path::new(p)).unwrap();
+        for p in ["/srv/spaces/t", "/srv/spaces/t/closed", "/srv/spaces/t/closed/shared"] {
+            assert!(get2(p).pass_users.contains(&uid), "{p}");
+        }
+        assert!(
+            !get2("/srv/spaces").pass_users.contains(&uid) && !get2("/srv/spaces/t/open").pass_users.contains(&uid)
+        );
         // Parents before children.
         let pos = |p: &str| all.iter().position(|x| x.path == Path::new(p)).unwrap();
         assert!(pos("/srv/spaces") < pos("/srv/spaces/t") && pos("/srv/spaces/t") < pos("/srv/spaces/t/open/repo"));
