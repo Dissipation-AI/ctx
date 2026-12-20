@@ -53,6 +53,17 @@ impl Connection {
                 Err(e) if std::env::var_os("CTX_SOCKET").is_some() => {
                     return Err(NoServer(format!("Can't reach the ctx server at {}: {e}", socket.display())));
                 }
+                // A server holds the lock: it runs but didn't take us yet (its queue was full, or
+                // it is just starting). Wait for it rather than start a second one.
+                Err(_) if ctx_server::sys::lock_held(&paths.server_lock()) => {
+                    wait_for_socket(&socket, Duration::from_secs(10)).map_err(|_| {
+                        NoServer(format!(
+                            "The ctx server is running but didn't answer at {}. {}",
+                            socket.display(),
+                            log_hint(&paths)
+                        ))
+                    })?
+                }
                 Err(_) => {
                     start_server(&paths)?;
                     wait_for_socket(&socket, Duration::from_secs(5)).map_err(|_| {
