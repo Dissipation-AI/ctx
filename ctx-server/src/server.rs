@@ -14,7 +14,7 @@ use ctx_store::history::{History, search_lines};
 use ctx_store::index::{Index, Narrow, TabRow};
 use ctx_store::record::{EVENT_MARK, Event, Record, TabLog};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -86,6 +86,9 @@ enum Mode {
     App(Vec<u64>),
     /// Feeding a piped tab (after `Request::Piped`).
     Piped(u64),
+    /// Waiting for the program it asked to run (`Request::RunPiped`); the server's piped runner,
+    /// this process id, runs it.
+    RunPiped(i32),
 }
 
 struct Client {
@@ -99,6 +102,8 @@ struct Client {
     waiting: bool,
     close_after_flush: bool,
     mismatched: bool,
+    /// Descriptors that came with its messages (SCM_RIGHTS), for `RunPiped`.
+    fds: Vec<OwnedFd>,
 }
 
 #[derive(Debug)]
@@ -205,6 +210,8 @@ pub struct Server {
     dirty: std::collections::BTreeSet<u64>,
     last_frame: Instant,
     server_exe: PathBuf,
+    /// `Paths::server_lock`, held while this server runs.
+    _lock: std::fs::File,
     /// Requests for tabs still starting, replayed at their first prompt.
     starting: Vec<(usize, Envelope, Instant, Option<u64>)>,
     /// CTX.app's id for the request being handled now.
@@ -266,6 +273,7 @@ fn exec_self(exe: &std::path::Path) -> io::Error {
 
 impl Server {
     fn start() -> Result<Server, String> {
+        crate::fence::confine_server().map_err(|e| format!("couldn't put the server inside its fences: {e}"))?;
         let paths = Paths::resolve(sys::user_temp_dir(), sys::uid(), &sys::home());
         for d in [&paths.data, &paths.runtime, &paths.tabs()] {
             std::fs::create_dir_all(d).map_err(|e| format!("couldn't create {}: {e}", d.display()))?;
@@ -280,6 +288,10 @@ impl Server {
             let _ = std::fs::create_dir_all(d);
             set_mode(d, 0o700);
         }
+        // One server per account. Connecting isn't proof enough: a busy server's queue can refuse
+        // a connection, and a second server would take the socket and orphan the first's tabs.
+        let lock = sys::hold_lock(&paths.server_lock())
+            .map_err(|e| format!("a ctx server is already running on {} ({e})", socket.display()))?;
         if UnixStream::connect(&socket).is_ok() {
             return Err(format!("a ctx server is already running on {}", socket.display()));
         }
@@ -338,6 +350,7 @@ impl Server {
             dirty: Default::default(),
             last_frame: Instant::now(),
             server_exe: exe,
+            _lock: lock,
             saved_layout: Vec::new(),
             starting: Vec::new(),
             current_id: None,
@@ -527,8 +540,20 @@ impl Server {
             }
         }
         let reaped = sys::reap();
-        for (pid, _code) in reaped {
-            if let Some(n) = self.tabs.values().find(|t| t.launch_pid == pid).map(|t| t.number) {
+        for (pid, code) in reaped {
+            let asked: Vec<usize> =
+                self.clients.iter().filter(|(_, c)| c.mode == Mode::RunPiped(pid)).map(|(k, _)| *k).collect();
+            for k in asked {
+                if let Some(c) = self.clients.get_mut(&k) {
+                    c.mode = Mode::Requests;
+                    c.waiting = false;
+                    c.close_after_flush = true;
+                }
+                self.reply_with_id(k, None, Response::Ok(Output::Exited(code)));
+            }
+            // A piped tab's process is its runner, often this server's child: it ends when its
+            // feed connection says so (all its copies read), not when the runner is reaped.
+            if let Some(n) = self.tabs.values().find(|t| t.launch_pid == pid && t.feed.is_none()).map(|t| t.number) {
                 // Drain what's left on the terminal, then end the tab.
                 self.on_tab_readable(n);
                 if self.tabs.contains_key(&n) {
@@ -674,6 +699,7 @@ impl Server {
                             waiting: false,
                             close_after_flush: false,
                             mismatched: false,
+                            fds: Vec::new(),
                         },
                     );
                 }
@@ -705,6 +731,9 @@ impl Server {
                     }
                     self.flush_feed(t);
                 }
+                // Whoever asked went away (an SSH connection dropped): the program gets the
+                // hangup it would have had from sshd.
+                Mode::RunPiped(pid) => sys::kill(pid, libc::SIGHUP),
                 Mode::Requests => {}
             }
         }
@@ -717,7 +746,7 @@ impl Server {
         {
             let Some(c) = self.clients.get_mut(&key) else { return };
             loop {
-                match c.stream.read(&mut buf) {
+                match sys::recv_with_fds(c.stream.as_raw_fd(), &mut buf, &mut c.fds) {
                     Ok(0) => {
                         closed = true;
                         break;
@@ -922,6 +951,14 @@ impl Server {
             Mode::Attached(tab) => {
                 let Ok(msg) = decode::<StreamIn>(&frame) else { return };
                 self.on_attached_input(key, tab, msg);
+            }
+            Mode::RunPiped(pid) => {
+                // Only signals: whatever else it sends is ignored.
+                if let Ok(StreamIn::Signal(sig)) = decode::<StreamIn>(&frame)
+                    && (1..32).contains(&sig)
+                {
+                    sys::kill(pid, sig);
+                }
             }
             Mode::Piped(tab) => {
                 let Ok(msg) = decode::<StreamIn>(&frame) else { return };
@@ -1432,6 +1469,7 @@ impl Server {
                 self.open_tab(key, window, folder, name, agent, like, under)
             }
             Request::Piped { command, folder } => self.piped_tab(key, command, folder),
+            Request::RunPiped { argv, folder, env } => self.run_piped(key, argv, folder, env),
             Request::CloseTab { tab, without_asking } => self.close_tab(key, &tab, without_asking),
             Request::CloseWindow { window, without_asking } => self.close_window(&window, without_asking),
             Request::RenameTab { tab, to } => self.rename_tab(key, &tab, &to),
@@ -3691,7 +3729,11 @@ impl Server {
                     c.close_after_flush = true;
                 }
             }
-            StreamIn::Request { .. } | StreamIn::Fed { .. } | StreamIn::Lost(_) | StreamIn::Ended { .. } => {}
+            StreamIn::Request { .. }
+            | StreamIn::Fed { .. }
+            | StreamIn::Lost(_)
+            | StreamIn::Ended { .. }
+            | StreamIn::Signal(_) => {}
         }
     }
 
@@ -3990,6 +4032,52 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
+        }
+    }
+
+    /// `Request::RunPiped`: run the program as this server's child, on the asker's own pipes, so
+    /// it is inside this server's fences with every other program of the account. The server's
+    /// piped runner (`ctx piped-runner`) runs it and feeds its piped tab; the asker waits for
+    /// `Output::Exited`.
+    fn run_piped(&mut self, key: usize, argv: Vec<String>, folder: String, env: Vec<(String, String)>) -> Handled {
+        let Some(c) = self.clients.get_mut(&key) else { return Handled::Deferred };
+        // Only this server's own account: an agent reaching your server through its door must
+        // never get a program run as you.
+        if sys::peer_uid(c.stream.as_raw_fd()) != Some(sys::uid()) {
+            c.fds.clear();
+            return err(ErrorKind::NotAllowed, "Only this server's own account may run programs through it.");
+        }
+        if c.fds.len() != 3 || argv.is_empty() {
+            c.fds.clear();
+            return err(ErrorKind::Failed, "A piped run needs a program and its three standard streams.");
+        }
+        let mut fds = std::mem::take(&mut c.fds).into_iter();
+        let (stdin, stdout, stderr) = (fds.next().unwrap(), fds.next().unwrap(), fds.next().unwrap());
+        let mut cmd = std::process::Command::new(&self.server_exe);
+        cmd.arg("piped-runner").args(&argv).env_clear().envs(env).stdin(stdin).stdout(stdout).stderr(stderr);
+        if std::path::Path::new(&folder).is_dir() {
+            cmd.current_dir(&folder);
+        }
+        {
+            use std::os::unix::process::CommandExt;
+            // Its own session, as the asker's program was: the server's signals aren't its.
+            // SAFETY: setsid is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+            }
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                let pid = child.id() as i32;
+                // Reaped by the server's SIGCHLD loop, which answers the asker.
+                std::mem::forget(child);
+                if let Some(c) = self.clients.get_mut(&key) {
+                    c.mode = Mode::RunPiped(pid);
+                    c.waiting = true;
+                }
+                Handled::Deferred
+            }
+            Err(e) => err(ErrorKind::Failed, format!("couldn't start the piped runner: {e}")),
         }
     }
 

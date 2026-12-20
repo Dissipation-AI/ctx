@@ -60,6 +60,11 @@ impl Server {
         s
     }
 
+    /// The server's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map(|c| c.id()).expect("server running")
+    }
+
     pub fn envs(&self, cmd: &mut Command) {
         cmd.env("CTX_HOME", &self.dir)
             .env("HOME", &self.home)

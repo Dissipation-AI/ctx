@@ -37,6 +37,12 @@ fn short_socket(dir: &std::path::Path, prefix: &str) -> PathBuf {
 }
 
 impl Paths {
+    /// Held (flock, exclusive) by the one running server for as long as it runs: a client that
+    /// can't connect starts a server only when nobody holds it.
+    pub fn server_lock(&self) -> PathBuf {
+        self.runtime.join("server.lock")
+    }
+
     /// The server's socket. Unix socket paths are limited to about 100 bytes, so a long runtime
     /// folder (a deep `CTX_HOME`) gets a short stand-in under `/tmp` named after it.
     pub fn socket(&self) -> PathBuf {

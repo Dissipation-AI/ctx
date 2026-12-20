@@ -995,16 +995,25 @@ fn piped_programs_keep_their_pipes_and_show_in_a_tab() {
     assert_eq!(c["exit_status"], 3, "{c}");
     let text = s.ctx(&["read", "everything", "in", "tab", "1"]).ok().stdout.clone();
     assert!(text.contains("first line") && text.contains("got: first line") && text.contains("oops"), "{text}");
-    // The second run's tab says how much binary data passed instead of showing it.
-    let text = s.ctx(&["read", "everything", "in", "tab", "2"]).ok().stdout.clone();
-    let total = |what: &str| -> u64 {
+    // The second run's tab says how much binary data passed instead of showing it (its record
+    // may still be catching up when the run's command has ended).
+    let total = |text: &str, what: &str| -> u64 {
         text.lines()
             .filter_map(|l| {
                 l.trim().strip_prefix('[')?.strip_suffix(&format!(" bytes of binary {what}]"))?.parse::<u64>().ok()
             })
             .sum()
     };
-    assert_eq!((total("input"), total("output")), (200_000, 200_000), "{text}");
+    let start = std::time::Instant::now();
+    let mut text = String::new();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        text = s.ctx(&["read", "everything", "in", "tab", "2"]).ok().stdout.clone();
+        if (total(&text, "input"), total(&text, "output")) == (200_000, 200_000) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!((total(&text, "input"), total(&text, "output")), (200_000, 200_000), "{text}");
 
     // While it runs, the tab can't be typed into.
     let mut cmd = Command::new(common::ctx_bin());
@@ -1049,4 +1058,46 @@ fn piped_programs_keep_their_pipes_and_show_in_a_tab() {
     };
     drop(held);
     assert_eq!(status.and_then(|s| s.code()), Some(0), "ctx piped waited for an input nobody closed");
+}
+
+#[test]
+fn piped_programs_run_under_the_accounts_one_server() {
+    use std::process::{Command, Stdio};
+    let s = Server::start("piped-server");
+    let piped = |args: &[&str]| {
+        let mut cmd = Command::new(common::ctx_bin());
+        cmd.arg("piped")
+            .args(args)
+            .current_dir(&s.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        s.envs(&mut cmd);
+        cmd
+    };
+    // The program's parent is the server's piped runner, whose parent is the server: every
+    // program of the account is the server's, whichever command asked (SPEC, "Agents run in ctx
+    // tabs"), so programs that different logins started can see and signal each other.
+    let out = piped(&["sh", "-c", "ps -o ppid= -p $PPID"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), s.pid().to_string(), "{out:?}");
+    // The environment it was asked with, exactly; the exit status, unchanged.
+    let mut cmd = piped(&["sh", "-c", "echo $CTX_PIPED_PROBE; exit 7"]);
+    cmd.env("CTX_PIPED_PROBE", "from the asker");
+    let out = cmd.output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "from the asker\n");
+    assert_eq!(out.status.code(), Some(7));
+    // A signal to the command reaches the program (sshd's hangup, a stop from Paperclip).
+    let child = piped(&["sh", "-c", "trap 'echo got term; exit 5' TERM; while :; do sleep 0.1; done"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    // SAFETY: kill on our own child.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "got term\n");
+    assert_eq!(out.status.code(), Some(5));
+    // One server per account: a second one refuses while the first holds the lock.
+    let mut cmd = Command::new(common::ctx_bin());
+    cmd.arg("server").stdout(Stdio::piped()).stderr(Stdio::piped());
+    s.envs(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("already running"), "{out:?}");
 }

@@ -3,9 +3,14 @@
 //! of this account's ctx server (SPEC, "Agents run in ctx tabs"). ctx-fence's door runs commands
 //! that come over SSH this way, so Paperclip's runs are recorded like any tab.
 //!
-//! The program's standard input, output and error are pipes to whoever started this command,
-//! byte for byte: the tab gets copies. If the server can't be reached or falls behind, the
-//! program runs on regardless; only the copy suffers (and the tab says so).
+//! The account's server runs the program, not this command: this hands the server its standard
+//! input, output and error and its environment (`Request::RunPiped`), passes signals on, and
+//! ends with the program's exit status. So every program of an account is the server's
+//! descendant, inside the one set of fences the server has, and programs that different logins
+//! started can see and signal each other (Paperclip starts its runner in one SSH command and
+//! checks on it from others). The server's piped runner (`ctx piped-runner`, below) runs it on
+//! pipes that are the asker's own, byte for byte, and sends copies to the tab. If the server
+//! can't be reached, the program runs here, unrecorded.
 
 use crate::client::Connection;
 use ctx_protocol::{ClientKind, Envelope, Pipe, Request, Response, StreamIn, write_message};
@@ -32,9 +37,83 @@ enum Copy {
     Ended(Option<i32>),
 }
 
+static SIGNALLED: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn note_signal(sig: libc::c_int) {
+    let fd = SIGNALLED.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = sig as u8;
+        // SAFETY: write is async-signal-safe.
+        unsafe { libc::write(fd, (&b as *const u8).cast(), 1) };
+    }
+}
+
+/// `ctx piped`: have this account's server run the program on our own pipes.
 pub fn run(argv: &[String]) -> ! {
-    let Some(program) = argv.first() else {
+    if argv.is_empty() {
         eprintln!("ctx piped: say which program to run: ctx piped <program> [args…]");
+        std::process::exit(2);
+    }
+    let folder = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| "/".into());
+    let Ok(mut conn) = Connection::open(ClientKind::Cli) else { run_here(argv) };
+    let line = argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+    let env = Envelope {
+        sentence: format!("ctx piped {line}"),
+        request: Request::RunPiped { argv: argv.to_vec(), folder, env: std::env::vars().collect() },
+    };
+    let Ok(bytes) = ctx_protocol::encode(&env) else { run_here(argv) };
+    use std::os::fd::AsRawFd;
+    if ctx_server::sys::send_with_fds(conn.stream.as_raw_fd(), &bytes, &[0, 1, 2]).is_err() {
+        run_here(argv);
+    }
+    // Signals for the program (sshd's hangup when the connection drops, a stop from Paperclip):
+    // a handler notes them, a thread passes them on.
+    let mut pipe = [0; 2];
+    // SAFETY: pipe fills two descriptors.
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } == 0 {
+        SIGNALLED.store(pipe[1], Ordering::Relaxed);
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT] {
+            // SAFETY: installs a handler that only writes a byte.
+            unsafe { libc::signal(sig, note_signal as *const () as libc::sighandler_t) };
+        }
+        if let Ok(mut to) = conn.stream.try_clone() {
+            let from = pipe[0];
+            std::thread::spawn(move || {
+                let mut b = [0u8; 1];
+                // SAFETY: reading the pipe's own end.
+                while unsafe { libc::read(from, b.as_mut_ptr().cast(), 1) } == 1 {
+                    if write_message(&mut to, &StreamIn::Signal(b[0] as i32)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    match conn.receive() {
+        Ok(Response::Ok(ctx_protocol::Output::Exited(status))) => std::process::exit(status),
+        Ok(Response::Error(e)) => {
+            eprintln!("ctx piped: {}", e.message);
+            std::process::exit(1)
+        }
+        // The server went away: the program's end is unknown.
+        _ => std::process::exit(1),
+    }
+}
+
+/// No server to run it: run it here, as if without ctx (unrecorded).
+fn run_here(argv: &[String]) -> ! {
+    use std::os::unix::process::CommandExt;
+    let e = Command::new(&argv[0]).args(&argv[1..]).exec();
+    eprintln!("ctx piped: couldn't run {}: {e}", argv[0]);
+    std::process::exit(127);
+}
+
+/// `ctx piped-runner` (not a sentence; the server starts it): run the program on pipes, pass
+/// everything through to our own standard streams (the asker's), and send copies to a new piped
+/// tab.
+pub fn runner(argv: &[String]) -> ! {
+    let Some(program) = argv.first() else {
+        eprintln!("ctx piped-runner: no program");
         std::process::exit(2);
     };
     let folder = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| "/".into());

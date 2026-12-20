@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Bumped whenever a message changes shape. Client and server must match exactly.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 /// Version of the `as json` / `as toon` schema. Printed as `"schema": 1`.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Largest message either side accepts (a whole `read everything` of a big tab fits).
@@ -265,13 +265,26 @@ pub enum Request {
         under: Option<TabRef>,
     },
     /// A piped tab (SPEC, "Agents run in ctx tabs"): it shows a program that runs on pipes, not
-    /// a terminal, and can't be typed into. The asker runs the program and, on this connection,
-    /// then sends what passes through its pipes (`StreamIn::Fed`) and how it ended
-    /// (`StreamIn::Ended`). The tab closes when the connection does.
+    /// a terminal, and can't be typed into. Only the server's own piped runner (see `RunPiped`)
+    /// asks: it runs the program and, on this connection, then sends what passes through its
+    /// pipes (`StreamIn::Fed`) and how it ended (`StreamIn::Ended`). The tab closes when the
+    /// connection does.
     Piped {
         /// The program and its arguments, as one line for people to read.
         command: String,
         folder: String,
+    },
+    /// Run a program on the asker's own pipes, as the server's child, and show it in a piped tab.
+    /// The request carries the asker's standard input, output and error (SCM_RIGHTS, in that
+    /// order). Every program of an account so runs under its one server, inside the one set of
+    /// fences that server has, so its programs can see and signal each other whichever login
+    /// asked. The asker may then send `StreamIn::Signal`; the reply, once the program has ended,
+    /// is `Output::Exited`. If the asker goes away first, the program gets a hangup.
+    RunPiped {
+        argv: Vec<String>,
+        folder: String,
+        /// The asker's environment: the program gets exactly this.
+        env: Vec<(String, String)>,
     },
     CloseTab {
         tab: TabRef,
@@ -498,6 +511,8 @@ pub enum Output {
     RanBy(RanBy),
     Starters(StarterList),
     Processes(ProcessList),
+    /// `RunPiped`'s program ended with this exit status (128 + n: signal n).
+    Exited(i32),
 }
 
 /// The processes in a tab, in tree order: the shell first, then what it runs.
@@ -846,6 +861,8 @@ pub enum StreamIn {
     Ended {
         status: Option<i32>,
     },
+    /// After `Request::RunPiped`: pass this signal to the program.
+    Signal(i32),
     /// CTX.app sends further requests on the same connection. The reply carries the same `id`
     /// (some replies come later than others: opening a tab answers once its shell is ready).
     Request {
@@ -1088,6 +1105,7 @@ impl Output {
             Output::TabMatches(v) => serde_json::to_value(v),
             Output::Starters(v) => serde_json::to_value(v),
             Output::Processes(v) => serde_json::to_value(v),
+            Output::Exited(status) => serde_json::to_value(serde_json::json!({ "status": status })),
         }
         .expect("output types always serialise");
         with_schema(expand_events(inner))
