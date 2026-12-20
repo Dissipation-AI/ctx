@@ -141,6 +141,9 @@ pub struct Folder {
     pub group: String,
     pub mode: u32,
     pub entries: Vec<(String, Reach)>,
+    /// Accounts (uids) that may pass through, nothing listed: the repo owner on its way to
+    /// `…/repo`, without being in any of the space's groups.
+    pub pass_users: Vec<u32>,
     /// The space's other groups: no entry for them here, nor inside when `deep`. Anyone else
     /// named on the folder itself is taken off it too.
     pub remove: Vec<String>,
@@ -156,6 +159,7 @@ pub fn space_folders(d: &Desired, os: &dyn Observe) -> Vec<Folder> {
         group: if os.mac() { "wheel" } else { "root" }.into(),
         mode: 0o711,
         entries: Vec::new(),
+        pass_users: Vec::new(),
         remove: Vec::new(),
         deep: false,
     };
@@ -178,18 +182,25 @@ fn folders_of(d: &Desired, s: &Space, merger: u32) -> Vec<Folder> {
     // Everything of this space that isn't the owner or an entry gets no entry.
     let make = |path: PathBuf, uid: u32, group: String, mode: u32, entries: Vec<(String, Reach)>, deep: bool| {
         let remove = all.iter().filter(|g| **g != group && !entries.iter().any(|(e, _)| e == *g)).cloned().collect();
-        Folder { path, uid, group, mode, entries, remove, deep }
+        Folder { path, uid, group, mode, entries, pass_users: Vec::new(), remove, deep }
     };
     let dir = d.machine.spaces_root.join(n);
+    // The repo owner (merger) passes through the space's and each project's folder to `repo`.
+    let passing = |mut f: Folder| {
+        if merger != 0 && !s.projects.is_empty() {
+            f.pass_users.push(merger);
+        }
+        f
+    };
     let mut out = vec![
-        make(
+        passing(make(
             dir.clone(),
             0,
             sg.clone(),
             0o750,
             s.projects.keys().map(|p| (project_group(n, p), Reach::Pass)).collect(),
             false,
-        ),
+        )),
         make(dir.join("shared"), 0, sg.clone(), 0o2750, vec![(sw.clone(), Reach::Write)], true),
     ];
     for (p, proj) in &s.projects {
@@ -197,7 +208,7 @@ fn folders_of(d: &Desired, s: &Space, merger: u32) -> Vec<Folder> {
         let pdir = dir.join(p);
         let open = !proj.scoped;
         let space_reads: Vec<(String, Reach)> = if open { vec![(sg.clone(), Reach::Read)] } else { Vec::new() };
-        out.push(make(pdir.clone(), 0, pg.clone(), 0o750, space_reads.clone(), false));
+        out.push(passing(make(pdir.clone(), 0, pg.clone(), 0o750, space_reads.clone(), false)));
         let mut shared = vec![(pw.clone(), Reach::Write)];
         if open {
             shared.push((sg.clone(), Reach::Read));
@@ -205,6 +216,27 @@ fn folders_of(d: &Desired, s: &Space, merger: u32) -> Vec<Folder> {
         }
         out.push(make(pdir.join("shared"), 0, pg.clone(), 0o2750, shared, true));
         out.push(make(pdir.join("repo"), merger, pg.clone(), 0o2750, space_reads, true));
+    }
+    out
+}
+
+/// The system's git config, where `safe.directory` names repositories owned by someone else
+/// that git may read.
+pub const SYSTEM_GITCONFIG: &str = "/etc/gitconfig";
+
+/// The `safe.directory` values in a git config file.
+fn safe_directories(text: &str) -> Vec<String> {
+    let mut in_safe = false;
+    let mut out = Vec::new();
+    for l in text.lines().map(str::trim) {
+        if l.starts_with('[') {
+            in_safe = l.trim_start_matches('[').trim_end_matches(']').trim().eq_ignore_ascii_case("safe");
+        } else if in_safe
+            && let Some((k, v)) = l.split_once('=')
+            && k.trim().eq_ignore_ascii_case("directory")
+        {
+            out.push(v.trim().trim_matches('"').to_string());
+        }
     }
     out
 }
@@ -221,7 +253,8 @@ fn folder_holds(os: &dyn Observe, f: &Folder) -> Result<bool, String> {
         return Ok(false);
     }
     // With entries, the group bits show the mask (the union of the group class).
-    let want_group = f.entries.iter().fold((f.mode >> 3) & 7, |m, (_, r)| m | r.bits());
+    let want_group = f.entries.iter().fold((f.mode >> 3) & 7, |m, (_, r)| m | r.bits())
+        | if f.pass_users.is_empty() { 0 } else { Reach::Pass.bits() };
     let group_bits = (st.mode >> 3) & 7;
     if if f.entries.is_empty() { group_bits != want_group } else { group_bits & want_group != want_group } {
         return Ok(false);
@@ -240,7 +273,13 @@ fn folder_holds(os: &dyn Observe, f: &Folder) -> Result<bool, String> {
     }
     // A space's folders' lists are ctx-fence's alone: anyone else named there (an old group, a
     // hand-made entry) could write where only root or merger should.
-    let wanted: Vec<Who> = f.entries.iter().filter_map(|(g, _)| gid(g)).map(Who::Group).collect();
+    for u in &f.pass_users {
+        if !os.passes(&f.path, Who::User(*u)) {
+            return Ok(false);
+        }
+    }
+    let mut wanted: Vec<Who> = f.entries.iter().filter_map(|(g, _)| gid(g)).map(Who::Group).collect();
+    wanted.extend(f.pass_users.iter().map(|u| Who::User(*u)));
     if os.named(&f.path).iter().any(|w| !wanted.contains(w)) {
         return Ok(false);
     }
@@ -447,6 +486,30 @@ pub fn plan(
             Ok(true) => {}
             Ok(false) => steps.push(Step::Folder(f)),
             Err(e) => steps.push(Step::Problem(e)),
+        }
+    }
+
+    // Git reads a repository someone else owns only if the system config names it: each
+    // project's shared copy (merger's) by its exact path, never a pattern, so a repository
+    // planted in a writable `shared/` folder is never trusted (its hooks would run as the reader).
+    if !os.mac() {
+        let have =
+            safe_directories(&String::from_utf8_lossy(&os.read(Path::new(SYSTEM_GITCONFIG)).unwrap_or_default()));
+        let want: Vec<String> = d
+            .spaces
+            .values()
+            .flat_map(|s| s.projects.keys().map(move |p| d.machine.spaces_root.join(&s.name).join(p).join("repo")))
+            .map(|p| p.display().to_string())
+            .collect();
+        for w in want.iter().filter(|w| !have.contains(w)) {
+            steps.push(run(format!("let git read {w}"), &["git", "config", "--system", "--add", "safe.directory", w]));
+        }
+        let ours = |h: &str| Path::new(h).starts_with(&d.machine.spaces_root) && h.ends_with("/repo");
+        for h in have.iter().filter(|h| ours(h) && !want.contains(h)) {
+            steps.push(run(
+                format!("stop git reading {h}"),
+                &["git", "config", "--system", "--fixed-value", "--unset-all", "safe.directory", h],
+            ));
         }
     }
 
@@ -945,9 +1008,20 @@ spaces = {{ nng = "write" }}
 
     /// What executing every space folder step leaves on the machine.
     fn folders_done(f: &mut Fake, d: &Desired) {
+        let mut git = String::from("[safe]\n");
+        for s in d.spaces.values() {
+            for p in s.projects.keys() {
+                git.push_str(&format!(
+                    "\tdirectory = {}\n",
+                    d.machine.spaces_root.join(&s.name).join(p).join("repo").display()
+                ));
+            }
+        }
+        f.files.insert(SYSTEM_GITCONFIG.into(), file(&git));
         for x in space_folders(d, f) {
             let gid = |g: &str| f.groups[g].gid;
-            let mask = x.entries.iter().fold((x.mode >> 3) & 7, |m, (_, r)| m | r.bits());
+            let mask = x.entries.iter().fold((x.mode >> 3) & 7, |m, (_, r)| m | r.bits())
+                | if x.pass_users.is_empty() { 0 } else { Reach::Pass.bits() };
             let mode = (x.mode & 0o7707) | (mask << 3);
             let own = gid(&x.group);
             let entries: Vec<(u32, Reach)> = x.entries.iter().map(|(g, r)| (gid(g), *r)).collect();
@@ -959,6 +1033,9 @@ spaces = {{ nng = "write" }}
                     Reach::Read => f.grants.push((x.path.clone(), Who::Group(id), Access::Read)),
                     Reach::Write => f.grants.push((x.path.clone(), Who::Group(id), Access::Write)),
                 }
+            }
+            for u in &x.pass_users {
+                f.passes.push((x.path.clone(), Who::User(*u)));
             }
             f.files.insert(x.path.clone(), dir(x.uid, own, mode));
         }
@@ -1225,6 +1302,37 @@ manages = ["nng"]
     }
 
     #[test]
+    fn git_reads_each_shared_repo_by_its_exact_path() {
+        assert_eq!(
+            safe_directories("[core]\n\tdirectory = /x\n[safe]\n\tdirectory = /a/repo\n  directory = \"/b c\"\n"),
+            vec!["/a/repo".to_string(), "/b c".to_string()]
+        );
+        let mut d = desired(&[]);
+        d.spaces.insert("t".into(), parse_space("t", "name = \"t\"\n[projects.open]\n").unwrap());
+        let mut f = Fake::default();
+        f.files.insert(
+            SYSTEM_GITCONFIG.into(),
+            file("[safe]\n\tdirectory = /srv/spaces/t/gone/repo\n\tdirectory = /elsewhere\n"),
+        );
+        let steps = plan(&d, &f, None, &none);
+        let runs: Vec<String> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Run { argv, .. } if argv[0] == "git" => Some(argv.join(" ")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                "git config --system --add safe.directory /srv/spaces/nng/model/repo".to_string(),
+                "git config --system --add safe.directory /srv/spaces/t/open/repo".to_string(),
+                "git config --system --fixed-value --unset-all safe.directory /srv/spaces/t/gone/repo".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn the_space_layout() {
         let mut d = desired(&[]);
         d.spaces.insert(
@@ -1272,6 +1380,11 @@ manages = ["nng"]
             assert!(r.entries.iter().all(|(_, x)| *x != Reach::Write), "{r:?}");
             assert!(r.remove.iter().any(|g| g.ends_with("-w")));
         }
+        // Merger passes through to its repos (no group, nothing listed), and only there.
+        for p in ["/srv/spaces/t", "/srv/spaces/t/open", "/srv/spaces/t/closed"] {
+            assert_eq!(get(p).pass_users, vec![20100], "{p}");
+        }
+        assert!(get("/srv/spaces/t/open/shared").pass_users.is_empty() && root.pass_users.is_empty());
         // Parents before children.
         let pos = |p: &str| all.iter().position(|x| x.path == Path::new(p)).unwrap();
         assert!(pos("/srv/spaces") < pos("/srv/spaces/t") && pos("/srv/spaces/t") < pos("/srv/spaces/t/open/repo"));
