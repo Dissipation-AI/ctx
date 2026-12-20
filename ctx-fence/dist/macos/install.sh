@@ -38,8 +38,15 @@ if [ -f "$SIGNING/ctx.keychain-db" ]; then
     kc="$SIGNING/ctx.keychain-db"
     security unlock-keychain -p "$(cat "$SIGNING/password")" "$kc"
     sha=$(/usr/bin/openssl x509 -noout -fingerprint -sha1 -in "$SIGNING/cert.pem" | sed 's/.*=//; s/://g')
+    # Older macOS finds the identity only in a keychain on root's search list (as ctx's installer).
+    set --
+    while IFS= read -r l; do l=${l#*\"}; set -- "$@" "${l%\"*}"; done <<KC
+$(HOME=/var/root security list-keychains -d user)
+KC
+    HOME=/var/root security list-keychains -d user -s "$@" "$kc"
     HOME=/var/root codesign -f -s "$sha" --keychain "$kc" -i com.ctx-fence.helper "$HELPER" ||
         echo "couldn't sign the helper; Full Disk Access will need granting again after updates" >&2
+    HOME=/var/root security list-keychains -d user -s "$@"
 fi
 
 # The record: a git repo of root's, readable by every account (the door reads it as the agent).
@@ -62,6 +69,9 @@ spaces_root = "/Users/Shared/Spaces"
 TOML
     fi
 fi
+# The owner, a person in the record (its account and groups otherwise left as they are).
+o="$R/agents.d/$owner.toml"
+[ -f "$o" ] || printf 'name = "%s"\nkind = "human"\nuid = %s\n' "$owner" "$(id -u "$owner")" >"$o"
 # Every member of ctx-agents gets a file, as it is now (its uid and full name). Grants it already
 # has stay on the files; the record starts knowing them once they're given through ctx-fence.
 members=$(dscl . -read /Groups/ctx-agents GroupMembership 2>/dev/null | sed 's/^GroupMembership://') || members=
