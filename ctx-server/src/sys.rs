@@ -16,8 +16,24 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
 
 /// The per-user temporary folder (`/var/folders/…/T/`), from the OS rather than `$TMPDIR`,
 /// which programs sometimes change.
+///
+/// Linux: the account's runtime folder, found from the account rather than the environment, so
+/// every way into an account (a login, the door, `su`, `sudo -u`) finds its one server: logind's
+/// `/run/user/<uid>`, else the one ctx-fence's door gives a fenced account, whichever exists and
+/// is the account's; only then `$XDG_RUNTIME_DIR`, then the temporary folder.
 #[cfg(target_os = "linux")]
 pub fn user_temp_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let uid = uid();
+    let ours = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+    let logind = PathBuf::from(format!("/run/user/{uid}"));
+    if ours(&logind) {
+        return logind;
+    }
+    let fenced = ctx_fence::door::runtime_dir(&ctx_fence::caller::login_name());
+    if ours(&fenced) {
+        return fenced;
+    }
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => std::env::temp_dir(),
