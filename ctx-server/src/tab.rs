@@ -139,6 +139,8 @@ impl Running {
 #[derive(Debug, Default)]
 pub struct Effects {
     pub replies: Vec<u8>,
+    /// A piped tab's program has ended and everything it passed is shown: the tab ends.
+    pub piped_end: bool,
     pub started: Vec<u64>,
     /// (command number, exit status)
     pub finished: Vec<(u64, Option<i32>)>,
@@ -156,6 +158,71 @@ pub struct Effects {
 }
 
 #[derive(Debug)]
+/// What a piped tab shows (SPEC, "Agents run in ctx tabs"): the program runs on pipes, not on
+/// this terminal; the server writes what passes through them to the terminal's other end.
+pub struct Feed {
+    pub slave: Option<OwnedFd>,
+    /// Rendered bytes not yet written (the terminal was full).
+    pub pending: Vec<u8>,
+    /// Binary bytes in a row, from which stream, not shown yet.
+    pub binary: Option<(ctx_protocol::Pipe, u64)>,
+    /// The program ended or its sender went away: close once `pending` is written.
+    pub ending: bool,
+}
+
+impl Feed {
+    /// Add `bytes` from `from` as the terminal should show them: text as it is (input dimmed),
+    /// binary data as a count.
+    pub fn push(&mut self, from: ctx_protocol::Pipe, bytes: &[u8]) {
+        let binary = bytes.contains(&0) || matches!(std::str::from_utf8(bytes), Err(e) if e.error_len().is_some());
+        if binary {
+            match &mut self.binary {
+                Some((f, n)) if *f == from => *n += bytes.len() as u64,
+                _ => {
+                    self.say_binary();
+                    self.binary = Some((from, bytes.len() as u64));
+                }
+            }
+            return;
+        }
+        self.say_binary();
+        if from == ctx_protocol::Pipe::Input {
+            self.pending.extend_from_slice(b"\x1b[2m");
+            self.pending.extend_from_slice(bytes);
+            self.pending.extend_from_slice(b"\x1b[22m");
+        } else {
+            self.pending.extend_from_slice(bytes);
+        }
+    }
+
+    pub fn note(&mut self, line: &str) {
+        self.say_binary();
+        self.pending.extend_from_slice(format!("\x1b[2m[{line}]\x1b[22m\n").as_bytes());
+    }
+
+    fn say_binary(&mut self) {
+        if let Some((from, n)) = self.binary.take() {
+            let what = match from {
+                ctx_protocol::Pipe::Input => "input",
+                ctx_protocol::Pipe::Output => "output",
+                ctx_protocol::Pipe::Errors => "error output",
+            };
+            self.note(&format!("{n} bytes of binary {what}"));
+        }
+    }
+
+    /// Finish: what's left of binary data, then the command's end mark.
+    pub fn end(&mut self, status: Option<i32>) {
+        if self.ending {
+            return;
+        }
+        self.say_binary();
+        let st = status.map(|s| format!(";{s}")).unwrap_or_default();
+        self.pending.extend_from_slice(format!("\n\x1b]133;D{st}\x07\x1b]6973;piped-end\x07").as_bytes());
+        self.ending = true;
+    }
+}
+
 pub struct Tab {
     pub number: u64,
     pub name: Option<String>,
@@ -172,6 +239,9 @@ pub struct Tab {
     pub opened_ms: i64,
     pub master: OwnedFd,
     pub launch_pid: i32,
+    /// A piped tab's own end of its terminal, which the server writes the program's streams to
+    /// (`None`: a tab with a shell).
+    pub feed: Option<Feed>,
     pub term: Box<dyn Terminal>,
     pub scanner: Scanner,
     pub cold: ColdStore,
@@ -426,6 +496,7 @@ impl Tab {
         let (kind, rest) = payload.split_once(';').unwrap_or((payload, ""));
         match kind {
             "cmd" => self.pending_text = Some(rest.to_string()),
+            "piped-end" if self.feed.is_some() => fx.piped_end = true,
             "where" => {
                 if self.in_ssh() {
                     self.remote_location = Some(rest.to_string());

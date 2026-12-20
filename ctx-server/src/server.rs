@@ -84,6 +84,8 @@ enum Mode {
     Requests,
     Attached(u64),
     App(Vec<u64>),
+    /// Feeding a piped tab (after `Request::Piped`).
+    Piped(u64),
 }
 
 struct Client {
@@ -207,6 +209,9 @@ pub struct Server {
     starting: Vec<(usize, Envelope, Instant, Option<u64>)>,
     /// CTX.app's id for the request being handled now.
     current_id: Option<u64>,
+    /// Set while a piped tab is being opened: the pid of the program's sender, which stands in
+    /// for the tab's shell.
+    piping: Option<i32>,
     /// When free memory was last handed back.
     relieved_at: i64,
     /// `ctx type` log lines waiting to see the text on screen before it's logged.
@@ -336,6 +341,7 @@ impl Server {
             saved_layout: Vec::new(),
             starting: Vec::new(),
             current_id: None,
+            piping: None,
             relieved_at: 0,
             unconfirmed: Vec::new(),
         };
@@ -693,6 +699,12 @@ impl Server {
                         }
                     }
                 }
+                Mode::Piped(t) => {
+                    if let Some(f) = self.tabs.get_mut(&t).and_then(|t| t.feed.as_mut()) {
+                        f.end(None);
+                    }
+                    self.flush_feed(t);
+                }
                 Mode::Requests => {}
             }
         }
@@ -911,6 +923,18 @@ impl Server {
                 let Ok(msg) = decode::<StreamIn>(&frame) else { return };
                 self.on_attached_input(key, tab, msg);
             }
+            Mode::Piped(tab) => {
+                let Ok(msg) = decode::<StreamIn>(&frame) else { return };
+                if let Some(f) = self.tabs.get_mut(&tab).and_then(|t| t.feed.as_mut()) {
+                    match msg {
+                        StreamIn::Fed { from, bytes } => f.push(from, &bytes),
+                        StreamIn::Lost(n) => f.note(&format!("{n} bytes not shown: the tab fell behind")),
+                        StreamIn::Ended { status } => f.end(status),
+                        _ => {}
+                    }
+                }
+                self.flush_feed(tab);
+            }
             Mode::App(_) => {
                 let Ok(msg) = decode::<StreamIn>(&frame) else { return };
                 match msg {
@@ -1066,6 +1090,16 @@ impl Server {
         self.log_request(key, &env, target);
         if let Some(e) = self.refused(key, &env.request, target) {
             self.reply(key, Response::Error(e));
+            return;
+        }
+        if matches!(env.request, Request::Run { .. } | Request::Type { .. } | Request::Press { .. })
+            && let Some(n) = target
+            && self.tabs.get(&n).is_some_and(|t| t.feed.is_some())
+        {
+            let m = format!(
+                "Tab {n} shows a program that runs on pipes, not on a terminal, so nothing can be typed into it. Read it with `ctx read tab {n}`."
+            );
+            self.reply(key, Response::Error(ErrorReply::new(ErrorKind::NotAllowed, m)));
             return;
         }
         if let Some(c) = self.clients.get_mut(&key) {
@@ -1397,6 +1431,7 @@ impl Server {
             Request::OpenTab { window, folder, name, agent, like, under } => {
                 self.open_tab(key, window, folder, name, agent, like, under)
             }
+            Request::Piped { command, folder } => self.piped_tab(key, command, folder),
             Request::CloseTab { tab, without_asking } => self.close_tab(key, &tab, without_asking),
             Request::CloseWindow { window, without_asking } => self.close_window(&window, without_asking),
             Request::RenameTab { tab, to } => self.rename_tab(key, &tab, &to),
@@ -2184,7 +2219,9 @@ impl Server {
         };
         args.extend([folder.clone(), shell.clone()]);
         args.extend(shell_argv.iter().cloned());
+        let piping = self.piping.take();
         let pid = match as_agent {
+            _ if piping.is_some() => piping.unwrap_or(0),
             Some(agent) if fenced => {
                 let req = ctx_fence::start::Start {
                     account: agent.clone(),
@@ -2214,7 +2251,14 @@ impl Server {
                     .map_err(|e| failed(format!("couldn't start the shell: {e}")))?
             }
         };
-        drop(slave);
+        let feed = if piping.is_some() {
+            // Ours to write to; never blocking the server (the terminal's other end is ours too).
+            let _ = sys::set_cloexec_nonblock(slave.as_raw_fd(), true);
+            Some(crate::tab::Feed { slave: Some(slave), pending: Vec::new(), binary: None, ending: false })
+        } else {
+            drop(slave);
+            None
+        };
 
         let log = TabLog::open(&self.paths.tab_log(number))
             .map_err(|e| failed(format!("couldn't open the tab's record: {e}")))?;
@@ -2247,6 +2291,7 @@ impl Server {
             opened_ms: reopen.as_ref().map(|r| r.opened_ms).unwrap_or(now),
             master,
             launch_pid: pid,
+            feed,
             term,
             scanner: Scanner::default(),
             cold,
@@ -3646,7 +3691,7 @@ impl Server {
                     c.close_after_flush = true;
                 }
             }
-            StreamIn::Request { .. } => {}
+            StreamIn::Request { .. } | StreamIn::Fed { .. } | StreamIn::Lost(_) | StreamIn::Ended { .. } => {}
         }
     }
 
@@ -3925,6 +3970,64 @@ impl Server {
         }
         if ended && self.tabs.contains_key(&n) {
             self.end_tab(n, "closed");
+            return;
+        }
+        // The terminal had room again: more of a piped program's output.
+        self.flush_feed(n);
+    }
+
+    /// Write a piped tab's pending output to its terminal, as much as fits. The last of it, after
+    /// the program ends, is a mark that ends the tab once the tab has read it (see `piped-end`).
+    fn flush_feed(&mut self, n: u64) {
+        let Some(f) = self.tabs.get_mut(&n).and_then(|t| t.feed.as_mut()) else { return };
+        while !f.pending.is_empty()
+            && let Some(fd) = f.slave.as_ref().map(|s| s.as_raw_fd())
+        {
+            match sys::write_fd(fd, &f.pending) {
+                Ok(k) => {
+                    f.pending.drain(..k);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// `Request::Piped`: open a tab that shows a program running on pipes; this connection then
+    /// feeds it.
+    fn piped_tab(&mut self, key: usize, command: String, folder: String) -> Handled {
+        let Some(pid) = self.clients.get(&key).and_then(|c| sys::peer_pid(c.stream.as_raw_fd())) else {
+            return err(ErrorKind::Failed, "couldn't tell which program is asking".to_string());
+        };
+        let w = self.default_window(key);
+        let by = self.clients.get(&key).map(|c| c.identity.ran_by()).unwrap_or_else(|| "you".into());
+        let owner = self.principal(key).map(str::to_string);
+        self.piping = Some(pid);
+        let opened = self.spawn_tab(None, w, &folder, None, &by, owner, None);
+        self.piping = None;
+        match opened {
+            Ok(o) => {
+                let n = o.tab.unwrap_or(0);
+                if let Some(f) = self.tabs.get_mut(&n).and_then(|t| t.feed.as_mut()) {
+                    // The command as a shell would mark it: its line, then its output.
+                    f.pending.extend_from_slice(b"\x1b]133;A\x07\x1b]133;B\x07");
+                    // Control characters would end the marks early.
+                    let line: String = command.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                    f.pending.extend_from_slice(line.as_bytes());
+                    f.pending.extend_from_slice(b"\n");
+                    f.pending.extend_from_slice(format!("\x1b]6973;cmd;{line}\x07").as_bytes());
+                    f.pending.extend_from_slice(b"\x1b]133;C\x07");
+                }
+                self.flush_feed(n);
+                if let Some(c) = self.clients.get_mut(&key) {
+                    c.mode = Mode::Piped(n);
+                }
+                Handled::Reply(Response::Ok(Output::Opened(o)))
+            }
+            Err(e) => {
+                self.windows.retain(|w| !w.tabs.is_empty());
+                Handled::Reply(Response::Error(e))
+            }
         }
     }
 
@@ -3981,10 +4084,17 @@ impl Server {
             self.replay_starting(false);
         }
         self.flush_tab(n);
+        if fx.piped_end {
+            self.end_tab(n, "closed");
+        }
     }
 
     fn flush_tab(&mut self, n: u64) {
         let Some(t) = self.tabs.get_mut(&n) else { return };
+        // Nothing reads a piped tab's terminal: keys and pastes go nowhere.
+        if t.feed.is_some() {
+            t.to_pty.clear();
+        }
         while !t.to_pty.is_empty() {
             match sys::write_fd(t.fd(), &t.to_pty) {
                 Ok(k) => {

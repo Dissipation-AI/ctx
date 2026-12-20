@@ -940,3 +940,88 @@ fn agents_commands_stay_out_of_your_shell_history() {
     let agents = std::fs::read_to_string(s.dir.join("data/agent-history.zsh")).unwrap_or_default();
     assert!(agents.contains("agent-ran-this") && !agents.contains("you-ran-this"), "{agents}");
 }
+
+/// `ctx piped` (what ctx-fence's door runs SSH commands through): the program's pipes pass
+/// through byte for byte, as without ctx, and a piped tab shows them, can't be typed into, and
+/// records the run as a command with its exit status.
+#[test]
+fn piped_programs_keep_their_pipes_and_show_in_a_tab() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let s = Server::start("piped");
+    let piped = |script: &str, input: &[u8]| {
+        let mut cmd = Command::new(common::ctx_bin());
+        cmd.args(["piped", "sh", "-c", script])
+            .current_dir(&s.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        s.envs(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let feeder = std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let out = child.wait_with_output().unwrap();
+        feeder.join().unwrap();
+        out
+    };
+    // A first line, then a 10,001-byte line and more until the end of input; errors apart; the
+    // exit status passed on.
+    let mut input = b"first line\n".to_vec();
+    input.extend(std::iter::repeat_n(b'x', 10_000));
+    input.extend(b"\nlast\n");
+    let out = piped("IFS= read -r first; echo \"got: $first\"; wc -c | tr -d ' '; echo oops >&2; exit 3", &input);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "got: first line\n10006\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "oops\n");
+    assert_eq!(out.status.code(), Some(3));
+    // Binary data both ways, unchanged.
+    let bin: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let out = piped("cat", &bin);
+    assert!(out.stdout == bin, "binary data changed: {} bytes back", out.stdout.len());
+    assert_eq!(out.status.code(), Some(0));
+
+    // Each run's tab closes once the server has shown all of it.
+    let start = std::time::Instant::now();
+    while s.ctx(&["list", "tabs"]).stdout.contains("tab ") && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // The first run's tab: its command line, what went in (dimmed) and out, and how it ended.
+    let o = s.ctx(&["list", "commands", "in", "tab", "1", "as", "json"]).ok().stdout.clone();
+    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    let c = &v["commands"][0];
+    assert!(c["command"].as_str().unwrap().starts_with("sh -c 'IFS= read"), "{c}");
+    assert_eq!(c["exit_status"], 3, "{c}");
+    let text = s.ctx(&["read", "everything", "in", "tab", "1"]).ok().stdout.clone();
+    assert!(text.contains("first line") && text.contains("got: first line") && text.contains("oops"), "{text}");
+    // The second run's tab says how much binary data passed instead of showing it.
+    let text = s.ctx(&["read", "everything", "in", "tab", "2"]).ok().stdout.clone();
+    let total = |what: &str| -> u64 {
+        text.lines()
+            .filter_map(|l| {
+                l.trim().strip_prefix('[')?.strip_suffix(&format!(" bytes of binary {what}]"))?.parse::<u64>().ok()
+            })
+            .sum()
+    };
+    assert_eq!((total("input"), total("output")), (200_000, 200_000), "{text}");
+
+    // While it runs, the tab can't be typed into.
+    let mut cmd = Command::new(common::ctx_bin());
+    cmd.args(["piped", "sleep", "5"]).current_dir(&s.home).stdin(Stdio::null()).stdout(Stdio::null());
+    s.envs(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let mut refused = None;
+    for _ in 0..50 {
+        let o = s.ctx(&["run", "in", "tab", "3", "echo hi"]);
+        if o.stderr.contains("runs on pipes") {
+            refused = Some(o);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let o = refused.expect("tab 3 should refuse typing");
+    assert_ne!(o.code, 0);
+}
