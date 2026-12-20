@@ -5,7 +5,6 @@ use crate::caller;
 use crate::config::{self, Desired};
 use crate::plan;
 use crate::sys::{self, Fail, Res};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub fn lock(name: &str, reason: &str) -> Res<i32> {
@@ -26,7 +25,7 @@ pub fn lock_as(name: &str, reason: &str, who: &caller::Authority) -> Res<i32> {
     let mut failed = Vec::new();
     // 2. No new logins, by key or otherwise. Under OPENING, so an apply running now either
     // reopened before this (and is undone here) or sees the marker and doesn't.
-    let closed = sys::with_flock(Path::new(plan::OPENING), || -> Result<Vec<String>, String> {
+    let closed = sys::with_flock(&plan::opening(), || -> Result<Vec<String>, String> {
         sys::write_atomic(&plan::lock_path(name), marker.as_bytes(), 0o644)?;
         let mut failed = Vec::new();
         if let Err(e) = sys::run(&["usermod", "--expiredate", "1", name]) {
@@ -40,16 +39,30 @@ pub fn lock_as(name: &str, reason: &str, who: &caller::Authority) -> Res<i32> {
         Ok(Err(e)) | Err(e) => {
             sys::write_atomic(&plan::lock_path(name), marker.as_bytes(), 0o644)
                 .unwrap_or_else(|e2| failed.push(format!("writing the lock marker: {e2}")));
-            if let Err(e3) = sys::run(&["usermod", "--expiredate", "1", name]) {
+            let disable = if cfg!(target_os = "macos") {
+                sys::run(&[
+                    "dscl",
+                    ".",
+                    "-append",
+                    &format!("/Users/{name}"),
+                    "AuthenticationAuthority",
+                    ";DisabledUser;",
+                ])
+            } else {
+                sys::run(&["usermod", "--expiredate", "1", name])
+            };
+            if let Err(e3) = disable {
                 failed.push(format!("expiring the account: {e3}"));
             }
             failed.push(e);
         }
     }
     // 3. Everything it runs ends.
-    let _ = sys::run(&["loginctl", "terminate-user", name]);
-    let slice = format!("user-{}.slice", a.uid);
-    let _ = sys::run(&["systemctl", "kill", "--signal=SIGKILL", &slice]);
+    if cfg!(target_os = "linux") {
+        let _ = sys::run(&["loginctl", "terminate-user", name]);
+        let slice = format!("user-{}.slice", a.uid);
+        let _ = sys::run(&["systemctl", "kill", "--signal=SIGKILL", &slice]);
+    }
     let left = stop_all(a.uid, Duration::from_millis(1500));
     // 4. Its runtime folder goes.
     let run = crate::door::runtime_dir(name);

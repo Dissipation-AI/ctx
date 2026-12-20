@@ -62,6 +62,9 @@ jobs:
           sudo scripts/install.sh --remove
           [ ! -e "/Library/Application Support/ctx/signing" ] && [ ! -e /Library/PrivilegedHelperTools/ctx-helper ]
 
+      - name: ctx-fence on a Mac (makes and deletes a throwaway agent with sudo)
+        run: ctx-fence/dist/macos/selftest.sh
+
   linux:
     runs-on: ubuntu-24.04
     steps:

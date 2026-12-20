@@ -15,7 +15,9 @@ pub const AGENTS_GROUP: &str = "ctx-agents";
 pub const HUMANS_GROUP: &str = "ctx-humans";
 pub const SLICES: &str = "/etc/systemd/system";
 /// Held around "lock marker + close" (lock) and "no marker + reopen" (apply).
-pub const OPENING: &str = "/run/ctx-fence/opening.lock";
+pub fn opening() -> PathBuf {
+    crate::config::run_path("opening.lock")
+}
 /// Where ctx keeps an account's tabs and recordings, inside its home (ctx-protocol's `Paths`).
 pub const CTX_DATA: &str = "Library/Application Support/ctx";
 
@@ -364,6 +366,7 @@ pub fn plan(
     previous: &dyn Fn(&str) -> Vec<(PathBuf, GrantAccess)>,
 ) -> Vec<Step> {
     let mut steps = Vec::new();
+    let mac = os.mac();
     let wanted = |n: &str| only.is_none_or(|o| o.iter().any(|x| x == n));
     let accounts: Vec<&Account> = d.accounts.values().filter(|a| wanted(&a.name)).collect();
     // Read once: repquota per account would make a no-op apply of 100 accounts 5x slower.
@@ -420,7 +423,11 @@ pub fn plan(
     }
     for g in &shared {
         if os.group(g).is_none() {
-            steps.push(run(format!("make the group {g}"), &["groupadd", "--system", g]));
+            steps.push(if os.mac() {
+                run(format!("make the group {g}"), &["dseditgroup", "-o", "create", "-r", g, g])
+            } else {
+                run(format!("make the group {g}"), &["groupadd", "--system", g])
+            });
         }
     }
     for a in accounts.iter().filter(|a| a.state == State::Active) {
@@ -442,8 +449,21 @@ pub fn plan(
         }
     }
 
+    // On a Mac only the groups ctx-fence keeps are touched: macOS puts every account in
+    // groups of its own (everyone, localaccounts…).
+    let mut managed: BTreeSet<String> = shared.clone();
+    managed.extend([AGENTS_GROUP.to_string(), HUMANS_GROUP.to_string()]);
+    managed.extend(d.machine.delegable_groups.iter().cloned());
+    managed.extend(d.accounts.values().flat_map(|a| a.groups.iter().cloned()));
+    let shared = Shared { quotas, scratch_root_made, managed };
     for a in &accounts {
-        account_steps(d, os, a, previous, &quotas, scratch_root_made, &mut steps);
+        account_steps(d, os, a, previous, &shared, &mut steps);
+    }
+    // macOS's directory answers from a cache: later lookups (and the hooks) see the change only
+    // once it's flushed.
+    if mac && steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv[0] == "dscl" || argv[0] == "dseditgroup"))
+    {
+        steps.push(run("flush macOS's directory cache", &["dscacheutil", "-flushcache"]));
     }
     observers(d, os, only, &mut steps);
     if only.is_none() {
@@ -466,15 +486,25 @@ fn unmounted_mount_over(os: &dyn Observe, path: &Path) -> Option<PathBuf> {
     (os.mount_of(&point).as_deref() != Some(point.as_path())).then_some(point)
 }
 
+/// What every account's steps share, read once per plan.
+struct Shared {
+    quotas: Vec<(PathBuf, Option<BTreeMap<u32, u64>>)>,
+    scratch_root_made: bool,
+    /// The groups ctx-fence keeps (on a Mac it touches no others).
+    managed: BTreeSet<String>,
+}
+
 fn account_steps(
     d: &Desired,
     os: &dyn Observe,
     a: &Account,
     previous: &dyn Fn(&str) -> Vec<(PathBuf, GrantAccess)>,
-    quotas: &[(PathBuf, Option<BTreeMap<u32, u64>>)],
-    scratch_root_made: bool,
+    shared: &Shared,
     steps: &mut Vec<Step>,
 ) {
+    let Shared { quotas, scratch_root_made, managed } = shared;
+    let scratch_root_made = *scratch_root_made;
+    let mac = os.mac();
     let name = a.name.as_str();
     let uid = a.uid.to_string();
     let user = os.user(name);
@@ -499,6 +529,15 @@ fn account_steps(
     let own_group = if a.kind == Kind::Human && user.is_some() { None } else { Some(os.group(name)) };
     match own_group {
         None => {}
+        Some(None) if let Some(other) = os.group_by_gid(a.uid) => {
+            steps.push(Step::Problem(format!(
+                "{name}'s own group needs gid {} (its uid), which the group {} has",
+                a.uid, other.name
+            )));
+            return;
+        }
+        Some(None) if mac => steps
+            .push(run(format!("make {name}'s group"), &["dseditgroup", "-o", "create", "-i", &uid, "-r", name, name])),
         Some(None) => steps.push(run(format!("make {name}'s group"), &["groupadd", "-g", &uid, name])),
         Some(Some(g)) if g.gid != a.uid => {
             steps.push(Step::Problem(format!("the group {name} has gid {} but {name}.toml says {}", g.gid, a.uid)));
@@ -513,21 +552,59 @@ fn account_steps(
                 return;
             }
             let home_s = home.display().to_string();
-            let mut argv = vec!["useradd", "-u", &uid, "-g", &uid, "-M", "-d", &home_s, "-s", "/bin/bash"];
-            // No subordinate ids for agents: they'd let an account map other uids (rootless
-            // containers), and on a busy machine useradd fails when the ranges run out.
-            if a.kind != Kind::Human {
-                argv.extend(["-K", "SUB_UID_COUNT=0", "-K", "SUB_GID_COUNT=0"]);
+            if mac {
+                // dscl makes the record with its first attribute; hidden from the login window,
+                // and no password (nobody logs in as an agent with one).
+                let rec = format!("/Users/{name}");
+                let full = if a.full_name.is_empty() { name } else { a.full_name.as_str() };
+                let mut attrs: Vec<(&str, &str)> = vec![
+                    ("UniqueID", &uid),
+                    ("PrimaryGroupID", &uid),
+                    ("NFSHomeDirectory", &home_s),
+                    ("UserShell", "/bin/zsh"),
+                    ("RealName", full),
+                ];
+                if a.kind != Kind::Human {
+                    attrs.extend([("IsHidden", "1"), ("Password", "*")]);
+                }
+                for (i, (k, v)) in attrs.into_iter().enumerate() {
+                    let why = if i == 0 { format!("make the account {name}") } else { format!("set {name}'s {k}") };
+                    steps.push(run(why, &["dscl", ".", "-create", &rec, k, v]));
+                }
+            } else {
+                let mut argv = vec!["useradd", "-u", &uid, "-g", &uid, "-M", "-d", &home_s, "-s", "/bin/bash"];
+                // No subordinate ids for agents: they'd let an account map other uids (rootless
+                // containers), and on a busy machine useradd fails when the ranges run out.
+                if a.kind != Kind::Human {
+                    argv.extend(["-K", "SUB_UID_COUNT=0", "-K", "SUB_GID_COUNT=0"]);
+                }
+                argv.extend(["-c", &a.full_name, name]);
+                steps.push(run(format!("make the account {name}"), &argv));
             }
-            argv.extend(["-c", &a.full_name, name]);
-            steps.push(run(format!("make the account {name}"), &argv));
         }
         Some(u) if u.uid != a.uid => {
             steps.push(Step::Problem(format!("{name} has uid {} but {name}.toml says {}", u.uid, a.uid)));
             return;
         }
         Some(u) => {
-            if a.kind == Kind::Agent {
+            let rec = format!("/Users/{name}");
+            if mac && a.kind != Kind::Human {
+                // Agents ctx made before ctx-fence have staff (20) or ctx-agents as their group.
+                if u.gid != a.uid {
+                    steps.push(run(
+                        format!("give {name} its own group"),
+                        &["dscl", ".", "-create", &rec, "PrimaryGroupID", &uid],
+                    ));
+                }
+                if u.home != home {
+                    let h = home.display().to_string();
+                    steps.push(run(
+                        format!("set {name}'s home"),
+                        &["dscl", ".", "-create", &rec, "NFSHomeDirectory", &h],
+                    ));
+                }
+            }
+            if a.kind == Kind::Agent && !mac {
                 for (file, flag) in [("/etc/subuid", "--del-subuids"), ("/etc/subgid", "--del-subgids")] {
                     for range in subordinate(os, file, name) {
                         steps.push(run(
@@ -540,13 +617,29 @@ fn account_steps(
             // An empty full_name in a person's file leaves the name they have.
             let keep = a.kind == Kind::Human && a.full_name.is_empty();
             if !keep && u.gecos.split(',').next().unwrap_or("") != a.full_name {
-                steps.push(run(format!("set {name}'s full name"), &["usermod", "-c", &a.full_name, name]));
+                steps.push(if mac {
+                    run(format!("set {name}'s full name"), &["dscl", ".", "-create", &rec, "RealName", &a.full_name])
+                } else {
+                    run(format!("set {name}'s full name"), &["usermod", "-c", &a.full_name, name])
+                });
             }
         }
     }
     let want = wanted_groups(a, &d.spaces);
     let have = if user.is_some() { os.groups_of(name) } else { BTreeSet::new() };
-    if a.kind == Kind::Human {
+    if mac {
+        for g in want.difference(&have) {
+            steps.push(run(format!("add {name} to {g}"), &["dseditgroup", "-o", "edit", "-a", name, "-t", "user", g]));
+        }
+        if a.kind != Kind::Human {
+            for g in have.iter().filter(|g| managed.contains(*g) && !want.contains(*g)) {
+                steps.push(run(
+                    format!("take {name} out of {g}"),
+                    &["dseditgroup", "-o", "edit", "-d", name, "-t", "user", g],
+                ));
+            }
+        }
+    } else if a.kind == Kind::Human {
         // A person's other groups (sudo, adm…) predate ctx-fence: only add.
         let missing: Vec<String> = want.difference(&have).cloned().collect();
         if !missing.is_empty() {
@@ -559,7 +652,17 @@ fn account_steps(
         ));
     }
     let expired = if user.is_some() { os.expired(name) } else { Some(false) };
+    let disable = format!("/Users/{name}");
     match (locked, expired) {
+        // macOS: the account disabled, as `pwpolicy -disableuser` does it.
+        (true, Some(false)) if mac => steps.push(run(
+            format!("{name} is locked: disable it"),
+            &["dscl", ".", "-append", &disable, "AuthenticationAuthority", ";DisabledUser;"],
+        )),
+        (false, Some(true)) if mac => steps.push(run(
+            format!("enable {name} again"),
+            &["dscl", ".", "-delete", &disable, "AuthenticationAuthority", ";DisabledUser;"],
+        )),
         (true, Some(false)) => {
             steps.push(run(format!("{name} is locked: expire it"), &["usermod", "--expiredate", "1", name]))
         }
@@ -643,7 +746,21 @@ fn account_steps(
         }
     }
 
-    // 6. Limits.
+    // 6. Limits. macOS has no per-account limits to write down: the door sets the process
+    // limit and priority when it starts something, and ctx's server watches memory.
+    if mac {
+        if a.kind != Kind::Human {
+            let l = if a.kind == Kind::Agent { a.limits.or(&d.machine.defaults.limits) } else { a.limits.clone() };
+            for (what, set) in
+                [("disk", l.disk.is_some()), ("memory_high", l.memory_high.is_some()), ("swap", l.swap.is_some())]
+            {
+                if set {
+                    steps.push(Step::Drift(format!("{name}'s {what} limit can't hold on macOS")));
+                }
+            }
+        }
+        return;
+    }
     let (path, content) = (slice_path(a.uid), slice_content(a, d));
     if os.read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) != content {
         steps.push(Step::File { path, content, mode: 0o644 });
@@ -727,6 +844,9 @@ fn drift(d: &Desired, os: &dyn Observe, steps: &mut Vec<Step>) {
         if (g.starts_with("s-") || g.starts_with("p-")) && !known.contains(&g) && !d.accounts.contains_key(&g) {
             steps.push(Step::Drift(format!("the group {g} belongs to no space or project in spaces.d")));
         }
+    }
+    if os.mac() {
+        return;
     }
     let uids: BTreeSet<u32> = d.accounts.values().filter(|a| a.state == State::Active).map(|a| a.uid).collect();
     for f in os.list(Path::new(SLICES)) {
@@ -970,6 +1090,60 @@ spaces = {{ nng = "write" }}
         assert!(pos("make /home/nng-alpha (20017:20017, 0700, from /etc/skel)") > pos("useradd"));
         pos("write /etc/systemd/system/user-20017.slice.d/95-ctx-fence.conf");
         assert!(!text.iter().any(|t| t.contains("problem")), "{text:#?}");
+    }
+
+    #[test]
+    fn a_mac_uses_its_directory_and_touches_only_its_groups() {
+        let d = desired(&[("nng-alpha", alpha(""))]);
+        let mut f = Fake { mac: true, ..Fake::default() };
+        f.groups.extend([group("gpu", 44, &[]), group("root", 0, &[])]);
+        let text: Vec<String> = plan(&d, &f, None, &none).iter().map(|s| s.to_string()).collect();
+        let pos = |needle: &str| {
+            text.iter().position(|t| t.contains(needle)).unwrap_or_else(|| panic!("{needle} in {text:#?}"))
+        };
+        assert!(
+            pos("dseditgroup -o create -r ctx-agents ctx-agents")
+                < pos("dscl . -create /Users/nng-alpha UniqueID 20017")
+        );
+        assert!(pos("dseditgroup -o create -i 20017 -r nng-alpha nng-alpha") < pos("UniqueID 20017"));
+        pos("dscl . -create /Users/nng-alpha IsHidden 1");
+        assert!(pos("dseditgroup -o edit -a nng-alpha -t user s-nng-w") > pos("UniqueID 20017"));
+        // The cache is flushed once, after every directory change.
+        assert_eq!(text.iter().filter(|t| t.contains("dscacheutil")).count(), 1);
+        assert!(pos("dscacheutil") > pos("-a nng-alpha -t user s-nng-w"));
+        // No Linux tools, no slices; disk limits are reported, not attempted.
+        assert!(
+            !text.iter().any(|t| t.contains("useradd") || t.contains("usermod") || t.contains("slice")),
+            "{text:#?}"
+        );
+
+        // Made before ctx-fence: staff as its group, in macOS's own groups and one ctx no longer
+        // wants. Only ctx-fence's groups change.
+        let mut f = applied(&d);
+        f.mac = true;
+        f.users.get_mut("nng-alpha").unwrap().gid = 20;
+        f.groups.extend([group("everyone", 12, &["nng-alpha"]), group("s-old", 900, &["nng-alpha"])]);
+        let mut d2 = d.clone();
+        d2.machine.delegable_groups.push("s-old".into());
+        let text: Vec<String> = plan(&d2, &f, None, &none).iter().map(|s| s.to_string()).collect();
+        assert!(text.iter().any(|t| t.contains("dscl . -create /Users/nng-alpha PrimaryGroupID 20017")), "{text:#?}");
+        assert!(text.iter().any(|t| t.contains("-d nng-alpha -t user s-old")), "{text:#?}");
+        assert!(!text.iter().any(|t| t.contains("everyone")), "{text:#?}");
+
+        // ctx's agents share ctx-agents's gid range: an own group can't take a gid in use.
+        let mut g = Fake { mac: true, ..Fake::default() };
+        g.groups.extend([group("gpu", 44, &[]), group("ctx-agents", 20017, &[])]);
+        let text: Vec<String> = plan(&d, &g, None, &none).iter().map(|s| s.to_string()).collect();
+        assert!(
+            text.iter().any(|t| t.contains("needs gid 20017 (its uid), which the group ctx-agents has")),
+            "{text:#?}"
+        );
+        assert!(!text.iter().any(|t| t.contains("-i 20017")), "{text:#?}");
+
+        // Locks disable the account.
+        f.files.insert(lock_path("nng-alpha"), file("reason"));
+        let text: Vec<String> = plan(&d2, &f, None, &none).iter().map(|s| s.to_string()).collect();
+        assert!(text.iter().any(|t| t.contains("-append /Users/nng-alpha AuthenticationAuthority ;DisabledUser;")));
     }
 
     #[test]

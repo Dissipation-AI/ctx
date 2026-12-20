@@ -12,7 +12,7 @@ const SFTP: &str = "/usr/lib/openssh/sftp-server";
 
 /// The account's own runtime folder (ctx's socket): made at login by `ctx-fence pam-session`.
 pub fn runtime_dir(name: &str) -> PathBuf {
-    PathBuf::from("/run/ctx-fence/run").join(name)
+    crate::config::run_path("run").join(name)
 }
 
 /// The folders the account may read (and execute from) and read and write.
@@ -102,13 +102,18 @@ pub fn environment(d: &Desired, name: &str, path: &str) -> Vec<(String, String)>
             first.push(p.to_string());
         }
     }
-    vec![
+    let mut env = vec![
         ("PATH".into(), first.join(":")),
-        ("XDG_RUNTIME_DIR".into(), runtime_dir(name).display().to_string()),
-        ("TMPDIR".into(), "/tmp".into()),
         // ctx's own name for where spaces are (ctx-accounts::accounts::spaces_dir).
         ("CTX_SPACES_DIR".into(), d.machine.spaces_root.display().to_string()),
-    ]
+    ];
+    // Linux: made at login by `ctx-fence pam-session`; /tmp is the account's own (pam_namespace).
+    // macOS: each account's temporary folder is its own already (set after the switch).
+    if cfg!(target_os = "linux") {
+        env.push(("XDG_RUNTIME_DIR".into(), runtime_dir(name).display().to_string()));
+        env.push(("TMPDIR".into(), "/tmp".into()));
+    }
+    env
 }
 
 /// sshd's forced command: the caller is the account already.
@@ -155,9 +160,12 @@ pub fn exec(argv: &[String]) -> Res<i32> {
     Err(Fail::failed(format!("couldn't run {}: {}", argv[0], std::io::Error::last_os_error())))
 }
 
+/// macOS offers nothing like Landlock or seccomp to a tool like this one: there the fences are
+/// the account itself, its groups and file access lists, and the limits set when it starts
+/// (SPEC, "Terminal, accounts, machine").
 #[cfg(not(target_os = "linux"))]
 pub fn confine(_d: &Desired, _a: &Account) -> Res<()> {
-    Err(Fail::config("the door fences with Landlock and seccomp, which only Linux has"))
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

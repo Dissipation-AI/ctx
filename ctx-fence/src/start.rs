@@ -42,9 +42,9 @@ struct Envelope {
 
 /// The asker's side: send `s` with `tty` attached; the pid of the started program.
 pub fn request(s: &Start, tty: RawFd) -> Result<i32, String> {
-    let path = crate::helper::SOCKET;
-    let stream = UnixStream::connect(path)
-        .map_err(|e| format!("ctx-fence's helper isn't running ({path}: {e}); is ctx-fence installed?"))?;
+    let path = crate::helper::socket();
+    let stream = UnixStream::connect(&path)
+        .map_err(|e| format!("ctx-fence's helper isn't running ({}: {e}); is ctx-fence installed?", path.display()))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let mut line = serde_json::to_vec(&Envelope { start: s.clone() }).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -175,9 +175,15 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
     }
     let Some(user) = sys::Machine.user(&a.name) else { return answer(&refuse(format!("{} has no account", a.name))) };
     let tty_name = tty_name(tty.as_raw_fd());
-    let session = match crate::pam::Session::open("ctx-fence", &a.name, tty_name.as_deref(), &asker_name) {
-        Ok(p) => p,
-        Err(m) => return answer(&refuse(format!("{}'s login session didn't open: {m}", a.name))),
+    // Linux: a PAM login session (the account's slice, private /tmp). macOS's PAM sessions add
+    // nothing a tab needs, and its limits are set below instead.
+    let session = if cfg!(target_os = "linux") {
+        match crate::pam::Session::open("ctx-fence", &a.name, tty_name.as_deref(), &asker_name) {
+            Ok(p) => Some(p),
+            Err(m) => return answer(&refuse(format!("{}'s login session didn't open: {m}", a.name))),
+        }
+    } else {
+        None
     };
     let mut env: Vec<(String, String)> = s
         .env
@@ -202,7 +208,7 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
         })
         .unwrap_or_default();
     env.retain(|(k, _)| k != "PATH");
-    env.extend(session.env());
+    env.extend(session.as_ref().map(|s| s.env()).unwrap_or_default());
     env.extend(crate::door::environment(&d, &a.name, &path));
     env.push(("HOME".into(), user.home.display().to_string()));
     env.push(("USER".into(), a.name.clone()));
@@ -270,8 +276,14 @@ fn child(d: &Desired, a: &Account, user: &sys::User, s: &Start, env: &[(String, 
         if libc::getuid() != user.uid || libc::geteuid() != user.uid || libc::setuid(0) == 0 {
             return "the account switch didn't hold".into();
         }
-        // Group-writable new files, so access-list masks keep write in shared folders.
+        // Group-writable new files, so access-list masks keep write in shared folders (Linux;
+        // macOS's access lists have no mask).
+        #[cfg(target_os = "linux")]
         libc::umask(0o002);
+        #[cfg(target_os = "macos")]
+        if let Err(m) = mac_limits(d, a) {
+            return m;
+        }
         let folder = CString::new(s.folder.clone()).unwrap_or_default();
         let home = CString::new(user.home.as_os_str().as_encoded_bytes()).unwrap_or_default();
         if libc::chdir(folder.as_ptr()) != 0 {
@@ -281,6 +293,8 @@ fn child(d: &Desired, a: &Account, user: &sys::User, s: &Start, env: &[(String, 
     if let Err(f) = crate::door::confine(d, a) {
         return f.msg;
     }
+    #[cfg(target_os = "macos")]
+    let env = &with_mac_temp(env);
     use std::os::unix::process::CommandExt;
     let e = std::process::Command::new(&s.program)
         .arg0(&s.argv[0])
@@ -289,6 +303,54 @@ fn child(d: &Desired, a: &Account, user: &sys::User, s: &Start, env: &[(String, 
         .envs(env.iter().cloned())
         .exec();
     format!("couldn't start {}: {e}", s.program)
+}
+
+/// macOS has no account slice: the limits it can hold are set on the process, right after the
+/// switch (an account may lower its own hard limits, never raise them). Memory is watched by
+/// ctx's server; disk and swap can't hold there (`apply` says so).
+#[cfg(target_os = "macos")]
+fn mac_limits(d: &Desired, a: &Account) -> Result<(), String> {
+    let l =
+        if a.kind == crate::config::Kind::Agent { a.limits.or(&d.machine.defaults.limits) } else { a.limits.clone() };
+    // SAFETY: plain system calls on this process.
+    unsafe {
+        if let Some(n) = l.tasks {
+            let want = n as libc::rlim_t;
+            let r = libc::rlimit { rlim_cur: want, rlim_max: want };
+            let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &r) != 0
+                && !(libc::getrlimit(libc::RLIMIT_NPROC, &mut now) == 0 && now.rlim_max <= want)
+            {
+                return Err(format!("couldn't limit {} to {n} processes", a.name));
+            }
+        }
+        // Below systemd's default weight of 100: low priority, CPU and disk.
+        if l.cpu_weight.is_some_and(|w| w < 100) {
+            if libc::setpriority(libc::PRIO_PROCESS, 0, 10) != 0 {
+                return Err("couldn't lower the program's priority".into());
+            }
+            unsafe extern "C" {
+                fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+            }
+            // IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE.
+            setiopolicy_np(0, 0, 3);
+        }
+    }
+    Ok(())
+}
+
+/// The account's own temporary folder on macOS (asked for after the switch: it is per uid).
+#[cfg(target_os = "macos")]
+fn with_mac_temp(env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: confstr writes at most buf.len() bytes, NUL included.
+    let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+    let mut out: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "TMPDIR").cloned().collect();
+    if n > 1 && n <= buf.len() {
+        buf.truncate(n - 1);
+        out.push(("TMPDIR".into(), String::from_utf8_lossy(&buf).into_owned()));
+    }
+    out
 }
 
 #[cfg(test)]

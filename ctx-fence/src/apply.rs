@@ -5,7 +5,9 @@ use crate::plan::{self, Step};
 use crate::sys::{self, Fail, Machine, Observe, Res, Who};
 use std::path::{Path, PathBuf};
 
-pub const APPLIED: &str = "/var/lib/ctx-fence/applied";
+pub fn applied_path() -> PathBuf {
+    Path::new(crate::config::STATE).join("applied")
+}
 
 /// `git -C <record> <args>`.
 pub fn git(args: &[&str]) -> Result<String, String> {
@@ -54,16 +56,18 @@ pub fn commit(paths: &[&str], author: &str, message: &str) -> Res<String> {
 
 /// The commit `apply` last applied.
 pub fn last_applied() -> Option<String> {
-    let text = std::fs::read_to_string(APPLIED).ok()?;
+    let text = std::fs::read_to_string(applied_path()).ok()?;
     text.split_whitespace().next().map(String::from)
 }
 
 /// Per account, the commit last applied to it: `apply <name>` moves only that account's.
-const APPLIED_EACH: &str = "/var/lib/ctx-fence/applied.d";
+fn applied_each() -> PathBuf {
+    Path::new(crate::config::STATE).join("applied.d")
+}
 
 /// The commit last applied to `name` (its own record, else the last full apply's).
 fn last_applied_to(name: &str) -> Option<String> {
-    std::fs::read_to_string(Path::new(APPLIED_EACH).join(name))
+    std::fs::read_to_string(applied_each().join(name))
         .ok()
         .and_then(|t| t.split_whitespace().next().map(String::from))
         .or_else(last_applied)
@@ -153,10 +157,10 @@ fn record(d: &Desired, hash: &str, only: Option<&[String]>) -> Res<()> {
         None => d.accounts.keys().collect(),
     };
     for n in names {
-        sys::write_atomic(&Path::new(APPLIED_EACH).join(n), line.as_bytes(), 0o600)?;
+        sys::write_atomic(&applied_each().join(n), line.as_bytes(), 0o600)?;
     }
     if only.is_none() {
-        sys::write_atomic(Path::new(APPLIED), line.as_bytes(), 0o644)?;
+        sys::write_atomic(&applied_path(), line.as_bytes(), 0o644)?;
     }
     Ok(())
 }
@@ -280,7 +284,7 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
             let v: Vec<&str> = argv.iter().map(String::as_str).collect();
             // Clearing an expiry reopens the account: not if a lock came after the plan.
             if let ["usermod", "--expiredate", "", name] = v.as_slice() {
-                return sys::with_flock(Path::new(plan::OPENING), || {
+                return sys::with_flock(&plan::opening(), || {
                     if plan::lock_path(name).exists() { Ok(()) } else { sys::run(&v).map(|_| ()) }
                 })?;
             }
@@ -326,22 +330,10 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
 fn observe(owner: u32, home: &Path, who: Who) -> Result<(), String> {
     let data = home.join(plan::CTX_DATA);
     if Machine.stat(&data).is_none() {
-        let id = owner.to_string();
-        let path = data.display().to_string();
-        sys::run(&[
-            "setpriv",
-            "--reuid",
-            &id,
-            "--regid",
-            &id,
-            "--clear-groups",
-            "mkdir",
-            "-p",
-            "-m",
-            "0700",
-            "--",
-            &path,
-        ])?;
+        sys::as_account(owner, || {
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).recursive(true).create(&data)
+        })
+        .map_err(|e| format!("making {} as uid {owner}: {e}", data.display()))?;
     }
     let mut folder = home.to_path_buf();
     for part in std::iter::once(None).chain(Path::new(plan::CTX_DATA).components().map(Some)) {

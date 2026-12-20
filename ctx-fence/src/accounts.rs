@@ -22,7 +22,8 @@ pub struct MakeArgs {
 pub fn free_uid(d: &Desired, os: &dyn Observe) -> Option<u32> {
     let [lo, hi] = d.machine.uid_range;
     let taken: BTreeSet<u32> = d.accounts.values().map(|a| a.uid).chain(os.users().iter().map(|u| u.uid)).collect();
-    (lo..=hi).find(|u| !taken.contains(u) && os.group(&u.to_string()).is_none())
+    // Its own group's gid is its uid, so that must be free too.
+    (lo..=hi).find(|u| !taken.contains(u) && os.group_by_gid(*u).is_none())
 }
 
 /// Whether the account `who` may read (or write) `path`, as the OS decides: a child that
@@ -374,16 +375,25 @@ pub fn remove_as(name: &str, who: &Authority) -> Res<i32> {
             let _ = sys::run(&["setquota", "-u", name, "0", "0", "0", "0", &m.display().to_string()]);
         }
     }
-    if Machine.user(name).is_some() {
-        sys::run(&["userdel", name])?;
+    if cfg!(target_os = "macos") {
+        if Machine.user(name).is_some() {
+            sys::run(&["dscl", ".", "-delete", &format!("/Users/{name}")])?;
+        }
+        let _ = sys::run(&["dseditgroup", "-o", "delete", name]);
+        let _ = std::fs::remove_file(plan::lock_path(name));
+        let _ = sys::run(&["dscacheutil", "-flushcache"]);
+    } else {
+        if Machine.user(name).is_some() {
+            sys::run(&["userdel", name])?;
+        }
+        let _ = sys::run(&["groupdel", name]);
+        for p in [plan::slice_path(a.uid), plan::lock_path(name)] {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = sys::run(&["systemctl", "daemon-reload"]);
+        // Agents' slices stay loaded between logins (StopWhenUnneeded=no); a removed one goes now.
+        let _ = sys::run(&["systemctl", "stop", &format!("user-{}.slice", a.uid)]);
     }
-    let _ = sys::run(&["groupdel", name]);
-    for p in [plan::slice_path(a.uid), plan::lock_path(name)] {
-        let _ = std::fs::remove_file(p);
-    }
-    let _ = sys::run(&["systemctl", "daemon-reload"]);
-    // Agents' slices stay loaded between logins (StopWhenUnneeded=no); a removed one goes now.
-    let _ = sys::run(&["systemctl", "stop", &format!("user-{}.slice", a.uid)]);
     a.state = State::Fired;
     write_account(&a)?;
     apply::commit(&[&rel(name)], &who.name(), &format!("remove {name}"))?;
@@ -401,7 +411,8 @@ fn move_tree(from: &Path, to: &Path) -> Result<(), String> {
         return Ok(());
     }
     sys::run(&["cp", "-a", "--", &from.display().to_string(), &to.display().to_string()])?;
-    sys::run(&["rm", "-rf", "--one-file-system", "--", &from.display().to_string()]).map(|_| ())
+    let one_fs = if cfg!(target_os = "macos") { "-x" } else { "--one-file-system" };
+    sys::run(&["rm", "-rf", one_fs, "--", &from.display().to_string()]).map(|_| ())
 }
 
 /// One change to an account's file.

@@ -16,6 +16,22 @@ pub const ETC: &str = "/Library/Application Support/ctx-fence";
 #[cfg(not(target_os = "macos"))]
 pub const ETC: &str = "/etc/ctx-fence";
 
+/// Root's runtime folder (locks, the helper's socket, accounts' runtime folders): gone at boot.
+#[cfg(target_os = "macos")]
+pub const RUN: &str = "/var/run/ctx-fence";
+#[cfg(not(target_os = "macos"))]
+pub const RUN: &str = "/run/ctx-fence";
+
+/// What `apply` remembers between runs.
+#[cfg(target_os = "macos")]
+pub const STATE: &str = "/var/db/ctx-fence";
+#[cfg(not(target_os = "macos"))]
+pub const STATE: &str = "/var/lib/ctx-fence";
+
+pub fn run_path(name: &str) -> PathBuf {
+    PathBuf::from(RUN).join(name)
+}
+
 pub fn etc() -> PathBuf {
     PathBuf::from(ETC)
 }
@@ -312,6 +328,7 @@ pub struct Door {
     pub path: Vec<String>,
 }
 
+// A Mac's machine.toml names its own (/Users, /Users/Shared/Spaces): its installer writes them.
 fn default_home_root() -> PathBuf {
     "/home".into()
 }

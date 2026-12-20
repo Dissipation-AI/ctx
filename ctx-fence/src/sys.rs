@@ -129,6 +129,10 @@ pub trait Observe {
     fn user(&self, name: &str) -> Option<User>;
     fn user_by_uid(&self, uid: u32) -> Option<User>;
     fn group(&self, name: &str) -> Option<Group>;
+    /// The group with this gid, if any.
+    fn group_by_gid(&self, gid: u32) -> Option<Group> {
+        self.group_names().into_iter().filter_map(|n| self.group(&n)).find(|g| g.gid == gid)
+    }
     /// Every account in the user database.
     fn users(&self) -> Vec<User>;
     /// Supplementary groups `name` is a member of.
@@ -153,6 +157,10 @@ pub trait Observe {
     fn mount_of(&self, path: &Path) -> Option<PathBuf>;
     /// User block limits on a mount, uid to hard limit in KiB (0: none). `None`: quotas are off.
     fn quotas(&self, mount: &Path) -> Option<BTreeMap<u32, u64>>;
+    /// Whether the accounts are macOS's directory (dscl) rather than Linux's files.
+    fn mac(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
 }
 
 pub use ctx_accounts::acl::{Access, Who};
@@ -211,6 +219,10 @@ impl Observe for Machine {
     }
     // Through NSS only (getgrnam, getgrouplist, getpwent), never by parsing /etc files, so a
     // directory client later just works (SPEC "Growing past one machine", rule 2).
+    fn group_by_gid(&self, gid: u32) -> Option<Group> {
+        // SAFETY: getgrgid; copied at once.
+        unsafe { group_from(libc::getgrgid(gid as _)) }
+    }
     fn group(&self, name: &str) -> Option<Group> {
         let c = cstr(name)?;
         // SAFETY: getgrnam with a valid name; copied at once.
@@ -285,6 +297,10 @@ impl Observe for Machine {
         ctx_accounts::acl::access_of(path, who).ok().flatten()
     }
     fn mount_of(&self, path: &Path) -> Option<PathBuf> {
+        // macOS (APFS) has no per-account disk limits: nothing to read.
+        if cfg!(target_os = "macos") {
+            return None;
+        }
         let out = run(&["findmnt", "-n", "-o", "TARGET", "--target", &path.display().to_string()]).ok()?;
         out.lines().next().map(|l| PathBuf::from(l.trim()))
     }
@@ -333,10 +349,15 @@ pub struct Fake {
     /// Mount point per path prefix (longest wins); none: "/".
     pub mounts: Vec<PathBuf>,
     pub quotas: BTreeMap<PathBuf, BTreeMap<u32, u64>>,
+    /// A Mac's accounts (default: Linux's, whatever the host).
+    pub mac: bool,
 }
 
 #[cfg(any(test, feature = "fake"))]
 impl Observe for Fake {
+    fn mac(&self) -> bool {
+        self.mac
+    }
     fn user(&self, name: &str) -> Option<User> {
         self.users.get(name).cloned()
     }
@@ -400,21 +421,53 @@ impl Observe for Fake {
     }
 }
 
+/// Run `f` in a child process that is the account `uid` (its own group, no others), so the OS
+/// checks what it does as it would the account's own. Root only.
+pub fn as_account(uid: u32, f: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    let gid = Machine.user_by_uid(uid).map(|u| u.gid).ok_or_else(|| std::io::Error::other("no such account"))?;
+    // SAFETY: fork; the child only makes system calls and the file operations in `f`, then exits.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: drop root for good before `f`.
+        let ok = unsafe {
+            libc::setgroups(0, std::ptr::null()) == 0 && libc::setgid(gid as _) == 0 && libc::setuid(uid) == 0
+        } && f().is_ok();
+        // SAFETY: leave without running the parent's destructors.
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    let mut status = 0;
+    // SAFETY: waits for our own child.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("refused"))
+    }
+}
+
 /// One machine-wide lock for sentences that change things: two makes can't take the same uid,
 /// and an apply never runs beside a remove. `lock` doesn't wait for it: the kill switch is
 /// never late. A machine's own tools take it too, and the hooks it runs don't (their
 /// caller holds it).
 pub fn exclusive() -> Res<std::fs::File> {
     use std::os::fd::AsRawFd;
-    let _ = std::fs::create_dir_all("/run/ctx-fence");
+    let _ = std::fs::create_dir_all(crate::config::RUN);
+    let path = crate::config::run_path("ctx-fence.lock");
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/run/ctx-fence/ctx-fence.lock")
-        .map_err(|e| Fail::failed(format!("/run/ctx-fence/ctx-fence.lock: {e}")))?;
+        .open(&path)
+        .map_err(|e| Fail::failed(format!("{}: {e}", path.display())))?;
     // SAFETY: flock on a descriptor we hold; released when the file closes at exit.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(Fail::failed("couldn't take /run/ctx-fence/ctx-fence.lock"));
+        return Err(Fail::failed(format!("couldn't take {}", path.display())));
     }
     Ok(f)
 }

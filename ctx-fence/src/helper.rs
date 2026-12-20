@@ -19,7 +19,14 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-pub const SOCKET: &str = "/run/ctx-fence/helper.sock";
+/// The helper's socket. On macOS launchd makes it in /var/run itself (it makes no folders).
+pub fn socket() -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        "/var/run/ctx-fence-helper.sock".into()
+    } else {
+        crate::config::run_path("helper.sock")
+    }
+}
 /// Set only by the helper, for the ctx-fence it starts: the uid the kernel reported.
 pub const CALLER_ENV: &str = "CTX_FENCE_CALLER_UID";
 
@@ -40,8 +47,8 @@ pub struct Answer {
 
 /// Send `args` to the helper and collect its answer.
 pub fn request(args: &[String]) -> Res<Answer> {
-    let mut s = UnixStream::connect(SOCKET)
-        .map_err(|e| Fail::failed(format!("{SOCKET}: {e} (is ctx-fence-helper.socket running?)")))?;
+    let mut s = UnixStream::connect(socket())
+        .map_err(|e| Fail::failed(format!("{}: {e} (is ctx-fence's helper running?)", socket().display())))?;
     let line = serde_json::to_string(args).map_err(|e| Fail::failed(e.to_string()))?;
     s.write_all(line.as_bytes()).and_then(|_| s.write_all(b"\n")).map_err(|e| Fail::failed(e.to_string()))?;
     let mut r = BufReader::new(s);
@@ -96,7 +103,8 @@ fn peer_uid(fd: std::os::fd::RawFd) -> Option<u32> {
     (unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0).then_some(uid)
 }
 
-/// The server side, on the connection systemd hands over as stdin.
+/// The server side, on the connection systemd (`Accept=yes`) or launchd (`inetdCompatibility`)
+/// hands over as stdin.
 pub fn serve() -> Res<i32> {
     if !sys::is_root() {
         return Err(Fail::noperm("the helper runs as root, started by ctx-fence-helper.socket"));
