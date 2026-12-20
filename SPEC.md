@@ -742,7 +742,13 @@ format so they can be listed, watched, compared and reviewed alike.
     subagent session tabs run this.
   - `ctx export session "<id>" [blind] [as json]`: the session in the format above.
   - `ctx review session "<id>" [with "<model>"]`: a blind review (below).
-  A session is named by its id, a unique prefix of it, or its file's path.
+  A session is named by its id, a unique prefix of it, or its file's path (any file in a
+  harness's own layout, wherever it is).
+- **Where sessions are.** Each harness's own folder in the account's home, and the homes Paperclip's
+  runner gives a harness for each of its sessions (agy: `~/.paperclip-runtime/paperclip-runner/
+  sessions/*/filesystem/acpx/acpx/*/antigravity-home/`), so a Paperclip run on CTXOS is listed
+  and read like any other (checked 2026-12-20: the PM's hiring run reads whole, prompt, Paperclip
+  tool calls, reasoning and answer).
 - **Recording sessions that aren't saved.** A harness run with no session file (`pi
   --no-session`) is recorded by ctx's plugin for it, in ctx's own data folder
   (`<data>/sessions/<harness>/<id>.jsonl`, already in this format). ctx-harness writes this format
