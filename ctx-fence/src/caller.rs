@@ -1,5 +1,6 @@
-//! Who is asking. Root (through sudo, or a machine's own root tools) is you; a call through the
-//! helper is the account the kernel says connected (the helper passes its uid on); anything else
+//! Who is asking. Root (through sudo, or a machine's own root tools) is you, and so is the
+//! machine's owner through the helper; any other call through the helper is the account the
+//! kernel says connected (the helper passes its uid on); anything else
 //! runs with the caller's own rights only.
 
 use crate::config::{self, Account, Desired};
@@ -69,6 +70,13 @@ pub fn authority() -> Res<Authority> {
     };
     let uid: u32 = uid.trim().parse().map_err(|_| Fail::noperm("the caller's uid isn't a number"))?;
     let user = sys::Machine.user_by_uid(uid).ok_or_else(|| Fail::noperm(format!("uid {uid} has no account")))?;
+    // The machine's owner (machine.toml) may do through the helper what it may with sudo.
+    let machine = std::fs::read_to_string(config::etc().join("machine.toml"))
+        .map_err(|e| Fail::config(format!("machine.toml: {e}")))
+        .and_then(|t| config::parse_machine(&t).map_err(Fail::config))?;
+    if machine.owner == user.name {
+        return Ok(Authority::You(user.name));
+    }
     let (_, a) = Desired::load_one(&config::etc(), &user.name)
         .map_err(|e| Fail::noperm(format!("{} isn't in the record: {e}", user.name)))?;
     if a.uid != uid {
