@@ -268,7 +268,10 @@ pub fn resolve(roots: &Roots, name: &str) -> Result<Found, String> {
     let p = Path::new(name);
     if p.is_file() {
         let found = find_all(roots).into_iter().find(|f| same_file(&f.path, p));
-        return found.or_else(|| native::found_at(p)).ok_or_else(|| format!("{name} isn't a session ctx can read."));
+        return found
+            .or_else(|| antigravity::found_at(p))
+            .or_else(|| native::found_at(p))
+            .ok_or_else(|| format!("{name} isn't a session ctx can read."));
     }
     let all = find_all(roots);
     if let Some(f) = all.iter().find(|f| f.id == name) {

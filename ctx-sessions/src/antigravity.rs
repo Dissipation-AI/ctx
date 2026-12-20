@@ -2,6 +2,11 @@
 //! a row per step whose payload is protobuf (read here without the schema), and a summary row per
 //! conversation (title, folder, parent conversation, agent name) in `conversation_summaries.db`.
 //!
+//! Paperclip's runner gives agy a home of its own for each of its sessions, holding the same
+//! `antigravity-cli` folder:
+//! `~/.paperclip-runtime/paperclip-runner/sessions/<session>/filesystem/acpx/acpx/<run>/antigravity-home/`
+//! (Paperclip 2026.1214, checked on CTXOS 2026-12-20). Those are read too.
+//!
 //! Field paths, found by reading real records (Antigravity CLI 1.5, 2026-12):
 //! - every step: `1` step type, `5.1.1` seconds since 1970;
 //! - type 14, the user's message: `19.2`;
@@ -22,6 +27,37 @@ fn root(home: &Path) -> PathBuf {
     home.join(".gemini/antigravity-cli")
 }
 
+/// Every `antigravity-cli` folder of the account: its own, and those Paperclip's runner made.
+fn roots(home: &Path) -> Vec<PathBuf> {
+    let mut out = vec![root(home)];
+    let runs = home.join(".paperclip-runtime/paperclip-runner/sessions");
+    for session in crate::dirs(&runs) {
+        for run in crate::dirs(&session.join("filesystem/acpx/acpx")) {
+            let r = run.join("antigravity-home/antigravity-cli");
+            if r.is_dir() {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// The `antigravity-cli` folder a conversation's file is in (`<root>/conversations/<id>.db`).
+fn root_of(path: &Path) -> Option<&Path> {
+    let conversations = path.parent()?;
+    let root = conversations.parent()?;
+    (conversations.file_name()? == "conversations" && root.file_name()? == "antigravity-cli").then_some(root)
+}
+
+/// A conversation's file, wherever its `antigravity-cli` folder is.
+pub fn found_at(path: &Path) -> Option<Found> {
+    let root = root_of(path)?;
+    if path.extension()? != "db" {
+        return None;
+    }
+    find_in(root).into_iter().find(|f| f.path == path)
+}
+
 fn open(path: &Path) -> Option<Connection> {
     let c =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
@@ -39,9 +75,9 @@ pub struct Summary {
 }
 
 /// Every conversation's summary, by id.
-pub fn summaries(home: &Path) -> HashMap<String, Summary> {
+fn summaries(root: &Path) -> HashMap<String, Summary> {
     let mut out = HashMap::new();
-    let Some(c) = open(&root(home).join("conversation_summaries.db")) else { return out };
+    let Some(c) = open(&root.join("conversation_summaries.db")) else { return out };
     let Ok(mut st) = c.prepare(
         "select conversation_id, title, parent_conversation_id, agent_name, workspace_uris from conversation_summaries",
     ) else {
@@ -71,9 +107,13 @@ pub fn summaries(home: &Path) -> HashMap<String, Summary> {
     out
 }
 
-/// One conversation's summary.
+/// One conversation's summary, from the account's own Antigravity folder.
 pub fn summary(home: &Path, id: &str) -> Option<Summary> {
-    let c = open(&root(home).join("conversation_summaries.db"))?;
+    summary_in(&root(home), id)
+}
+
+fn summary_in(root: &Path, id: &str) -> Option<Summary> {
+    let c = open(&root.join("conversation_summaries.db"))?;
     c.query_row(
         "select title, parent_conversation_id, agent_name, workspace_uris from conversation_summaries where conversation_id = ?1",
         [id],
@@ -120,12 +160,15 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn find(home: &Path) -> Vec<Found> {
-    let dir = root(home).join("conversations");
-    let files = crate::files(&dir, ".db");
+    roots(home).iter().flat_map(|r| find_in(r)).collect()
+}
+
+fn find_in(root: &Path) -> Vec<Found> {
+    let files = crate::files(&root.join("conversations"), ".db");
     if files.is_empty() {
         return Vec::new();
     }
-    let sums = summaries(home);
+    let sums = summaries(root);
     let mut out = Vec::new();
     for f in files {
         let Some(id) = f.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
@@ -149,9 +192,8 @@ pub fn load(path: &Path) -> Result<Session, String> {
         source: Some(path.display().to_string()),
         ..Default::default()
     };
-    // .../.gemini/antigravity-cli/conversations/<id>.db → the home it's under.
-    if let Some(home) = path.ancestors().nth(4)
-        && let Some(s) = summary(home, &id)
+    if let Some(root) = root_of(path)
+        && let Some(s) = summary_in(root, &id)
     {
         h.title = (!s.title.is_empty()).then_some(s.title);
         h.cwd = s.workspace;
@@ -320,5 +362,40 @@ mod tests {
         );
         assert_eq!((out.as_str(), failed), ("nope\n(exit status 1)", true));
         assert_eq!(first_folder(r#"["file:///Users/c/My%20Dir"]"#).as_deref(), Some("/Users/c/My Dir"));
+    }
+
+    #[test]
+    fn conversations_paperclips_runner_keeps_are_found_and_read() {
+        let home = std::env::temp_dir().join(format!("ctx-agy-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let root = home.join(
+            ".paperclip-runtime/paperclip-runner/sessions/s1/filesystem/acpx/acpx/r1/antigravity-home/antigravity-cli",
+        );
+        std::fs::create_dir_all(root.join("conversations")).unwrap();
+        let db = root.join("conversations/c1.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "create table steps (idx integer, step_payload blob); create table gen_metadata (idx integer, data blob);",
+        )
+        .unwrap();
+        let mut user = vec![0x08, 14];
+        user.extend(field(19, &field(2, b"write the disk report")));
+        c.execute("insert into steps values (0, ?1)", [&user]).unwrap();
+        drop(c);
+        let s = Connection::open(root.join("conversation_summaries.db")).unwrap();
+        s.execute_batch(
+            "create table conversation_summaries (conversation_id text, title text, parent_conversation_id text, agent_name text, workspace_uris text);
+             insert into conversation_summaries values ('c1', 'Disk report', '', '', '[\"file:///home/hk-disk\"]');",
+        )
+        .unwrap();
+        drop(s);
+        let found = find(&home);
+        assert_eq!(found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["c1"]);
+        assert_eq!(found_at(&db).map(|f| f.id), Some("c1".into()));
+        let session = load(&db).unwrap();
+        assert_eq!(session.header.title.as_deref(), Some("Disk report"));
+        assert_eq!(session.header.cwd.as_deref(), Some("/home/hk-disk"));
+        assert!(matches!(&session.events[0], Event::Message { text, .. } if text == "write the disk report"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
