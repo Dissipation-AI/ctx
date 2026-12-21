@@ -123,7 +123,7 @@ pub fn apply(o: &Options) -> Res<i32> {
             println!("Nothing to change.");
         }
         record(&d, &hash, only)?;
-        restart(&d, only, reached);
+        restart(&d, only, reached, &o.caller);
         return crate::hooks::after_apply(only);
     }
     let mut slices = Vec::new();
@@ -147,7 +147,7 @@ pub fn apply(o: &Options) -> Res<i32> {
     if !o.json {
         println!("Applied {} ({changes} change(s)).", &hash[..hash.len().min(12)]);
     }
-    restart(&d, only, reached);
+    restart(&d, only, reached, &o.caller);
     crate::hooks::after_apply(only)
 }
 
@@ -191,7 +191,7 @@ fn process_groups(pid: i32) -> Option<std::collections::BTreeSet<u32>> {
 /// changed (`changed`, from its record), or when a process of it holds other groups than the
 /// account has now (a space's file changed, or groups were edited by hand); its next login
 /// starts afresh. Tabs' recordings stay.
-fn restart(d: &Desired, only: Option<&[String]>, changed: Vec<String>) {
+fn restart(d: &Desired, only: Option<&[String]>, changed: Vec<String>, caller: &str) {
     for a in d.accounts.values().filter(|a| {
         a.kind != config::Kind::Human && a.state == config::State::Active && only.is_none_or(|o| o.contains(&a.name))
     }) {
@@ -215,8 +215,19 @@ fn restart(d: &Desired, only: Option<&[String]>, changed: Vec<String>) {
         if !stale && !changed.contains(&a.name) {
             continue;
         }
-        let left = crate::lock::end_processes(&a.name, a.uid);
         let why = if stale { "its groups changed" } else { "what it reaches changed" };
+        // The account that asked for this apply is running the request: ending it would cut it
+        // off mid-command. Its processes end at its next login instead (the door).
+        if a.name == caller {
+            match crate::door::restart_at_next_login(&a.name) {
+                Ok(()) => println!(
+                    "Your own access changed ({why}): it holds from your next login, which ends what you run now."
+                ),
+                Err(e) => sys::log(&format!("apply: couldn't mark {} for a restart: {e}", a.name)),
+            }
+            continue;
+        }
+        let left = crate::lock::end_processes(&a.name, a.uid);
         sys::log(&format!("apply: ended what {} ran ({why}); its next login starts afresh", a.name));
         println!("Ended what {} was running ({why}): its next login starts with what it may reach now.", a.name);
         if !left.is_empty() {

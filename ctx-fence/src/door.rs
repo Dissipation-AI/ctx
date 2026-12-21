@@ -131,9 +131,63 @@ pub fn environment(d: &Desired, name: &str, path: &str) -> Vec<(String, String)>
 }
 
 /// sshd's forced command: the caller is the account already.
+/// Marks that `name`'s running processes hold access it no longer has, and must end at its next
+/// login ([`restart_if_marked`]). The mark's time is what counts: what started after it stays.
+pub fn restart_at_next_login(name: &str) -> std::io::Result<()> {
+    let dir = config::run_path("restart");
+    std::fs::create_dir_all(&dir)?;
+    let f = dir.join(name);
+    std::fs::write(&f, b"")?;
+    // Rewriting an empty file may keep its time: set it.
+    std::fs::File::options().write(true).open(&f)?.set_modified(std::time::SystemTime::now())
+}
+
+/// At a door login: if `name` was marked ([`restart_at_next_login`]), end its processes that
+/// started before the mark (this login's own started after it). Linux; the door runs as the
+/// account, before it fences itself, so it may signal them.
+fn restart_if_marked(name: &str, uid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(mark) = std::fs::metadata(config::run_path("restart").join(name)).and_then(|m| m.modified()) else {
+            return;
+        };
+        let Some(boot) = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse::<u64>().ok()))
+        else {
+            return;
+        };
+        // SAFETY: sysconf.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        let mark = mark.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let started = |pid: i32| -> Option<u64> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // Fields after the command name, which may hold spaces: starttime is the 22nd field.
+            let rest = &stat[stat.rfind(')')? + 2..];
+            Some(boot + rest.split(' ').nth(19)?.parse::<u64>().ok()? / hz)
+        };
+        // SAFETY: getpid.
+        let me = unsafe { libc::getpid() };
+        let old: Vec<i32> = ctx_accounts::accounts::processes_of(uid)
+            .into_iter()
+            .filter(|p| *p != me && started(*p).is_some_and(|t| t < mark))
+            .collect();
+        for p in &old {
+            // SAFETY: kill by pid, the account's own processes just listed.
+            unsafe { libc::kill(*p, libc::SIGKILL) };
+        }
+        if !old.is_empty() {
+            crate::sys::log(&format!("door: ended {} process(es) of {name} that held its old access", old.len()));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (name, uid);
+}
+
 pub fn ssh() -> Res<i32> {
     let name = crate::caller::login_name();
     let (d, a) = may_start(&name)?;
+    restart_if_marked(&name, a.uid);
     let user = crate::sys::Observe::user(&crate::sys::Machine, &name).ok_or_else(|| Fail::noperm("no such account"))?;
     let shell = if user.shell.is_empty() { "/bin/bash".to_string() } else { user.shell.clone() };
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
