@@ -32,16 +32,31 @@ pub fn session() -> Res<i32> {
     let parent = dir.parent().ok_or_else(|| Fail::failed("no parent"))?;
     std::fs::create_dir_all(parent).map_err(|e| Fail::failed(e.to_string()))?;
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).ok();
-    match std::fs::symlink_metadata(&dir) {
+    own_folder(&dir, a.uid, 0o700, true)?;
+    // Its door folder, in a folder everyone may make things in: one someone else made first is
+    // refused, never taken over (what's inside could be theirs).
+    if std::path::Path::new(crate::door::DOORS).is_dir() {
+        own_folder(&crate::door::door_dir(a.uid), a.uid, 0o711, false)?;
+    }
+    Ok(0)
+}
+
+/// Make `dir` (if missing) the account's folder with `mode`. `take`: one that is there already
+/// becomes the account's (root's own folder tree); otherwise it must be the account's already.
+fn own_folder(dir: &std::path::Path, uid: u32, mode: u32, take: bool) -> Res<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
             return Err(Fail::failed(format!("{} isn't a folder", dir.display())));
         }
+        Ok(m) if !take && m.uid() != uid => {
+            return Err(Fail::failed(format!("{} belongs to someone else (uid {})", dir.display(), m.uid())));
+        }
         Ok(_) => {}
-        Err(_) => std::fs::create_dir(&dir).map_err(|e| Fail::failed(format!("{}: {e}", dir.display())))?,
+        Err(_) => std::fs::create_dir(dir).map_err(|e| Fail::failed(format!("{}: {e}", dir.display())))?,
     }
-    std::os::unix::fs::lchown(&dir, Some(a.uid), Some(a.uid)).map_err(|e| Fail::failed(e.to_string()))?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| Fail::failed(e.to_string()))?;
-    Ok(0)
+    std::os::unix::fs::lchown(dir, Some(uid), Some(uid)).map_err(|e| Fail::failed(e.to_string()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).map_err(|e| Fail::failed(e.to_string()))
 }
 
 const PAM_SUCCESS: c_int = 0;

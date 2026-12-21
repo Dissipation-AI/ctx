@@ -46,12 +46,7 @@ pub fn lock_as(name: &str, reason: &str, who: &caller::Authority) -> Res<i32> {
         }
     }
     // 3. Everything it runs ends.
-    if cfg!(target_os = "linux") {
-        let _ = sys::run(&["loginctl", "terminate-user", name]);
-        let slice = format!("user-{}.slice", a.uid);
-        let _ = sys::run(&["systemctl", "kill", "--signal=SIGKILL", &slice]);
-    }
-    let left = stop_all(a.uid, Duration::from_millis(1500));
+    let left = end_processes(name, a.uid);
     // 4. Its runtime folder goes.
     let run = crate::door::runtime_dir(name);
     if let Err(e) = remove_tree(&run) {
@@ -90,6 +85,17 @@ pub fn unlock(name: &str) -> Res<i32> {
         println!("{n}");
     }
     Ok(0)
+}
+
+/// End everything `name` (uid `uid`) runs: its sessions, its slice, then any process left. What
+/// is still running after 1.5 s.
+pub fn end_processes(name: &str, uid: u32) -> Vec<i32> {
+    if cfg!(target_os = "linux") {
+        let _ = sys::run(&["loginctl", "terminate-user", name]);
+        let slice = format!("user-{uid}.slice");
+        let _ = sys::run(&["systemctl", "kill", "--signal=SIGKILL", &slice]);
+    }
+    stop_all(uid, Duration::from_millis(1500))
 }
 
 /// Kill everything running as `uid` until nothing is left or `within` passes; what's left.
