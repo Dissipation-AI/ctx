@@ -87,13 +87,12 @@ pub fn unlock(name: &str) -> Res<i32> {
     Ok(0)
 }
 
-/// End everything `name` (uid `uid`) runs: its sessions, its slice, then any process left. What
-/// is still running after 1.5 s.
+/// End everything `name` (uid `uid`) runs: its sessions and user manager, then any process of the
+/// uid left. What is still running after 1.5 s. Not the whole `user-<uid>.slice`: root's
+/// `user-runtime-dir@<uid>` stop job runs there, and killing it leaves `/run/user/<uid>` mounted.
 pub fn end_processes(name: &str, uid: u32) -> Vec<i32> {
     if cfg!(target_os = "linux") {
         let _ = sys::run(&["loginctl", "terminate-user", name]);
-        let slice = format!("user-{uid}.slice");
-        let _ = sys::run(&["systemctl", "kill", "--signal=SIGKILL", &slice]);
     }
     stop_all(uid, Duration::from_millis(1500))
 }
