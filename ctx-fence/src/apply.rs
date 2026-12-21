@@ -117,11 +117,13 @@ pub fn apply(o: &Options) -> Res<i32> {
     if problems > 0 {
         return Err(Fail::failed(format!("{problems} problem(s) above; nothing was changed")));
     }
+    let reached = access_changed(&d, only);
     if changes == 0 {
         if !o.json {
             println!("Nothing to change.");
         }
         record(&d, &hash, only)?;
+        restart(&d, only, reached, &o.caller);
         return crate::hooks::after_apply(only);
     }
     let mut slices = Vec::new();
@@ -145,7 +147,93 @@ pub fn apply(o: &Options) -> Res<i32> {
     if !o.json {
         println!("Applied {} ({changes} change(s)).", &hash[..hash.len().min(12)]);
     }
+    restart(&d, only, reached, &o.caller);
     crate::hooks::after_apply(only)
+}
+
+/// The fenced accounts in scope whose record changed, since it was last applied to them, in
+/// something that decides what they reach: groups, spaces, projects, grants, what they manage,
+/// maintain or observe. Read before the steps run.
+fn access_changed(d: &Desired, only: Option<&[String]>) -> Vec<String> {
+    let reach = |a: &config::Account| {
+        (
+            a.groups.clone(),
+            a.spaces.clone(),
+            a.projects.clone(),
+            a.grants.iter().map(|g| (g.path.clone(), g.access)).collect::<Vec<_>>(),
+            a.manages.clone(),
+            a.maintains.clone(),
+            a.observes.clone(),
+        )
+    };
+    d.accounts
+        .values()
+        .filter(|a| a.kind != config::Kind::Human && only.is_none_or(|o| o.contains(&a.name)))
+        .filter(|a| {
+            let Some(h) = last_applied_to(&a.name) else { return false };
+            let Ok(text) = git(&["show", &format!("{h}:agents.d/{}.toml", a.name)]) else { return false };
+            config::parse_account(&a.name, &text).is_ok_and(|old| reach(&old) != reach(a))
+        })
+        .map(|a| a.name.clone())
+        .collect()
+}
+
+/// The groups (gids) a running process holds, from /proc (Linux).
+fn process_groups(pid: i32) -> Option<std::collections::BTreeSet<u32>> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("Groups:"))?;
+    Some(line.split_whitespace().filter_map(|g| g.parse().ok()).collect())
+}
+
+/// A process takes its groups and fences when its account logs in, and keeps them: a change to
+/// either reaches what runs (the account's one ctx server and its tabs, Paperclip's runs) only
+/// when they start again. So everything a fenced account runs ends when what it may reach
+/// changed (`changed`, from its record), or when a process of it holds other groups than the
+/// account has now (a space's file changed, or groups were edited by hand); its next login
+/// starts afresh. Tabs' recordings stay.
+fn restart(d: &Desired, only: Option<&[String]>, changed: Vec<String>, caller: &str) {
+    for a in d.accounts.values().filter(|a| {
+        a.kind != config::Kind::Human && a.state == config::State::Active && only.is_none_or(|o| o.contains(&a.name))
+    }) {
+        let pids = ctx_accounts::accounts::processes_of(a.uid);
+        if pids.is_empty() {
+            continue;
+        }
+        // Compared without the account's own group, which a process may or may not list.
+        let stale = cfg!(target_os = "linux") && {
+            let own = Machine.user(&a.name).map(|u| u.gid);
+            let now: std::collections::BTreeSet<u32> = Machine
+                .groups_of(&a.name)
+                .iter()
+                .filter_map(|g| Machine.group(g).map(|g| g.gid))
+                .filter(|g| Some(*g) != own)
+                .collect();
+            pids.iter().filter_map(|p| process_groups(*p)).any(|held| {
+                held.into_iter().filter(|g| Some(*g) != own).collect::<std::collections::BTreeSet<_>>() != now
+            })
+        };
+        if !stale && !changed.contains(&a.name) {
+            continue;
+        }
+        let why = if stale { "its groups changed" } else { "what it reaches changed" };
+        // The account that asked for this apply is running the request: ending it would cut it
+        // off mid-command. Its processes end at its next login instead (the door).
+        if a.name == caller {
+            match crate::door::restart_at_next_login(&a.name) {
+                Ok(()) => println!(
+                    "Your own access changed ({why}): it holds from your next login, which ends what you run now."
+                ),
+                Err(e) => sys::log(&format!("apply: couldn't mark {} for a restart: {e}", a.name)),
+            }
+            continue;
+        }
+        let left = crate::lock::end_processes(&a.name, a.uid);
+        sys::log(&format!("apply: ended what {} ran ({why}); its next login starts afresh", a.name));
+        println!("Ended what {} was running ({why}): its next login starts with what it may reach now.", a.name);
+        if !left.is_empty() {
+            println!("  still running after 1.5 s: {left:?}");
+        }
+    }
 }
 
 /// Record `hash` as applied: to the accounts in `only`, or to all and as the full apply.
