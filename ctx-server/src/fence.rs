@@ -6,6 +6,20 @@ pub fn present() -> bool {
     ctx_fence::config::etc().join("machine.toml").is_file()
 }
 
+/// Whether this server's account is a fenced agent or service, not a person: its tabs are
+/// agents' tabs whoever opened them. Read once.
+pub fn not_a_person() -> bool {
+    static IT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IT.get_or_init(|| {
+        present()
+            && ctx_fence::config::Desired::load(&ctx_fence::config::etc()).is_ok_and(|d| {
+                d.accounts
+                    .get(&ctx_fence::caller::login_name())
+                    .is_some_and(|a| a.kind != ctx_fence::config::Kind::Human)
+            })
+    })
+}
+
 /// On Linux, a server whose account is a fenced agent or service puts itself inside that
 /// account's fences before it runs anything, as the door would (SPEC, "The ctx server on
 /// Linux"). Started through the door it is fenced already and this adds the same rules again;

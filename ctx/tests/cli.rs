@@ -38,6 +38,19 @@ fn run_read_wait_and_exit_statuses() {
 }
 
 #[test]
+fn a_line_bash_refuses_ends_the_run() {
+    // bash's history expansion refuses a line ("event not found") without running
+    // PROMPT_COMMAND, so no command-end mark comes: the new prompt alone has to end the wait.
+    let s = Server::start_shell("bashrefuse", "/bin/bash", &[]);
+    s.ctx(&["open", "tab", "named", "B", "at", "/tmp"]).ok();
+    s.ctx(&["run", "in", "B", "set -H"]).ok();
+    let o = s.ctx(&["run", "in", "B", "echo \"a!nosuch\"", "within", "20", "seconds"]);
+    assert_ne!(o.code, 3, "the run waited for a command that never started: {}", o.stderr);
+    assert!(o.stdout.contains("event not found"), "{} / {}", o.stdout, o.stderr);
+    assert_eq!(s.ctx(&["run", "in", "B", "echo after"]).ok().stdout, "after\n");
+}
+
+#[test]
 fn refusals_say_what_to_do_instead() {
     let s = Server::start("refuse");
     s.ctx(&["open", "tab", "named", "Busy", "at", "/tmp"]).ok();

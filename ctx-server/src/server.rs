@@ -2185,7 +2185,8 @@ impl Server {
         let mut env = self.shell_env(number, window, is_zsh);
         // A tab an agent opens has no one to page through output, so its shell turns pagers off.
         let opener = reopen.as_ref().map(|r| r.opened_by.as_str()).unwrap_or(opened_by);
-        if opener != "you" {
+        // In an agent's or service's own account, "you" is the agent itself.
+        if opener != "you" || crate::fence::not_a_person() {
             env.push(("CTX_NO_PAGER".into(), "1".into()));
             // ...and its commands go to a history file of agents' own, not into yours, where ↑ in
             // your tabs would bring them up (zsh's share_history reads them in live).
@@ -4248,10 +4249,13 @@ impl Server {
                                 if !*wait {
                                     fire = true;
                                 }
-                            } else if fx.prompt_without_command.is_some()
+                            } else if (fx.prompt_without_command.is_some() || fx.prompt)
                                 && sent_at.elapsed() < Duration::from_secs(3600)
                             {
-                                // The shell refused the line (syntax error) and is back at the prompt.
+                                // The shell refused the line and is back at the prompt: a syntax
+                                // error ends with a command-end mark; bash's "event not found"
+                                // (history expansion) runs no PROMPT_COMMAND, so only the new
+                                // prompt's own mark says so.
                                 fire = true;
                             }
                         }

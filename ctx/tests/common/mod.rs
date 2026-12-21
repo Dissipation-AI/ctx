@@ -47,13 +47,18 @@ impl Server {
     }
 
     pub fn start_with(name: &str, extra_env: &[(&str, &str)]) -> Server {
+        Server::start_shell(name, "/bin/zsh", extra_env)
+    }
+
+    /// A server whose tabs run `shell`.
+    pub fn start_shell(name: &str, shell: &str, extra_env: &[(&str, &str)]) -> Server {
         ensure_launcher();
         let dir = std::env::temp_dir().join(format!("ctx-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         // ctx's local shell integration is for zsh; CI runners log in with bash.
-        std::fs::write(dir.join("config.toml"), "shell = \"/bin/zsh\"\n").unwrap();
+        std::fs::write(dir.join("config.toml"), format!("shell = \"{shell}\"\n")).unwrap();
         let extra_env = extra_env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let mut s = Server { dir, home, child: None, extra_env };
         s.spawn();
