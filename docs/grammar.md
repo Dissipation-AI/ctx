@@ -65,13 +65,13 @@ ctx ask "<text>" [about "<tab>" or all tabs] [at <folder>] [by me|<agent>] [sinc
 
 ### `status`
 
-Server version, uptime, memory per tab, socket path.
+Installed versions and whether they match; the server's uptime, memory per tab, socket path.
 
 ```
 ctx status [as json|toon]
 ```
 
-- `ctx status`: Server version, uptime, memory per tab, socket path.
+- `ctx status`: Installed versions and whether they match; the server's uptime, memory per tab, socket path.
 
 ## Opening, closing and arranging
 
@@ -303,6 +303,16 @@ ctx restart server [without asking] [as json|toon]
 
 - `ctx restart server`: Restart the server, e.g. after installing a new ctx. Asks first if tabs are open.
 
+### `update`
+
+Update every installed piece of ctx together: ctx, CTX.app and the root helper.
+
+```
+ctx update [without asking] [as json|toon]
+```
+
+- `ctx update`: Build the newest versions that passed CI and check them, without installing. `sudo ctx update` installs them, all together or not at all.
+
 ### `help`
 
 Example sentences for every verb, or one verb in detail.
@@ -365,7 +375,7 @@ Keys: enter, escape, tab, backspace, delete, space, up, down, left, right, home,
 
 Tab and window names must contain a letter and can't be exactly one of these words:
 
-`a`, `about`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `ask`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
+`a`, `about`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `ask`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `update`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
 
 ## Exit status
 

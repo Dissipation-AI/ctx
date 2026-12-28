@@ -21,7 +21,15 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Bumped whenever a message changes shape. Client and server must match exactly.
+///
+/// Bump it also when the running server and a newly installed `ctx-launch` or `ctx piped-runner`
+/// wouldn't understand each other: after an update a server of the same protocol keeps running and
+/// starts the new ones.
 pub const PROTOCOL_VERSION: u32 = 13;
+/// The commit this was built from (12 digits; `unknown` outside a git checkout).
+pub const COMMIT: &str = env!("CTX_COMMIT");
+/// The version and the commit: `0.1.0+7797c961665c`.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("CTX_COMMIT"));
 /// Version of the `as json` / `as toon` schema. Printed as `"schema": 1`.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Largest message either side accepts (a whole `read everything` of a big tab fits).

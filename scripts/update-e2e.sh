@@ -1,0 +1,133 @@
+#!/bin/bash
+# `sudo ctx update` for real: installs an older build, updates it, and checks the versions of ctx,
+# CTX.app (when ../ctx-app is built), the server and the root helper; then a commit that doesn't
+# build, one whose helper doesn't work, and one that has to restart the server, typed in a tab
+# that the restart ends. For CI's Macs, where sudo needs no password: it replaces the installed
+# ctx, so it refuses to run anywhere else. Build first: cargo build --release (and, for the app,
+# cargo xtask bundle in ../ctx-app).
+set -euo pipefail
+[ "${CI:-}" = true ] || { echo "this replaces the installed ctx; it's for CI" >&2; exit 2; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d /tmp/ctx-e2e.XXXXXX); chmod 755 "$work"
+cache=$HOME/Library/Caches/ctx/update
+state="/Library/Application Support/ctx"
+step() { printf '\n==> %s\n' "$*"; }
+die() {
+    echo "FAIL: $*" >&2
+    ctx status >&2 || true
+    cat "$state/update.log" >&2 || true
+    tail -30 "$cache/build.log" >&2 || true
+    exit 1
+}
+git config --global user.email > /dev/null || git config --global user.email ci@localhost
+git config --global user.name > /dev/null || git config --global user.name ci
+
+app=""
+repos="ctx"
+if [ -d "$here/../ctx-app/target/CTX.app" ]; then app=1; repos="ctx ctx-app bro"; fi
+for r in $repos; do
+    git clone -q "$here/../$r" "$work/$r"
+    # The updater's builds start from this checkout's, so each takes less time.
+    mkdir -p "$cache/src/$r/target"
+    git -C "$cache/src/$r" init -q
+    if [ -d "$here/../$r/target/release" ]; then
+        cp -Rcp "$here/../$r/target/release" "$cache/src/$r/target/release"
+    fi
+done
+commit() { git -C "$work/$1" commit -qam "$2"; git -C "$work/$1" rev-parse --short=12 HEAD; }
+update() { sudo "CTX_UPDATE_FROM=$work" /usr/local/bin/ctx update "$@"; }
+server() { ctx status as json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])'; }
+matches() {
+    ctx status as json |
+        python3 -c 'import json,sys; sys.exit(not json.load(sys.stdin)["installed"]["match_each_other"])'
+}
+app_version() { /Applications/CTX.app/Contents/MacOS/CTX --version; }
+sums() { shasum /usr/local/bin/ctx /usr/local/bin/ctx-launch /Library/PrivilegedHelperTools/ctx-helper; }
+shell_pid() { ctx run in Kept 'echo $$'; }
+
+step "Installing the older build"
+mkdir -p ~/.config/ctx
+echo 'shell = "/bin/zsh"' > ~/.config/ctx/config.toml
+sudo "$here/scripts/install.sh" "$USER"
+if [ $app ]; then
+    ditto "$here/../ctx-app/target/CTX.app" /Applications/CTX.app
+    open /Applications/CTX.app
+    sleep 5
+fi
+ctx open tab named Kept at /tmp
+ctx status
+matches || die "a fresh install doesn't match itself"
+pid=$(shell_pid)
+
+step "An update: every piece moves, and the tab stays"
+echo >> "$work/ctx/README.md"
+new=$(commit ctx "A newer ctx")
+if [ $app ]; then
+    echo >> "$work/ctx-app/README.md"
+    newapp=$(commit ctx-app "A newer app")
+    oldapp=$(pgrep -x CTX)
+fi
+update || die "the update failed"
+[[ $(ctx --version) == *"+$new "* ]] || die "ctx isn't $new: $(ctx --version)"
+[ "$(shell_pid)" = "$pid" ] || die "the tab's shell is another one"
+matches || die "the pieces don't match"
+signature=$(codesign -d -r- /Library/PrivilegedHelperTools/ctx-helper 2>&1)
+[[ $signature == *"certificate leaf"* ]] || die "the helper lost its signature: $signature"
+if [ $app ]; then
+    [[ $(app_version) == *"+$newapp (ctx $new,"* ]] || die "CTX.app isn't $newapp: $(app_version)"
+    [ "$(pgrep -x CTX)" != "$oldapp" ] || die "the old CTX.app still runs"
+fi
+again=$(update)
+[[ $again == *"up to date"* ]] || die "a second update did something: $again"
+ctx restart server without asking
+[[ $(server) == *"+$new" ]] || die "the restarted server isn't $new: $(server)"
+
+step "A commit that doesn't build changes nothing"
+before=$(sums)
+echo 'this is not rust' >> "$work/ctx/ctx/src/main.rs"
+commit ctx "Broken" > /dev/null
+if update; then die "a broken build was installed"; fi
+[ "$(sums)" = "$before" ] || die "a failed build changed something"
+git -C "$work/ctx" revert --no-edit HEAD > /dev/null
+
+step "A helper that doesn't work: everything goes back"
+perl -0pi -e 's/\nfn main\(\) \{/\nfn main() {\n    if std::env::args().count() < 9 { std::process::exit(1); }/' \
+    "$work/ctx/ctx-helper/src/main.rs"
+commit ctx "A helper that quits" > /dev/null
+pid=$(shell_pid)
+if update; then die "a helper that quits was installed"; fi
+[ "$(sums)" = "$before" ] || die "the old pieces aren't back"
+probe=$(ctx update-probe)
+[[ $probe =~ \"helper\":[0-9] ]] || die "the old helper doesn't answer: $probe"
+[ "$(shell_pid)" = "$pid" ] || die "the tab's shell is another one"
+matches || die "the pieces don't match"
+git -C "$work/ctx" revert --no-edit HEAD > /dev/null
+
+step "Another protocol: it says the server has to restart, and does so only when told"
+lib=$work/ctx/ctx-protocol/src/lib.rs
+now=$(sed -n 's/^pub const PROTOCOL_VERSION: u32 = \([0-9]*\);/\1/p' "$lib")
+sed -i '' "s/^pub const PROTOCOL_VERSION: u32 = .*/pub const PROTOCOL_VERSION: u32 = $((now + 1));/" "$lib"
+new=$(commit ctx "Another protocol")
+if update < /dev/null > "$work/out" 2>&1; then die "it restarted the server without asking"; fi
+grep -q "has to restart the ctx server" "$work/out" || die "it didn't say why: $(cat "$work/out")"
+[ "$(sums)" = "$before" ] || die "it changed something before the answer"
+# Typed in a tab, which the restart ends; the update finishes all the same.
+ctx run in Kept "sudo CTX_UPDATE_FROM=$work /usr/local/bin/ctx update without asking" without waiting
+for _ in $(seq 90); do
+    if [[ $(ctx --version) == *"+$new "* ]] && matches 2> /dev/null; then break; fi
+    sleep 1
+done
+[[ $(ctx --version) == *"+$new "* ]] || die "ctx isn't $new: $(ctx --version)"
+[[ $(server) == *"+$new" ]] || die "the server isn't $new: $(server)"
+matches || die "the pieces don't match"
+tabs=$(ctx list tabs)
+[[ $tabs == *Kept* ]] || die "the tab didn't come back: $tabs"
+if [ $app ]; then
+    sleep 5
+    [[ $(app_version) == *"(ctx $new,"* ]] || die "CTX.app isn't built with $new: $(app_version)"
+    pgrep -x CTX > /dev/null || die "CTX.app isn't open"
+fi
+if sudo test -e "$state/update-journal.json"; then die "a journal was left"; fi
+ctx status
+echo
+echo "ok"

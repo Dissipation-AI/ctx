@@ -205,7 +205,8 @@ the server couldn't be reached, 3 if a time limit ran out. For `run`, the comman
 | `ctx find "cargo publish"` | Search every tab, open and closed: names, commands and output. Newest first; prints tab, line and surrounding lines. |
 | `ctx find "deploy" in "Dev server"` | …only in that tab. |
 | `ctx find "deploy" at ~/code/site by claude since 30 days ago` | …narrowed by folder, by who ran the command (an agent, or `by me`), and by date (any combination). |
-| `ctx status` | Server version, uptime, memory per tab, socket path. |
+| `ctx status` | Installed versions and whether they match; the server's uptime, memory per tab, socket path. |
+| `ctx update`, `sudo ctx update` | Build the newest set that passed CI; install it, all or nothing ("Updates for everyone"). |
 
 `read`, `list commands in` and `find` work on closed tabs too, from the saved record.
 
@@ -919,7 +920,16 @@ The skills and the starter instructions explain all three.
 
 **Reopening.** `ctx reopen tabs from last session` reopens every tab that was open when the server last stopped (reboot, crash, restart) and hasn't come back. CTX.app's File menu has "Reopen All Tabs from Last Session". Tests cover close then reopen of one tab, of a whole session, and reopening after the server is killed.
 
-**Updates for everyone.** `ctx update` fetches the public ctx, ctx-app and bro repositories at the newest `main` commit whose CI passed. It builds them from source in the background at low priority and stages the result. The new CTX.app, `ctx` and `bro` take over the next time CTX.app opens; on Linux machines without the app, on the next `ctx` call. CTX.app runs `ctx update` at launch and daily. The root helper is the exception: it changes only with an administrator's approval, so `ctx update` says when a newer helper is waiting.
+**Updates for everyone** (built 2026-12-27; replaces "takes over the next time CTX.app opens"). `sudo ctx update` moves every installed piece together: `ctx` and `ctx-launch`, CTX.app with its own copies and `bro`, the root helper, ctx-fence on a Mac that has it, and the computer-wide skills. All of them change or none does.
+- **Why sudo.** `/usr/local/bin/ctx` and the helpers are root's, so every update needs an administrator, not only the helper's. Asking first also means the password comes before anything starts: a cancelled or forgotten prompt leaves nothing half done. ctx itself never asks for a password. Root runs the installer from the set built in your folder, so a program running as you could change it first; that was as true of `sudo scripts/install.sh`.
+- **Which versions.** The newest `main` commit of ctx, ctx-app and bro whose CI run passed (GitHub's list of the `ci.yml` workflow's successful runs on `main`). ctx-app's CI builds against the newest ctx that passed. An installed commit of `main` newer than that is kept, not replaced by an older one.
+- **Fetching and building** run as you, never as root, at low priority, in `~/Library/Caches/ctx/update` (`~/.cache/ctx/update` on Linux). The built set is checked before it counts: every program says it's from the right commit and speaks the same protocol, and the new server opens a tab in a folder of its own. A build that takes over 30 minutes is stopped.
+- `ctx update` without sudo does only that part and says what to run. CTX.app does it a minute after launch and daily, at background priority, and shows a banner when a set is ready. Nothing installs by itself.
+- **Installing** takes seconds. The new pieces are copied beside the old ones, signed and checked there, then renamed into place with the old ones kept. The helper restarts, and it, `ctx` and CTX.app must all answer as the new version. If anything fails, the old pieces are renamed back and restarted. A journal lets the next run undo a swap the computer died in. `scripts/install.sh` uses the same code.
+- **Open tabs** keep running. A server of the same protocol is left alone and moves to the new build when it next restarts, so a change to how it starts `ctx-launch` or `ctx piped-runner` counts as a protocol change. When the protocol changed, the server has to restart: `ctx update` names the busy tabs and asks first (`without asking` skips that; with nobody to ask it changes nothing). It finishes even when the restart ends the tab it was typed in. CTX.app, if open, closes and opens again.
+- `ctx status` lists the installed pieces with their versions and says whether they match and, if not, what to run.
+- A ctx that came with a system package (`/usr/bin/ctx`, as on CTXOS) is updated by that package.
+- `sudo CTX_UPDATE_FROM=<folder> ctx update` installs the commits checked out in `<folder>/ctx`, `ctx-app` and `bro` instead: for unmerged work and tests. `CTX_UPDATE_ROOT` gives the installer a pretend root (tests).
 
 **Dropped from the 2026-11-02 plan:**
 - the built-in manager agent: administration is a grant;
@@ -1275,7 +1285,7 @@ Start it in a tab with: ctx run in "Sysadmin agent" "sysadmin"
 | `ctx make launcher … allowing any arguments` | Pass arguments through (the `sysadmin-agent` behaviour). ctx says plainly that anything able to run the launcher can then use its permission. |
 | `ctx make launcher … signed by "Developer ID Application: …"` | Sign with a Developer ID so grants survive rebuilds (default: ad-hoc). |
 | `ctx list launchers` | Launchers ctx made: name, program, folder, argument policy, signature, which tabs are running them now. Permissions can't be read without them, so it says where to check. |
-| `ctx rebuild launcher "sysadmin"` | Rebuild after a ctx update to the template. Says whether a re-grant is needed (ad-hoc: yes). |
+| `ctx rebuild launcher "sysadmin"` | Rebuild after an update to the template. Says whether a re-grant is needed (ad-hoc: yes). |
 | `ctx remove launcher "sysadmin"` | Delete it, and remind you to remove its entry in System Settings. |
 
 What every generated launcher does (the template, reviewed once, tested on every macOS release):

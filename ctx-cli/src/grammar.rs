@@ -307,10 +307,13 @@ pub const VERBS: &[Verb] = &[
     Verb {
         name: "status",
         group: Group::Seeing,
-        summary: "Server version, uptime, memory per tab, socket path.",
+        summary: "Installed versions and whether they match; the server's uptime, memory per tab, socket path.",
         object: Object::None,
         order: &[Ph(AS)],
-        examples: &[("ctx status", "Server version, uptime, memory per tab, socket path.")],
+        examples: &[(
+            "ctx status",
+            "Installed versions and whether they match; the server's uptime, memory per tab, socket path.",
+        )],
         hidden: false,
     },
     Verb {
@@ -679,6 +682,26 @@ pub const VERBS: &[Verb] = &[
         examples: &[(
             "ctx restart server",
             "Restart the server, e.g. after installing a new ctx. Asks first if tabs are open.",
+        )],
+        hidden: false,
+    },
+    Verb {
+        name: "update",
+        group: Group::Other,
+        summary: "Update every installed piece of ctx together: ctx, CTX.app and the root helper.",
+        object: Object::None,
+        order: &[
+            Ph(ph(
+                P::WithoutAsking,
+                &["without", "asking"],
+                Kind::Flag,
+                "restart the server without asking, if it has to",
+            )),
+            Ph(AS),
+        ],
+        examples: &[(
+            "ctx update",
+            "Build the newest versions that passed CI and check them, without installing. `sudo ctx update` installs them, all together or not at all.",
         )],
         hidden: false,
     },

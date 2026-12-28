@@ -24,7 +24,7 @@ pub struct NoServer(pub String);
 fn hello(kind: ClientKind) -> Hello {
     Hello {
         protocol: PROTOCOL_VERSION,
-        client_version: env!("CARGO_PKG_VERSION").into(),
+        client_version: VERSION.into(),
         kind,
         folder: std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ctx_server::sys::home()),
         in_tab: std::env::var("CTX_TAB").ok().and_then(|t| t.parse().ok()),
@@ -341,14 +341,8 @@ fn mismatch_message(server_protocol: u32, busy: &[u64]) -> String {
 /// newer one (and stop busy tabs), so the advice is to use a newer ctx.
 fn older_than_server(server_protocol: u32) -> String {
     let me = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "this ctx".into());
-    let app = "/Applications/CTX.app/Contents/Resources/bin/ctx";
-    let newer = if cfg!(target_os = "macos") && std::path::Path::new(app).exists() {
-        format!(" CTX.app has one: {app}.")
-    } else {
-        String::new()
-    };
     format!(
-        "This ctx ({me}) is older than the running ctx server (protocol {PROTOCOL_VERSION}, the server {server_protocol}). Restarting the server won't help; install the newer ctx (from the ctx checkout: sudo scripts/install.sh <you>).{newer}"
+        "This ctx ({me}) is older than the running ctx server (protocol {PROTOCOL_VERSION}, the server {server_protocol}). Restarting the server won't help. This puts every piece of ctx on one version: sudo ctx update"
     )
 }
 
@@ -406,6 +400,53 @@ pub fn restart_mismatched(without_asking: bool) -> Option<Result<String, String>
         }
     }
     Some(Err(format!("The ctx server didn't restart. {}", log_hint(&paths()))))
+}
+
+/// What the running server is, asked in a way every version answers.
+pub struct Running {
+    pub version: String,
+    pub protocol: u32,
+    /// Tabs with something running in them.
+    pub busy: Vec<u64>,
+}
+
+/// Say hello as protocol 0, which no server speaks: each answers with its own version and leaves
+/// the connection open for a restart request.
+fn hello_as_a_stranger() -> Option<(UnixStream, Running)> {
+    let mut stream = UnixStream::connect(paths().client_socket()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    write_message(&mut stream, &Hello { protocol: 0, ..hello(ClientKind::Cli) }).ok()?;
+    match read_message::<Welcome>(&mut stream) {
+        Ok(Some(Welcome::VersionMismatch { server_version, server_protocol, busy_tabs, .. })) => {
+            Some((stream, Running { version: server_version, protocol: server_protocol, busy: busy_tabs }))
+        }
+        _ => None,
+    }
+}
+
+/// The running server, whatever its version; None when none runs.
+pub fn running() -> Option<Running> {
+    hello_as_a_stranger().map(|(_, r)| r)
+}
+
+/// Have the running server start again from its program file, whatever version is there now, and
+/// wait until one speaking `protocol` answers. It stops what runs in the tabs; they come back.
+pub fn restart_into(protocol: u32) -> Result<(), String> {
+    use std::io::Write;
+    let Some((mut stream, _)) = hello_as_a_stranger() else { return Err("no ctx server is running".into()) };
+    let magic = ctx_server::server::RESTART_ANYWAY_MAGIC;
+    let mut frame = (magic.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(magic);
+    stream.write_all(&frame).map_err(|e| e.to_string())?;
+    drop(stream);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+        if running().is_some_and(|r| r.protocol == protocol) {
+            return Ok(());
+        }
+    }
+    Err(format!("the ctx server didn't come back as protocol {protocol}. {}", log_hint(&paths())))
 }
 
 /// After `ctx restart server`: wait until the new server answers.

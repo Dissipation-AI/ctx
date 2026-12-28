@@ -35,18 +35,8 @@ install -m 0755 "$built" "$HELPER"
 # Signed with the certificate ctx's installer made on this Mac (if it did), so a Full Disk
 # Access grant to the helper (needed to remove agents' homes) survives updates.
 if [ -f "$SIGNING/ctx.keychain-db" ]; then
-    kc="$SIGNING/ctx.keychain-db"
-    security unlock-keychain -p "$(cat "$SIGNING/password")" "$kc"
-    sha=$(/usr/bin/openssl x509 -noout -fingerprint -sha1 -in "$SIGNING/cert.pem" | sed 's/.*=//; s/://g')
-    # Older macOS finds the identity only in a keychain on root's search list (as ctx's installer).
-    set --
-    while IFS= read -r l; do l=${l#*\"}; set -- "$@" "${l%\"*}"; done <<KC
-$(HOME=/var/root security list-keychains -d user)
-KC
-    HOME=/var/root security list-keychains -d user -s "$@" "$kc"
-    HOME=/var/root codesign -f -s "$sha" --keychain "$kc" -i com.ctx-fence.helper "$HELPER" ||
+    "$here/scripts/sign-helper.sh" "$HELPER" com.ctx-fence.helper ||
         echo "couldn't sign the helper; Full Disk Access will need granting again after updates" >&2
-    HOME=/var/root security list-keychains -d user -s "$@"
 fi
 
 # The record: a git repo of root's, readable by every account (the door reads it as the agent).
