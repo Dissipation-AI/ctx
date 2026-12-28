@@ -498,7 +498,8 @@ fn tabs_words(busy: &[u64]) -> String {
     }
 }
 
-/// `ctx update-install <set> [--without-asking] [--first <owner>]`, run by the set's own ctx.
+/// `ctx update-install <set> [--without-asking] [--first <owner>]`, run by the set's own ctx. The
+/// ctx that calls it is the older, installed one, so this command line must keep working.
 pub fn main(args: &[String]) -> i32 {
     match start(args) {
         Ok(code) => code,
