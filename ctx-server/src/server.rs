@@ -1655,8 +1655,14 @@ impl Server {
             w.tabs.retain(|t| !(theirs(t) && gone.contains(t)));
         }
         for t in tabs.iter().filter(|t| theirs(t)) {
+            // An app may have seen the tab first and put it with the other agents' tabs; being asked
+            // for a place beside a tab wins over that.
+            let asked = after.is_some_and(|a| a != *t && self.windows.iter().any(|w| w.tabs.contains(&a)));
             if self.windows.iter().any(|w| w.tabs.contains(t)) {
-                continue;
+                if !asked {
+                    continue;
+                }
+                self.windows.iter_mut().for_each(|w| w.tabs.retain(|x| x != t));
             }
             let beside = after.and_then(|a| {
                 self.windows.iter().enumerate().find_map(|(i, w)| Some((i, w.tabs.iter().position(|x| *x == a)? + 1)))

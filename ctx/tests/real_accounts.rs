@@ -79,7 +79,17 @@ struct Tab<'a> {
 
 impl Tab<'_> {
     fn open<'a>(s: &'a Server, agent: &'a str) -> Tab<'a> {
-        let o = s.ctx(&["switch", "to", "agent", agent]).ok().stdout.clone();
+        let o = s.ctx(&["switch", "to", "agent", agent]);
+        if o.code != 0 {
+            let look = format!(
+                "d=~{agent}; c=\"$d/Library/Application Support/ctx\"; id; ls -lda / $(dirname $d); \
+                 for f in \"$d\" \"$d/Library\" \"$d/Library/Application Support\" \"$c\" \"$c\"/drive \"$c\"/view \"$c\"/*/*.sock; do \
+                 ls -lde \"$f\" 2>/dev/null || {{ ls -ld \"$f\"; getfacl -cp \"$f\"; }}; done; cat \"$c/server.log\"; \
+                 command -v journalctl >/dev/null && journalctl -n 60 --no-pager | grep -iE 'ctx|denied'"
+            );
+            eprintln!("{}{}\n{}", o.stdout, o.stderr, run("sudo", &["-n", "bash", "-c", &look]).0);
+        }
+        let o = o.ok().stdout.clone();
         assert!(o.contains(&format!("of agent \"{agent}\"")), "{o}");
         Tab { s, agent, number: o.split_whitespace().nth(2).unwrap().to_string() }
     }
@@ -121,7 +131,7 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     let (a, b) = (agents.names[0].as_str(), agents.names[1].as_str());
     if made {
         for n in [a, b] {
-            fence(&["make", "agent", n]);
+            eprintln!("{}", fence(&["make", "agent", n]));
         }
     }
 

@@ -469,6 +469,19 @@ fn ctx_app_subscription_gets_screens_and_sends_input() {
         Response::Ok(Output::History(h)) => assert!(h.end >= h.first && h.lines.len() as u64 == h.end - h.from),
         other => panic!("{other:?}"),
     }
+    // An agent's tab the app saw first is with the agents' tabs; a place asked for beside a tab wins,
+    // and the app seeing it again changes nothing.
+    let (a, b) = (peer::place(616, 1).unwrap(), peer::place(616, 2).unwrap());
+    let steps =
+        [(a, None, vec![1, a]), (b, None, vec![1, a, b]), (b, Some(1), vec![1, b, a]), (b, None, vec![1, b, a])];
+    for (i, (tab, after, want)) in steps.into_iter().enumerate() {
+        let r = ask(&mut c, 10 + 2 * i as u64, Request::Place { tabs: vec![tab], after, gone: vec![], show: false });
+        assert!(matches!(r, Response::Ok(_)), "{r:?}");
+        let Response::Ok(Output::Tabs(l)) = ask(&mut c, 11 + 2 * i as u64, Request::ListTabs) else {
+            panic!("no list")
+        };
+        assert_eq!(l.windows[0].places, want, "{l:?}");
+    }
     let o = s.ctx(&["list", "commands", "in", "Shown", "as", "json"]).ok().stdout.clone();
     assert!(o.contains("\"ran_by\": \"you\""), "keys from the app are the person's: {o}");
 }
