@@ -2,8 +2,8 @@
 //! platform-specific lives here: macOS first, with Linux equivalents (procfs, `SO_PEERCRED`) where
 //! the calls differ.
 
-#[cfg(target_os = "macos")]
 pub use ctx_protocol::peer::{peer_uid, recv_with_fds, send_with_fds};
+#[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::ffi::{CStr, CString};
 use std::io;
