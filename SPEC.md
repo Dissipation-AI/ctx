@@ -1457,7 +1457,9 @@ The sentence parser is hand-written (see Command reference → Implementation no
     Done when, on macOS and Linux: an agent's attempts to connect to your sockets fail with the
     OS's own permission error; an observer can read a tab but not type into it; an administrator can
     do both; restarting your server leaves an agent's tabs running; two accounts' tabs with the same
-    number are never confused; and the idle memory of an agent's server is measured and recorded.
+    number are never confused; and the idle memory of an agent's server is measured and recorded. Measured
+    2026-12-28 with one idle tab (`ctx/tests/real_accounts.rs` prints it): 1.8 MB on macOS (footprint),
+    4.9 MB on Linux (Pss).
 
 ## Testing
 
