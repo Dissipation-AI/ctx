@@ -191,6 +191,17 @@ fn out_of_resources(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM))
 }
 
+/// macOS's privacy settings keep even root out of some folders (EPERM, where permissions say
+/// EACCES), unless the program has Full Disk Access.
+fn kept_out(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EPERM)
+}
+
+/// Such a folder somewhere inside the one that's walked is left as it is.
+fn kept_out_is_empty(e: io::Error) -> io::Result<Vec<CString>> {
+    if kept_out(&e) { Ok(Vec::new()) } else { Err(e) }
+}
+
 fn set_errno(v: i32) {
     // SAFETY: this thread's errno.
     unsafe {
@@ -296,7 +307,7 @@ impl Node {
                 libc::openat(self.fd.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
             if d < 0 {
                 let e = io::Error::last_os_error();
-                return if out_of_resources(&e) { Err(e) } else { Ok(out) };
+                return if out_of_resources(&e) || kept_out(&e) { Err(e) } else { Ok(out) };
             }
             let dir = libc::fdopendir(d);
             if dir.is_null() {
@@ -322,13 +333,14 @@ impl Node {
 
     /// Each thing directly inside this folder, one at a time.
     pub fn each_child(&self, f: &mut dyn FnMut(Entry)) -> io::Result<()> {
-        for name in self.names()? {
+        for name in self.names().or_else(kept_out_is_empty)? {
             f(self.child(&name)?);
         }
         Ok(())
     }
 
-    /// Everything inside this folder (not the folder itself), depth first: `f` sees each entry,
+    /// Everything inside this folder (not the folder itself; an error if macOS keeps this program
+    /// out of it), depth first: `f` sees each entry,
     /// then the walk goes into it if it's a folder. Links are reported, never followed.
     pub fn walk(&self, f: &mut dyn FnMut(&Entry)) -> io::Result<()> {
         self.walk_where(&mut |e| {
@@ -353,7 +365,7 @@ impl Node {
                 && let Entry::Node(n) = e
                 && n.is_dir()
             {
-                let inside = n.names()?.into_iter();
+                let inside = n.names().or_else(kept_out_is_empty)?.into_iter();
                 levels.push((Some(n), inside));
             }
         }
@@ -458,7 +470,7 @@ pub fn apply_node(top: &Node, who: Who, access: Option<Access>, seen: &mut dyn F
     top.set(who, access, false)?;
     done.changed += 1;
     let mut n = 1;
-    top.walk(&mut |e| {
+    let walked = top.walk(&mut |e| {
         // A link has no access of its own: what it points to decides. Devices and pipes are
         // left as they are.
         let Entry::Node(node) = e else { return };
@@ -468,8 +480,21 @@ pub fn apply_node(top: &Node, who: Who, access: Option<Access>, seen: &mut dyn F
         }
         n += 1;
         seen(n);
-    })
-    .map_err(|e| {
+    });
+    if walked.as_ref().is_err_and(|e| kept_out(e) && n == 1) {
+        // Nothing inside was given, so there's nothing to take back.
+        if access.is_none() {
+            return Ok(done);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "macOS's privacy settings keep this program from what's inside {}, so none of it is shared (Full Disk Access would let it)",
+                top.path().display()
+            ),
+        ));
+    }
+    walked.map_err(|e| {
         io::Error::new(e.kind(), format!("stopped after {n} files and folders in {}: {e}", top.path().display()))
     })?;
     Ok(done)
