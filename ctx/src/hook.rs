@@ -7,6 +7,8 @@ use crate::exec::Out;
 use ctx_protocol::*;
 use serde_json::{Value, json};
 use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Quote for zsh: single quotes, with `'` written as `'\''`.
 pub fn shell_quote(s: &str) -> String {
@@ -144,6 +146,18 @@ fn ensure_tab(
         match opened {
             Ok(Response::Ok(Output::Opened(o))) => return Some((name.to_string(), o.folder, true, true)),
             Ok(Response::Error(e)) if under.is_some() && e.error == ErrorKind::NoSuchTab => continue,
+            // A call made at the same moment opened it first.
+            Ok(Response::Error(e)) if e.error == ErrorKind::NotAllowed => {
+                let request = Request::ListTabs;
+                let Ok(Response::Ok(Output::Tabs(now))) =
+                    conn.request(&Envelope { sentence: "ctx list tabs".into(), request })
+                else {
+                    return None;
+                };
+                let t =
+                    now.windows.iter().flat_map(|w| &w.tabs).find(|t| t.name.as_deref() == Some(name) && mine(t))?;
+                return Some((name.to_string(), t.folder.clone(), t.state == "idle", false));
+            }
             _ => return None,
         }
     }
@@ -536,9 +550,12 @@ pub fn claude_shell(line: &str) -> Out {
     let subagent = note["agent_id"].as_str().map(|id| {
         (subagent_tabs(&tab_name(&session), note["agent_type"].as_str().unwrap_or("agent"), id), id.to_string())
     });
-    let timeout_ms = note["timeout_ms"]
+    // When Claude gives up waiting. It then moves the call to the background and follows it there, so
+    // ctx never stops waiting first: it only says, just before, where to see the output so far.
+    let claude_waits_ms = note["timeout_ms"]
         .as_u64()
-        .or_else(|| std::env::var("BASH_DEFAULT_TIMEOUT_MS").ok().and_then(|t| t.parse().ok()).or(Some(120_000)));
+        .or_else(|| std::env::var("BASH_DEFAULT_TIMEOUT_MS").ok().and_then(|t| t.parse().ok()))
+        .unwrap_or(120_000);
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).ok();
     let (label, command) = split_ctx_shell(call.command.trim());
     let command = if command.trim().is_empty() { ":" } else { command.trim() };
@@ -550,35 +567,40 @@ pub fn claude_shell(line: &str) -> Out {
             .and_then(|(_, id)| note["transcript"].as_str().and_then(|t| claude_subagent_transcript(t, id))),
         subagent: subagent.map(|(tabs, _)| tabs),
     };
-    let Some((tab, folder)) =
-        session_tab_folder(&tab_name(&session), cwd.clone(), background.then_some(command), &place)
-    else {
-        return exec_shell(call.shell, line);
-    };
-    // A background call is a task Claude follows: it runs in its own tab until the command ends, and
-    // stopping the task stops the command. A foreground one stops waiting a little before Claude would.
-    let timeout_ms = if background { None } else { timeout_ms };
+    let pick = || session_tab_folder(&tab_name(&session), cwd.clone(), background.then_some(command), &place);
     // A `CTX_SHELL` terminal keeps its own folder, and Claude keeps its own.
     let labelled = place.label.is_some();
     let call_cwd = if labelled { None } else { cwd.as_deref() };
-    let call_now = ShellCall { session: &session, command, cwd: call_cwd, background: false, timeout_ms };
-    let words = match ctx_mcp::shell_words(&sentence(&tab, &folder, &call_now)) {
-        Ok(w) => w,
-        Err(_) => return exec_shell(call.shell, line),
-    };
+    let call_now = ShellCall { session: &session, command, cwd: call_cwd, background: false, timeout_ms: None };
+    let words_for = |tab: &str, folder: &str| ctx_mcp::shell_words(&sentence(tab, folder, &call_now)).ok();
+    let Some((mut tab, folder)) = pick() else { return exec_shell(call.shell, line) };
+    let Some(mut words) = words_for(&tab, &folder) else { return exec_shell(call.shell, line) };
+    let running_in = Arc::new(Mutex::new(tab.clone()));
+    // Before any other thread starts, so each inherits the blocked signals.
+    stop_tab_on_signal(running_in.clone());
     if background {
-        use std::io::Write;
-        let mut stdout = std::io::stdout();
-        let label = tab.rsplit_once(" - ").map(|(_, l)| l).unwrap_or(&tab);
-        let _ = writeln!(
-            stdout,
-            "(running in tab \"{tab}\"; CTX_SHELL={} <command> runs there; ctx read \"{tab}\" shows its output so far)",
-            shell_quote(label)
-        );
-        let _ = stdout.flush();
-        stop_tab_on_signal(tab.clone());
+        say_where(&tab);
+    } else {
+        let running_in = running_in.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(claude_waits_ms.saturating_sub(1000).max(1000)));
+            say_where(&running_in.lock().unwrap_or_else(|e| e.into_inner()));
+        });
     }
-    let out = crate::exec::run(&words[1..], crate::exec::Caller::Mcp);
+    let mut out = crate::exec::run(&words[1..], crate::exec::Caller::Mcp);
+    // Calls Claude makes at once can pick the same idle tab. The ones that find it taken ran
+    // nothing, so each picks again. (A `CTX_SHELL` terminal was named by the agent: that one or none.)
+    for _ in 0..50 {
+        if !out.busy || labelled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let Some((t, f)) = pick() else { break };
+        let Some(w) = words_for(&t, &f) else { break };
+        (tab, words) = (t, w);
+        *running_in.lock().unwrap_or_else(|e| e.into_inner()) = tab.clone();
+        out = crate::exec::run(&words[1..], crate::exec::Caller::Mcp);
+    }
     // Claude keeps its own idea of the folder: the tab's, after a foreground call.
     let now = if background || labelled { cwd } else { tab_folder(&tab).or(cwd) };
     if let Some(f) = now {
@@ -587,9 +609,22 @@ pub fn claude_shell(line: &str) -> Out {
     out
 }
 
-/// When Claude stops this process (a background task it was told to stop), press ctrl-c in `tab`
-/// first, so the command stops too.
-fn stop_tab_on_signal(tab: String) {
+/// Tell Claude which tab a call it follows in the background runs in.
+fn say_where(tab: &str) {
+    use std::io::Write;
+    let label = tab.rsplit_once(" - ").map(|(_, l)| format!("; CTX_SHELL={} <command> runs there", shell_quote(l)));
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(
+        stdout,
+        "(running in tab \"{tab}\"{}; ctx read \"{tab}\" shows its output so far)",
+        label.unwrap_or_default()
+    );
+    let _ = stdout.flush();
+}
+
+/// When Claude stops this process (you interrupted the call, or it stopped the task the call had
+/// become), press ctrl-c in the tab first, so the command stops too.
+fn stop_tab_on_signal(tab: Arc<Mutex<String>>) {
     // SAFETY: signal masks and sigwait on plain stack values; the thread only makes a ctx request
     // and exits.
     unsafe {
@@ -602,6 +637,7 @@ fn stop_tab_on_signal(tab: String) {
         std::thread::spawn(move || {
             let mut sig = 0;
             if libc::sigwait(&set, &mut sig) == 0 {
+                let tab = tab.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let words = ["press", "ctrl-c", "in", tab.as_str()].map(String::from);
                 let _ = crate::exec::run(&words, crate::exec::Caller::Mcp);
                 std::process::exit(128 + sig);

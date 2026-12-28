@@ -804,11 +804,62 @@ fn claude_calls_run_in_the_session_tab_through_the_shell_wrapper() {
     unsafe { libc::kill(task.id() as i32, libc::SIGTERM) };
     assert_eq!(task.wait().unwrap().code(), Some(128 + libc::SIGTERM));
     s.ctx(&["wait", "until", bg, "is", "idle", "within", "5", "seconds"]).ok();
-    // A foreground call that outlives Claude's wait leaves the session tab busy and says so; the next
-    // call goes to a copy (with the session's variables) instead of failing.
-    let o = call("sleep 600", false);
-    assert_eq!(o.code, 3, "{}", o.stderr);
-    assert!(o.stderr.contains("still running in tab"), "{}", o.stderr);
+    // A foreground call that outlives Claude's wait is Claude's to move to the background: ctx keeps
+    // following it, having said which tab it's in. The next call goes to a copy (with the session's
+    // variables) instead of failing.
+    let start_in = |id: &str, command: &str, timeout_ms: Option<u64>| {
+        if let Some(ms) = timeout_ms {
+            let note = serde_json::json!({"session_id": "abc12345-xyz", "tool_name": "Bash",
+                "tool_input": {"command": command, "timeout": ms}});
+            s.ctx_in(&["hook", "claude"], Some(&note.to_string())).ok();
+        }
+        let line = format!(
+            "source /x/shell-snapshots/snapshot-zsh-1.sh && eval {} < /dev/null && pwd -P >| {}",
+            quote(command),
+            cwd_file.display()
+        );
+        let mut cmd = std::process::Command::new(common::ctx_bin());
+        s.envs(&mut cmd);
+        cmd.args(["hook", "claude-shell", &line])
+            .env("CLAUDE_CODE_SESSION_ID", id)
+            .current_dir(&s.home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let start = |command: &str, timeout_ms: Option<u64>| start_in("abc12345-xyz", command, timeout_ms);
+    let o = start("sleep 4; echo outlived", Some(2000)).wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(text.starts_with("(running in tab \"Claude abc12345\"; ctx read"), "{text}");
+    assert!(text.ends_with("outlived\n") && o.status.success(), "{text}");
+    // Calls made at once each run, whichever tab they first picked.
+    // The second round's are a session's first calls, so they also race to open its tab.
+    for id in ["abc12345-xyz", "f1257ca1-new"] {
+        let at_once: Vec<_> =
+            (0..4).map(|i| start_in(id, &format!("sleep 0.5; echo call-{i} $TERM_PROGRAM"), None)).collect();
+        for (i, c) in at_once.into_iter().enumerate() {
+            let o = c.wait_with_output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert_eq!(String::from_utf8_lossy(&o.stdout), format!("call-{i} ctx\n"), "in {id}: {err}");
+        }
+    }
+    // Interrupting a foreground call stops its command.
+    let mut long = start("sleep 601", None);
+    let runs = || tabs().lines().any(|l| l.contains("busy: ") && l.contains("sleep 601"));
+    let started = std::time::Instant::now();
+    while !runs() && started.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(runs(), "{}", tabs());
+    unsafe { libc::kill(long.id() as i32, libc::SIGTERM) };
+    assert_eq!(long.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+    s.ctx(&["wait", "until", "Claude abc12345", "is", "idle", "within", "5", "seconds"]).ok();
+    let mut busy_tab = start("sleep 600", None);
+    let started = std::time::Instant::now();
+    while !tabs().contains("busy: sleep 600") && !tabs().contains("&& sleep 600") && started.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert_eq!(call("echo $SESSION_VAR", false).stdout, "1\n");
     assert!(tabs().contains("\"Claude abc12345 2\""));
     // Anything that isn't a Bash call (a hook, the status line, an MCP server), a single ctx
@@ -829,6 +880,21 @@ fn claude_calls_run_in_the_session_tab_through_the_shell_wrapper() {
     assert_eq!(alone.stdout, "alone\n");
     assert_eq!(tabs(), before);
     s.ctx(&["press", "ctrl-c", "in", "Claude abc12345"]).ok();
+    busy_tab.wait().unwrap();
+}
+
+/// A session that was open when ctx was uninstalled still has the wrapper in its environment.
+#[test]
+fn the_claude_shell_wrapper_runs_commands_without_ctx() {
+    let wrapper = concat!(env!("CARGO_MANIFEST_DIR"), "/../integrations/claude/bin/ctx-shell");
+    let run = |line: &str| {
+        let o =
+            std::process::Command::new("/bin/sh").args([wrapper, line]).env("PATH", "/usr/bin:/bin").output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    assert_eq!(run("echo \"it's $((1+1))\"; exit 4"), (Some(4), "it's 2\n".into()));
+    let bash = "source /nowhere/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && echo ${BASH_VERSION:+bash}";
+    assert_eq!(run(bash), (Some(0), "bash\n".into()));
 }
 
 #[test]
