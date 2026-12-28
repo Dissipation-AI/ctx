@@ -42,7 +42,7 @@ matches() {
         python3 -c 'import json,sys; sys.exit(not json.load(sys.stdin)["installed"]["match_each_other"])'
 }
 app_version() { /Applications/CTX.app/Contents/MacOS/CTX --version; }
-sums() { shasum /usr/local/bin/ctx /usr/local/bin/ctx-launch /Library/PrivilegedHelperTools/ctx-helper; }
+sums() { shasum /usr/local/bin/ctx /usr/local/bin/ctx-launch /Library/PrivilegedHelperTools/ctx-fence /usr/local/bin/ctx-fence; }
 shell_pid() { ctx run in Kept 'echo $$'; }
 
 step "Installing the older build"
@@ -71,7 +71,7 @@ update || die "the update failed"
 [[ $(ctx --version) == *"+$new "* ]] || die "ctx isn't $new: $(ctx --version)"
 [ "$(shell_pid)" = "$pid" ] || die "the tab's shell is another one"
 matches || die "the pieces don't match"
-signature=$(codesign -d -r- /Library/PrivilegedHelperTools/ctx-helper 2>&1)
+signature=$(codesign -d -r- /Library/PrivilegedHelperTools/ctx-fence 2>&1)
 [[ $signature == *"certificate leaf"* ]] || die "the helper lost its signature: $signature"
 if [ $app ]; then
     [[ $(app_version) == *"+$newapp (ctx $new,"* ]] || die "CTX.app isn't $newapp: $(app_version)"
@@ -92,7 +92,7 @@ git -C "$work/ctx" revert --no-edit HEAD > /dev/null
 
 step "A helper that doesn't work: everything goes back"
 perl -0pi -e 's/\nfn main\(\) \{/\nfn main() {\n    if std::env::args().count() < 9 { std::process::exit(1); }/' \
-    "$work/ctx/ctx-helper/src/main.rs"
+    "$work/ctx/ctx-fence/src/main.rs"
 commit ctx "A helper that quits" > /dev/null
 pid=$(shell_pid)
 if update; then die "a helper that quits was installed"; fi

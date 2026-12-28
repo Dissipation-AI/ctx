@@ -1,28 +1,18 @@
 //! The door: the one way anything starts as an account, and where its fences go on. sshd runs
 //! `ctx-fence door` as its forced command for `ctx-agents` (already the account, by then); the
-//! helper runs [`enter`] after it has become the account for a tab. Either way: check the
+//! helper runs [`confine`] after it has become the account to start its ctx server. Either way: check the
 //! account may start, fence it (no_new_privs, seccomp, then Landlock), and exec. The fences pass
 //! to every child and can't be removed.
 
 use crate::config::{self, Account, Desired, GrantAccess, Kind, State};
 use crate::sys::{Fail, Res};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const SFTP: &str = "/usr/lib/openssh/sftp-server";
 
 /// The account's own runtime folder (ctx's socket): made at login by `ctx-fence pam-session`.
 pub fn runtime_dir(name: &str) -> PathBuf {
     crate::config::run_path("run").join(name)
-}
-
-/// Where ctx's servers keep their doors on Linux (ctx-protocol's SHARED_DOORS; this package's
-/// tmpfiles make it, sticky like /tmp).
-pub const DOORS: &str = "/run/ctx-doors";
-
-/// The account's own door folder: its ctx server keeps the shell setup and socket of the tabs it
-/// opens as other accounts there (a PM's tabs as its agents). Made at login ([`crate::pam`]).
-pub fn door_dir(uid: u32) -> PathBuf {
-    Path::new(DOORS).join(uid.to_string())
 }
 
 /// The folders the account may read (and execute from) and read and write.
@@ -46,14 +36,13 @@ pub fn paths(d: &Desired, a: &Account) -> Paths {
         ["/usr", "/etc", "/opt", "/var/lib", "/proc", "/sys"].iter().map(PathBuf::from).collect();
     // /etc/resolv.conf is a link into this folder on systemd-resolved machines: no DNS without it.
     read.push("/run/systemd/resolve".into());
-    // ctx's doors: the shell setup and socket of the ctx that started a tab (ctx-protocol
-    // SHARED_DOORS; nothing secret, and each owner's folder is theirs).
-    read.push(DOORS.into());
     read.extend(m.door.read.iter().map(|p| expand(p, name)));
     // The ctx folders of the accounts it observes (apply gives it read access there).
     for b in d.accounts.values().filter(|b| b.state == State::Active && b.name != a.name && a.observes_name(&b.name)) {
         read.push(m.home_root.join(&b.name).join(crate::plan::CTX_DATA));
     }
+    // Connecting to another account's ctx server needs no rule here: Landlock doesn't govern
+    // sockets with a path, the access lists `apply` puts on them do.
     let mut write: Vec<PathBuf> = vec![
         m.home_root.join(name),
         "/tmp".into(),
@@ -62,10 +51,6 @@ pub fn paths(d: &Desired, a: &Account) -> Paths {
         runtime_dir(name),
         m.spaces_root.clone(),
     ];
-    // Its own door, if it has one yet: without it, a PM couldn't open tabs as its agents.
-    if cfg!(target_os = "linux") && door_dir(a.uid).is_dir() {
-        write.push(door_dir(a.uid));
-    }
     if let Some(s) = &m.scratch_root {
         write.push(s.join(name));
     }

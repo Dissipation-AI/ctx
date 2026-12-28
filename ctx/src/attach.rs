@@ -58,16 +58,20 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
             return 2;
         }
     };
+    let of = conn.of.as_ref().map(|a| format!(" of agent \"{}\"", a.name)).unwrap_or_default();
     let label = match name {
-        Some(n) => format!("tab {number} \"{n}\""),
-        None => format!("tab {number}"),
+        Some(n) => format!("tab {number} \"{n}\"{of}"),
+        None => format!("tab {number}{of}"),
     };
     let Some(raw) = RawMode::enter() else {
         eprintln!("ctx attach needs a terminal.");
         return 1;
     };
     let mut out = std::io::stdout();
-    let reader = conn.stream.try_clone().expect("clone socket");
+    let mut reader = peer::Reader::new(conn.stream.try_clone().expect("clone socket"));
+    // What the tab's account hands to this session (`open`, `pbcopy`): only another account has to.
+    let hands =
+        Hands { from: conn.of.as_ref().map(|a| a.name.clone()), to: conn.stream.try_clone().expect("clone socket") };
     let writer_stream = conn.stream.try_clone().expect("clone socket");
     // Output: server → this terminal.
     // Whether the tab's program has this terminal on the alternate screen, so leaving restores it
@@ -75,9 +79,8 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
     let alt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let alt_seen = alt.clone();
     let output = std::thread::spawn(move || {
-        let mut r = reader;
         loop {
-            match read_message::<StreamOut>(&mut r) {
+            match reader.message::<StreamOut>() {
                 Ok(Some(StreamOut::Bytes(b))) => {
                     if let Some(on) = alt_screen_switch(&b) {
                         alt_seen.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -85,7 +88,11 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
                     let _ = out.write_all(&b);
                     let _ = out.flush();
                 }
-                Ok(Some(StreamOut::Ended { message })) => return Some(message),
+                Ok(Some(StreamOut::Ended { message })) => return Some(peer::clean_text(&message)),
+                Ok(Some(StreamOut::Hand { id, what })) => {
+                    let file = matches!(what, Handed::File { .. }).then(|| reader.take_fd()).flatten();
+                    hands.take(id, what, file);
+                }
                 Ok(Some(_)) => {}
                 _ => return None,
             }
@@ -147,11 +154,32 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
     print!("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
     let _ = std::io::stdout().flush();
     if detached {
-        eprintln!("Detached from {label}; it keeps running. `ctx attach to tab {number}` comes back.");
+        eprintln!("Detached from {label}; it keeps running. `ctx attach to tab {number}{of}` comes back.");
     } else if let Ok(Some(msg)) = output.join() {
         eprintln!("{msg}");
     }
     0
+}
+
+/// Doing what another account's tab hands to this session, and telling its server how it went.
+struct Hands {
+    /// The account; `None` for this one's own server, which has no need to ask.
+    from: Option<String>,
+    to: std::os::unix::net::UnixStream,
+}
+
+impl Hands {
+    /// On a thread: opening something can take a while, and the tab goes on meanwhile.
+    fn take(&self, id: u64, what: Handed, file: Option<std::os::fd::OwnedFd>) {
+        let (from, Ok(mut to)) = (self.from.clone(), self.to.try_clone()) else { return };
+        std::thread::spawn(move || {
+            let result = match from {
+                Some(f) => viewer::take(&what, file, &f, &crate::client::paths().runtime),
+                None => Err("it's this account's own tab".into()),
+            };
+            let _ = write_message(&mut to, &StreamIn::Handed { id, result });
+        });
+    }
 }
 
 /// The last alternate-screen switch in `bytes`: `Some(true)` entered, `Some(false)` left.

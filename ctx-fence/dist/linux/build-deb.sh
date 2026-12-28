@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build ctx-fence_<version>_<arch>.deb from this ctx checkout with dpkg-deb. Run on Debian or
-# Ubuntu with cargo:  ctx-fence/dist/linux/build-deb.sh [out-dir]
+# Ubuntu with cargo:  ctx-fence/dist/linux/build-deb.sh [out-dir]   (BUILT=1: target/release has it already)
 # The record's machine.toml names the machine's owner; nothing is fenced until it exists:
-#   printf 'owner = "you"\n' | sudo tee /etc/ctx-fence/machine.toml
+#   printf 'owner = "you"\nuid_range = [20000, 59999]\n' | sudo tee /etc/ctx-fence/machine.toml
 #   sudo git -C /etc/ctx-fence add -A && sudo git -C /etc/ctx-fence commit -m "machine"
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); ctx=$(cd "$here/../../.." && pwd); out=${1:-$ctx/dist}
@@ -11,7 +11,7 @@ rev=${CTX_REV:-$(git -C "$ctx" rev-parse --short HEAD 2>/dev/null || echo unknow
 arch=$(dpkg --print-architecture)
 root=$(mktemp -d); trap 'rm -rf "$root"' EXIT
 
-(cd "$ctx" && cargo build --release --locked -p ctx-fence)
+[ -n "${BUILT:-}" ] || (cd "$ctx" && cargo build --release --locked -p ctx-fence)
 cp -a "$here/files/." "$root/"
 install -D -m755 "$ctx/target/release/ctx-fence" "$root/usr/bin/ctx-fence"
 install -d "$root/DEBIAN"

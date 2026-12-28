@@ -24,9 +24,8 @@ struct Computer {
     set: PathBuf,
 }
 
-fn helper() -> &'static str {
-    if MAC { "Library/PrivilegedHelperTools/ctx-helper" } else { "usr/local/libexec/ctx-helper" }
-}
+/// The root helper's file. (On Linux ctx-fence is a package, which updates it.)
+const HELPER: &str = "Library/PrivilegedHelperTools/ctx-fence";
 
 impl Computer {
     fn new(s: &Server, old_protocol: u32) -> Computer {
@@ -34,11 +33,14 @@ impl Computer {
         let old = format!("(ctx aaaaaaaaaaaa, protocol {old_protocol}, helper 4)");
         script(&root.join("usr/local/bin/ctx"), &format!("echo 'ctx 0.1.0+aaaaaaaaaaaa {old}'"));
         script(&root.join("usr/local/bin/ctx-launch"), "# old");
-        script(&root.join(helper()), "# old");
+        if MAC {
+            script(&root.join(HELPER), "# old");
+            script(&root.join("usr/local/bin/ctx-fence"), "# old");
+        }
         std::fs::create_dir_all(set.join("bin")).unwrap();
         std::fs::copy(ctx_bin(), set.join("bin/ctx")).unwrap();
         script(&set.join("bin/ctx-launch"), "# new");
-        script(&set.join("bin/ctx-helper"), "# new");
+        script(&set.join("bin/ctx-fence"), "# new");
         for skill in ["using-ctx", "interactive-programs"] {
             script(&set.join("skills").join(skill).join("SKILL.md"), "new");
         }
@@ -95,9 +97,14 @@ fn every_piece_changes_and_open_tabs_stay() {
     assert!(said.contains(&format!("Installed ctx {VERSION}")), "{said}");
     let files = c.files();
     let new = |p: &str| String::from_utf8_lossy(&files[&c.root.join(p)]).contains("new");
-    assert!(new("usr/local/bin/ctx-launch") && new(helper()));
+    assert!(new("usr/local/bin/ctx-launch"));
+    assert!(!MAC || (new(HELPER) && new("usr/local/bin/ctx-fence")));
     assert_eq!(files[&c.root.join("usr/local/bin/ctx")], std::fs::read(ctx_bin()).unwrap());
-    assert!(!files.keys().any(|p| p.to_string_lossy().contains(".ctx-")), "leftovers: {:?}", files.keys());
+    assert!(
+        !files.keys().any(|p| [".ctx-old", ".ctx-new"].iter().any(|e| p.to_string_lossy().contains(e))),
+        "leftovers: {:?}",
+        files.keys()
+    );
     assert_eq!(shell(), before, "the tab's shell is another one");
     let (said, code) = c.ctx(&s, &["status"], &[]);
     assert!(code == 0 && said.contains("They match."), "{said}");

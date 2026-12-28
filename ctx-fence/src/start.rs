@@ -1,10 +1,14 @@
-//! Starting a program as another account, with a terminal: how ctx opens a tab as an agent or a
-//! service. The asker (ctx's server, running as you) sends one [`Start`] to the helper with the
-//! tab's terminal attached (`SCM_RIGHTS`). The helper checks the asker may start that account,
-//! opens a login session for it (PAM service `ctx-fence`: its slice, private /tmp, whatever the
-//! machine adds, as for an SSH login), and in a child takes the terminal, becomes the account,
-//! fences it (the door) and runs the program. It answers with the pid at once, then waits for the
-//! program to end and closes the session.
+//! Starting an account's own ctx server: how a tab opens in an agent's or a service's account. The
+//! asker (`ctx switch`, running as you) sends one [`Start`] to the helper. The helper checks the
+//! asker may start that account, opens a login session for it (PAM service `ctx-fence`: its
+//! slice, private /tmp, whatever the machine adds, as for an SSH login), and in a child becomes
+//! the account, fences it (the door) and runs `ctx server`, on no terminal and as its own
+//! program in the eyes of macOS's privacy checks: it has neither this helper's permissions nor
+//! the asker's. It answers with the pid at once, then waits for the server to end and closes the
+//! session.
+//!
+//! Nothing of the asker's gets a hold in the account: it gives the path of the ctx to run and its
+//! language settings, never a terminal or its other variables.
 //!
 //! Who may start whom: the machine's owner any agent or service; an account that manages a
 //! namespace the agents in it (an executive services too); a maintainer its service. Never a
@@ -14,18 +18,20 @@ use crate::config::{Account, Desired, Kind, State};
 use crate::sys::{self, Observe};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
-/// One request: the account, where to start, the program and its arguments (`argv[0]`
-/// included), and the environment (the helper sets HOME, USER, LOGNAME, SHELL and the door's own).
+/// One request: the account, the `ctx` to run as its server, and the asker's PATH and language
+/// (anything else is left out, whatever the asker sends; the helper sets the rest).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Start {
     pub account: String,
-    pub folder: String,
-    pub program: String,
-    pub argv: Vec<String>,
+    pub ctx: String,
     pub env: Vec<(String, String)>,
+}
+
+/// Whether a variable of the asker's is passed on.
+pub fn passed_on(name: &str) -> bool {
+    matches!(name, "PATH" | "LANG") || name.starts_with("LC_")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -40,33 +46,15 @@ struct Envelope {
     start: Start,
 }
 
-/// The asker's side: send `s` with `tty` attached; the pid of the started program.
-pub fn request(s: &Start, tty: RawFd) -> Result<i32, String> {
+/// The asker's side: send `s`; the pid of the started server.
+pub fn request(s: &Start) -> Result<i32, String> {
     let path = crate::helper::socket();
-    let stream = UnixStream::connect(&path)
+    let mut stream = UnixStream::connect(&path)
         .map_err(|e| format!("ctx-fence's helper isn't running ({}: {e}); is ctx-fence installed?", path.display()))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let mut line = serde_json::to_vec(&Envelope { start: s.clone() }).map_err(|e| e.to_string())?;
     line.push(b'\n');
-    let mut cmsg = [0u8; 64];
-    let mut iov = libc::iovec { iov_base: line.as_mut_ptr().cast(), iov_len: line.len() };
-    // SAFETY: msghdr and its control buffer stay alive for sendmsg; one descriptor is attached.
-    let sent = unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg.as_mut_ptr().cast();
-        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-        *(libc::CMSG_DATA(c) as *mut RawFd) = tty;
-        libc::sendmsg(stream.as_raw_fd(), &msg, 0)
-    };
-    if sent < 0 || sent as usize != line.len() {
-        return Err(format!("couldn't send the request to ctx-fence's helper: {}", std::io::Error::last_os_error()));
-    }
+    stream.write_all(&line).map_err(|e| format!("couldn't send the request to ctx-fence's helper: {e}"))?;
     let mut answer = String::new();
     BufReader::new(&stream).read_line(&mut answer).map_err(|e| format!("ctx-fence's helper didn't answer: {e}"))?;
     match serde_json::from_str::<Started>(&answer) {
@@ -74,45 +62,6 @@ pub fn request(s: &Start, tty: RawFd) -> Result<i32, String> {
         Ok(Started::Refused(m)) => Err(m),
         Err(_) => Err(format!("ctx-fence's helper answered: {}", answer.trim())),
     }
-}
-
-/// The first line on the helper's connection and the descriptor attached to it, if any.
-pub fn receive(fd: RawFd) -> Option<(Vec<u8>, Option<OwnedFd>)> {
-    use std::os::fd::FromRawFd;
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut cmsg = [0u8; 64];
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    // SAFETY: msghdr points at live buffers for the duration of recvmsg.
-    let (len, tty) = unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg.len() as _;
-        let n = libc::recvmsg(fd, &mut msg, 0);
-        if n <= 0 {
-            return None;
-        }
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        let tty = if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-            Some(OwnedFd::from_raw_fd(*(libc::CMSG_DATA(c) as *const RawFd)))
-        } else {
-            None
-        };
-        (n as usize, tty)
-    };
-    buf.truncate(len);
-    // The rest of the line, if it didn't come in one piece (no descriptor rides on the rest).
-    while !buf.ends_with(b"\n") && buf.len() < 1 << 20 {
-        let mut more = [0u8; 4096];
-        // SAFETY: read into a live buffer.
-        let n = unsafe { libc::read(fd, more.as_mut_ptr().cast(), more.len()) };
-        if n <= 0 {
-            break;
-        }
-        buf.extend_from_slice(&more[..n as usize]);
-    }
-    Some((buf, tty))
 }
 
 /// Whether `line` is a start request rather than a sentence.
@@ -147,7 +96,7 @@ pub fn may_ask(d: &Desired, who: &str, root: bool, target: &Account) -> Result<(
 }
 
 /// The helper's side, in its own process for this connection (root). Answers on `sock`.
-pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
+pub fn serve(sock: &UnixStream, asker: u32, s: Start) {
     let mut out = sock;
     let mut answer = |a: &Started| {
         if let Ok(mut v) = serde_json::to_vec(a) {
@@ -159,9 +108,8 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
         sys::log(&format!("start {} for uid {asker} refused: {m}", s.account));
         Started::Refused(m)
     };
-    let Some(tty) = tty else { return answer(&refuse("no terminal came with the request".into())) };
-    if s.program.is_empty() || s.argv.is_empty() {
-        return answer(&refuse("no program to start".into()));
+    if !std::path::Path::new(&s.ctx).is_absolute() {
+        return answer(&refuse("no ctx to start".into()));
     }
     let (d, a) = match crate::door::may_start(&s.account) {
         Ok(x) => x,
@@ -174,27 +122,17 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
         return answer(&refuse(m));
     }
     let Some(user) = sys::Machine.user(&a.name) else { return answer(&refuse(format!("{} has no account", a.name))) };
-    let tty_name = tty_name(tty.as_raw_fd());
     // Linux: a PAM login session (the account's slice, private /tmp). macOS's PAM sessions add
     // nothing a tab needs, and its limits are set below instead.
     let session = if cfg!(target_os = "linux") {
-        match crate::pam::Session::open("ctx-fence", &a.name, tty_name.as_deref(), &asker_name) {
+        match crate::pam::Session::open("ctx-fence", &a.name, &asker_name) {
             Ok(p) => Some(p),
             Err(m) => return answer(&refuse(format!("{}'s login session didn't open: {m}", a.name))),
         }
     } else {
         None
     };
-    let mut env: Vec<(String, String)> = s
-        .env
-        .iter()
-        .filter(|(k, _)| {
-            !k.starts_with("DYLD_")
-                && !k.starts_with("LD_")
-                && !matches!(k.as_str(), "HOME" | "USER" | "LOGNAME" | "SHELL" | "TMPDIR" | "XDG_RUNTIME_DIR")
-        })
-        .cloned()
-        .collect();
+    let mut env: Vec<(String, String)> = s.env.iter().filter(|(k, _)| passed_on(k)).cloned().collect();
     // The asker's PATH, without folders in its own home (the account can't reach them).
     let asker_home = sys::Machine.user(&asker_name).map(|u| u.home);
     let path = env
@@ -220,16 +158,14 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
         return answer(&refuse("couldn't fork".into()));
     }
     if pid == 0 {
-        let why = child(&d, &a, &user, &s, &env, tty.as_raw_fd());
-        let _ = writeln!(std::io::stderr(), "ctx-fence: {why}");
+        let why = child(&d, &a, &user, &s.ctx, &env);
         sys::log(&format!("start {} for {asker_name}: {why}", a.name));
         // SAFETY: leave the child without running the parent's destructors (the PAM session).
         unsafe { libc::_exit(1) };
     }
-    drop(tty);
-    sys::log(&format!("start {} for {asker_name}: pid {pid}, {}", a.name, s.program));
+    sys::log(&format!("start {}'s ctx server for {asker_name}: pid {pid}, {}", a.name, s.ctx));
     answer(&Started::Pid(pid));
-    // macOS: the account's memory limit is held here while the tab lives (no slice to hold it).
+    // macOS: the account's memory limit is held here while the server lives (no slice to hold it).
     #[cfg(target_os = "macos")]
     crate::memwatch::until_exit(pid, &a.name, user.uid);
     #[cfg(not(target_os = "macos"))]
@@ -243,35 +179,18 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start, tty: Option<OwnedFd>) {
     drop(session);
 }
 
-fn tty_name(fd: RawFd) -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: ttyname_r writes at most buf.len() bytes.
-    let r = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr().cast(), buf.len()) };
-    if r != 0 {
-        return None;
-    }
-    let n = buf.iter().position(|b| *b == 0).unwrap_or(0);
-    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
-}
-
-/// The child: take the terminal, become the account, fence it, run the program. Returns only
-/// with a message, when something failed.
-fn child(d: &Desired, a: &Account, user: &sys::User, s: &Start, env: &[(String, String)], tty: RawFd) -> String {
+/// The child: become the account, fence it, run its server. Returns only with a message, when
+/// something failed.
+fn child(d: &Desired, a: &Account, user: &sys::User, ctx: &str, env: &[(String, String)]) -> String {
     use std::ffi::CString;
     let Ok(name) = CString::new(a.name.clone()) else { return "bad name".into() };
+    let home = CString::new(user.home.as_os_str().as_encoded_bytes()).unwrap_or_default();
     // SAFETY: system calls in a freshly forked, single-threaded child.
     unsafe {
         libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        // Its own session, without a terminal: it outlives whoever asked.
         libc::setsid();
-        if libc::ioctl(tty, libc::TIOCSCTTY as _, 0) != 0 {
-            return "couldn't take the tab's terminal".into();
-        }
-        for target in 0..3 {
-            libc::dup2(tty, target);
-        }
-        if tty > 2 {
-            libc::close(tty);
-        }
         if libc::initgroups(name.as_ptr(), user.gid as _) != 0
             || libc::setgid(user.gid) != 0
             || libc::setuid(user.uid) != 0
@@ -290,30 +209,100 @@ fn child(d: &Desired, a: &Account, user: &sys::User, s: &Start, env: &[(String, 
         if let Err(m) = mac_limits(d, a) {
             return m;
         }
-        let folder = CString::new(s.folder.clone()).unwrap_or_default();
-        let home = CString::new(user.home.as_os_str().as_encoded_bytes()).unwrap_or_default();
-        if libc::chdir(folder.as_ptr()) != 0 {
-            libc::chdir(home.as_ptr());
+        if libc::chdir(home.as_ptr()) != 0 {
+            libc::chdir(c"/".as_ptr());
         }
     }
     if let Err(f) = crate::door::confine(d, a) {
         return f.msg;
     }
+    // Its output goes to the server's log in the account's own ctx folder, opened as the account.
+    if let Err(e) = output_to_log(&user.home.join(crate::plan::CTX_DATA)) {
+        return format!("couldn't open the server's log: {e}");
+    }
     #[cfg(target_os = "macos")]
     let env = &with_mac_temp(env);
+    format!("couldn't start {ctx}: {}", exec_server(ctx, env))
+}
+
+fn output_to_log(data: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(data.join("server.log"))?;
+    let null = std::fs::File::open("/dev/null")?;
+    // SAFETY: dup2 of descriptors we hold; the helper's connection (0) goes with it.
+    unsafe {
+        libc::dup2(null.as_raw_fd(), 0);
+        libc::dup2(log.as_raw_fd(), 1);
+        libc::dup2(log.as_raw_fd(), 2);
+        // Nothing else of the helper's reaches the server.
+        for fd in 3..256 {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    Ok(())
+}
+
+/// Become `ctx server`; returns only on failure.
+#[cfg(not(target_os = "macos"))]
+fn exec_server(ctx: &str, env: &[(String, String)]) -> std::io::Error {
     use std::os::unix::process::CommandExt;
-    let e = std::process::Command::new(&s.program)
-        .arg0(&s.argv[0])
-        .args(&s.argv[1..])
-        .env_clear()
-        .envs(env.iter().cloned())
-        .exec();
-    format!("couldn't start {}: {e}", s.program)
+    std::process::Command::new(ctx).arg("server").env_clear().envs(env.iter().cloned()).exec()
+}
+
+/// Become `ctx server`; returns only on failure. macOS asks the "responsible process" when it
+/// checks privacy permissions, and a child's is its parent's: this helper's, which has Full Disk
+/// Access. The server becomes its own instead (`posix_spawn` in place, disclaiming ours), so it
+/// has only what its account is given.
+#[cfg(target_os = "macos")]
+fn exec_server(ctx: &str, env: &[(String, String)]) -> std::io::Error {
+    use std::ffi::CString;
+    use std::io::Error;
+    unsafe extern "C" {
+        fn responsibility_spawnattrs_setdisclaim(
+            attr: *mut libc::posix_spawnattr_t,
+            disclaim: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let bad = || Error::other("a NUL in the path or environment");
+    let Ok(program) = CString::new(ctx) else { return bad() };
+    let Ok(env) = env.iter().map(|(k, v)| CString::new(format!("{k}={v}"))).collect::<Result<Vec<_>, _>>() else {
+        return bad();
+    };
+    let argv = [program.as_ptr().cast_mut(), c"server".as_ptr().cast_mut(), std::ptr::null_mut()];
+    let envp: Vec<*mut libc::c_char> =
+        env.iter().map(|e| e.as_ptr().cast_mut()).chain([std::ptr::null_mut()]).collect();
+    // SAFETY: an attribute object initialised before use, and NUL-terminated strings in
+    // null-terminated vectors, all alive for the call.
+    unsafe {
+        let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
+        let r = libc::posix_spawnattr_init(&mut attr);
+        if r != 0 {
+            return Error::from_raw_os_error(r);
+        }
+        let r = libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_SETEXEC as libc::c_short);
+        if r != 0 {
+            return Error::from_raw_os_error(r);
+        }
+        // Never start it with the helper's permissions.
+        if responsibility_spawnattrs_setdisclaim(&mut attr, 1) != 0 {
+            return Error::other("macOS wouldn't separate it from the helper's permissions");
+        }
+        let mut pid = 0;
+        let r = libc::posix_spawn(&mut pid, program.as_ptr(), std::ptr::null(), &attr, argv.as_ptr(), envp.as_ptr());
+        Error::from_raw_os_error(r)
+    }
 }
 
 /// macOS has no account slice: the limits it can hold are set on the process, right after the
 /// switch (an account may lower its own hard limits, never raise them). Memory is watched by
-/// this helper while the tab lives (`memwatch`); disk and swap can't hold there (`apply` says so).
+/// this helper while the server lives (`memwatch`); disk and swap can't hold there (`apply` says so).
 #[cfg(target_os = "macos")]
 fn mac_limits(d: &Desired, a: &Account) -> Result<(), String> {
     let l =
@@ -407,13 +396,12 @@ mod tests {
         assert!(may_ask(&d, "stranger", false, &t("nng-a")).is_err());
         // The request names its envelope, so a sentence can't be mistaken for one.
         assert!(parse(br#"["make","agent","x"]"#).is_none());
-        let s = Start {
-            account: "a".into(),
-            folder: "/".into(),
-            program: "/bin/sh".into(),
-            argv: vec!["-sh".into()],
-            env: vec![],
-        };
+        let s = Start { account: "a".into(), ctx: "/usr/bin/ctx".into(), env: vec![] };
         assert_eq!(parse(&serde_json::to_vec(&Envelope { start: s.clone() }).unwrap()), Some(s));
+        // Of the asker's environment, only where programs are and its language.
+        assert!(passed_on("PATH") && passed_on("LC_ALL"));
+        for no in ["AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK", "CTX_TAB", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD"] {
+            assert!(!passed_on(no), "{no}");
+        }
     }
 }

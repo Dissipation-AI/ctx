@@ -3,6 +3,7 @@
 //! the calls differ.
 
 #[cfg(target_os = "macos")]
+pub use ctx_protocol::peer::{peer_uid, recv_with_fds, send_with_fds};
 use std::ffi::OsStr;
 use std::ffi::{CStr, CString};
 use std::io;
@@ -232,11 +233,6 @@ pub fn peer_pid(fd: RawFd) -> Option<i32> {
     peer_cred(fd).map(|c| c.pid).filter(|p| *p > 0)
 }
 
-#[cfg(target_os = "linux")]
-pub fn peer_uid(fd: RawFd) -> Option<u32> {
-    peer_cred(fd).map(|c| c.uid)
-}
-
 /// Process id of the other end of a Unix socket.
 #[cfg(target_os = "macos")]
 pub fn peer_pid(fd: RawFd) -> Option<i32> {
@@ -247,68 +243,6 @@ pub fn peer_pid(fd: RawFd) -> Option<i32> {
         libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&mut pid as *mut libc::pid_t).cast(), &mut len)
     };
     if r == 0 && pid > 0 { Some(pid) } else { None }
-}
-
-/// User id of the other end of a Unix socket.
-#[cfg(target_os = "macos")]
-pub fn peer_uid(fd: RawFd) -> Option<u32> {
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    // SAFETY: getpeereid with valid out-pointers.
-    let r = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-    if r == 0 { Some(uid) } else { None }
-}
-
-/// A macOS account's user id and home folder.
-pub fn account(name: &str) -> Option<(u32, PathBuf)> {
-    let n = CString::new(name).ok()?;
-    // SAFETY: getpwnam returns a pointer to static storage or null; read it at once.
-    unsafe {
-        let pw = libc::getpwnam(n.as_ptr());
-        if pw.is_null() {
-            return None;
-        }
-        Some(((*pw).pw_uid, PathBuf::from(CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned())))
-    }
-}
-
-/// Ask the ctx helper to start a tab's program as an agent's account, handing it the terminal.
-/// Returns the new process's pid.
-pub fn helper_spawn(req: &ctx_protocol::helper::SpawnRequest, tty: RawFd) -> Result<i32, String> {
-    use ctx_protocol::helper::{SpawnReply, socket};
-    use std::io::BufRead;
-    let path = socket();
-    let stream = std::os::unix::net::UnixStream::connect(&path)
-        .map_err(|e| format!("the ctx helper isn't running ({}: {e}); see `ctx help agents`", path.display()))?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-    line.push(b'\n');
-    let mut cmsg = [0u8; 64];
-    let mut iov = libc::iovec { iov_base: line.as_mut_ptr().cast(), iov_len: line.len() };
-    // SAFETY: msghdr and its control buffer stay alive for sendmsg; one descriptor is attached.
-    let sent = unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg.as_mut_ptr().cast();
-        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-        *(libc::CMSG_DATA(c) as *mut RawFd) = tty;
-        libc::sendmsg(stream.as_raw_fd(), &msg, 0)
-    };
-    if sent < 0 || sent as usize != line.len() {
-        return Err(format!("couldn't send the request to the ctx helper: {}", io::Error::last_os_error()));
-    }
-    let mut answer = String::new();
-    io::BufReader::new(&stream).read_line(&mut answer).map_err(|e| format!("the ctx helper didn't answer: {e}"))?;
-    match serde_json::from_str::<SpawnReply>(&answer) {
-        Ok(SpawnReply::Started { pid }) => Ok(pid),
-        Ok(SpawnReply::Refused { message }) => Err(format!("the ctx helper refused: {message}")),
-        Err(e) => Err(format!("the ctx helper's answer didn't make sense: {e}")),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -588,86 +522,6 @@ pub fn kill(pid: i32, sig: i32) {
     unsafe { libc::kill(pid, sig) };
 }
 
-/// Read from a Unix socket without blocking, keeping any descriptors that came with the bytes
-/// (SCM_RIGHTS, close-on-exec). `Ok(0)` is end of file.
-pub fn recv_with_fds(fd: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
-    // Room for a few descriptors (RunPiped sends three).
-    let mut control = [0u64; 16];
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    // SAFETY: a zeroed msghdr is valid; the pointers below outlive the call.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = std::mem::size_of_val(&control) as _;
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_CMSG_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-    // SAFETY: msg points at valid buffers.
-    let n = unsafe { libc::recvmsg(fd, &mut msg, flags) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: walking the control messages recvmsg filled in.
-    unsafe {
-        let mut c = libc::CMSG_FIRSTHDR(&msg);
-        while !c.is_null() {
-            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(c).cast::<RawFd>();
-                let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
-                for i in 0..count {
-                    let got = std::ptr::read_unaligned(data.add(i));
-                    #[cfg(not(target_os = "linux"))]
-                    libc::fcntl(got, libc::F_SETFD, libc::FD_CLOEXEC);
-                    fds.push(OwnedFd::from_raw_fd(got));
-                }
-            }
-            c = libc::CMSG_NXTHDR(&msg, c);
-        }
-    }
-    Ok(n as usize)
-}
-
-/// Send `bytes` on a Unix socket with descriptors attached (SCM_RIGHTS), all at once.
-pub fn send_with_fds(fd: RawFd, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) } as usize;
-    let mut control = vec![0u64; space.div_ceil(8)];
-    let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
-    // SAFETY: a zeroed msghdr is valid; the pointers below outlive the call.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = space as _;
-    // SAFETY: the control buffer has room for one SCM_RIGHTS message with these descriptors.
-    unsafe {
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
-        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast::<RawFd>(), fds.len());
-    }
-    let mut sent = 0;
-    while sent < bytes.len() {
-        // SAFETY: msg points at valid buffers; after the first send, no descriptors again.
-        let n = unsafe { libc::sendmsg(fd, &msg, 0) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        sent += n as usize;
-        iov = libc::iovec { iov_base: bytes[sent..].as_ptr() as *mut _, iov_len: bytes.len() - sent };
-        msg.msg_iov = &mut iov;
-        msg.msg_control = std::ptr::null_mut();
-        msg.msg_controllen = 0;
-    }
-    Ok(())
-}
-
 /// Take `path`'s exclusive lock without waiting, and keep it as long as the file stays open.
 pub fn hold_lock(path: &std::path::Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -868,70 +722,4 @@ unsafe extern "C" {
 pub fn release_free_memory() -> usize {
     // SAFETY: a null zone means all zones; goal 0 means as much as possible.
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
-}
-
-/// Open a link or file in the person's session (`open` on macOS, `xdg-open` on Linux).
-pub fn open_in_session(what: &str) -> Result<(), String> {
-    if let Some(r) = handed_to_log(&format!("open {what}")) {
-        return r;
-    }
-    let program = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
-    let status = std::process::Command::new(program)
-        .arg("--")
-        .arg(what)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("couldn't run {program}: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("{program} couldn't open it")) }
-}
-
-/// Put text on the person's clipboard (`pbcopy`; on Linux `wl-copy`, else `xclip`).
-pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    use std::io::Write;
-    if let Some(r) = handed_to_log(&format!("copy {text}")) {
-        return r;
-    }
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("/usr/bin/pbcopy", &[])]
-    } else {
-        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
-    };
-    let mut last = String::from("no clipboard program");
-    for (program, args) in candidates {
-        let child = std::process::Command::new(program)
-            .args(*args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match child {
-            Ok(mut c) => {
-                if let Some(mut i) = c.stdin.take() {
-                    let _ = i.write_all(text.as_bytes());
-                }
-                return match c.wait() {
-                    Ok(s) if s.success() => Ok(()),
-                    _ => Err(format!("{program} failed")),
-                };
-            }
-            Err(e) => last = format!("couldn't run {program}: {e}"),
-        }
-    }
-    Err(last)
-}
-
-/// Tests: with `CTX_HAND_LOG` set, what agents hand over is written there instead of reaching
-/// the session (so a test run never takes over your clipboard or opens windows).
-fn handed_to_log(line: &str) -> Option<Result<(), String>> {
-    use std::io::Write;
-    let path = std::env::var_os("CTX_HAND_LOG").filter(|p| !p.is_empty())?;
-    let r = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| writeln!(f, "{line}"))
-        .map_err(|e| e.to_string());
-    Some(r)
 }

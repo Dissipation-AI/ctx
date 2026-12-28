@@ -379,6 +379,18 @@ impl Node {
         as_owner(&self.st, || imp::pass_here(self.fd.as_raw_fd(), &self.st, who))
     }
 
+    /// Make this folder one whose sockets exactly `who` may connect to: they pass through it, and
+    /// what's made in it takes an entry that lets them write (which is what connecting to a
+    /// socket asks for) but not list, read or replace anything. Nobody else stays named on it.
+    pub fn let_connect(&self, who: &[Who]) -> io::Result<()> {
+        as_owner(&self.st, || imp::let_connect(self.fd.as_raw_fd(), &self.st, who))
+    }
+
+    /// Who may connect to sockets made in this folder, by its access list.
+    pub fn connectors(&self) -> io::Result<Vec<Who>> {
+        imp::connectors(self.fd.as_raw_fd())
+    }
+
     /// `who`'s access as the access list states it (`None`: no entry for `who`).
     pub fn access_of(&self, who: Who) -> io::Result<Option<Access>> {
         imp::access_of(self.fd.as_raw_fd(), who)
@@ -847,7 +859,13 @@ mod imp {
         add(&mut acl, who, true, EXECUTE, false, false)?;
         add(&mut acl, who, false, READ | WRITE, true, false)?;
         // The deny is for what's made inside only.
-        // SAFETY: the entry just added is first; setting a flag on it.
+        only_inside(&acl);
+        write(fd, &acl)
+    }
+
+    /// Make the entry just added (the first) apply only to what's made in the folder.
+    fn only_inside(acl: &Acl) {
+        // SAFETY: setting a flag on the first entry of a live acl.
         unsafe {
             let mut e: EntryT = std::ptr::null_mut();
             if acl_get_entry(acl.0, ACL_FIRST_ENTRY, &mut e) == 0 {
@@ -857,7 +875,30 @@ mod imp {
                 acl_set_flagset_np(e, fs);
             }
         }
+    }
+
+    pub fn let_connect(fd: RawFd, _st: &libc::stat, who: &[Who]) -> io::Result<()> {
+        let mut acl = get(fd)?;
+        for w in named(&acl) {
+            strip(&acl, w);
+        }
+        for w in who {
+            add(&mut acl, *w, true, EXECUTE, false, false)?;
+            add(&mut acl, *w, true, WRITE_DATA, true, false)?;
+            only_inside(&acl);
+        }
         write(fd, &acl)
+    }
+
+    pub fn connectors(fd: RawFd) -> io::Result<Vec<Who>> {
+        let acl = get(fd)?;
+        let may = |es: &[(bool, u32)], bit: u32| {
+            es.iter().any(|(allow, p)| *allow && p & bit != 0) && !es.iter().any(|(allow, p)| !*allow && p & bit != 0)
+        };
+        Ok(named(&acl)
+            .into_iter()
+            .filter(|w| may(&entries_for(&acl, *w), EXECUTE) && may(&entries_inside(&acl, *w), WRITE_DATA))
+            .collect())
     }
 
     pub fn named_on(fd: RawFd) -> io::Result<Vec<Who>> {
@@ -867,6 +908,21 @@ mod imp {
     /// `(allow, perms)` of each entry for `who` that applies to the file itself (entries only
     /// passed on to new entries of a folder are left out).
     fn entries_for(acl: &Acl, who: Who) -> Vec<(bool, u32)> {
+        entries_where(acl, who, |fs| {
+            // SAFETY: a live entry's flags.
+            unsafe { acl_get_flag_np(fs, ENTRY_ONLY_INHERIT) != 1 }
+        })
+    }
+
+    /// The same for the entries for `who` that files made in the folder take.
+    fn entries_inside(acl: &Acl, who: Who) -> Vec<(bool, u32)> {
+        entries_where(acl, who, |fs| {
+            // SAFETY: as above.
+            unsafe { acl_get_flag_np(fs, ENTRY_FILE_INHERIT) == 1 }
+        })
+    }
+
+    fn entries_where(acl: &Acl, who: Who, wanted: impl Fn(FlagsetT) -> bool) -> Vec<(bool, u32)> {
         let mut out = Vec::new();
         // SAFETY: walking a live acl.
         unsafe {
@@ -879,7 +935,7 @@ mod imp {
                 }
                 let mut fs: FlagsetT = std::ptr::null_mut();
                 acl_get_flagset_np(entry, &mut fs);
-                if acl_get_flag_np(fs, ENTRY_ONLY_INHERIT) == 1 {
+                if !wanted(fs) {
                     continue;
                 }
                 let mut tag = 0;
@@ -1253,6 +1309,31 @@ mod imp {
         write(fd, ACCESS, acc)
     }
 
+    pub fn let_connect(fd: RawFd, st: &libc::stat, who: &[Who]) -> io::Result<()> {
+        let mut acc = read_effective(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
+        acc.retain(|e| !named_entry(e));
+        acc.extend(who.iter().map(|w| entry(*w, X)));
+        if who.is_empty() {
+            remove(fd, DEFAULT)?;
+        } else {
+            let mut def = from_mode(0o700);
+            def.extend(who.iter().map(|w| entry(*w, W)));
+            write(fd, DEFAULT, def)?;
+        }
+        write(fd, ACCESS, acc)
+    }
+
+    pub fn connectors(fd: RawFd) -> io::Result<Vec<Who>> {
+        let inside = read_effective(fd, DEFAULT)?.unwrap_or_default();
+        Ok(read_effective(fd, ACCESS)?
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.perm & X != 0)
+            .filter_map(who)
+            .filter(|w| inside.iter().any(|e| is(e, *w) && e.perm & W != 0))
+            .collect())
+    }
+
     fn who(e: &Ent) -> Option<Who> {
         match e.tag {
             USER => Some(Who::User(e.id)),
@@ -1490,6 +1571,31 @@ mod tests {
             assert!(!pw.is_null());
             (*pw).pw_uid
         }
+    }
+
+    /// The rule the servers' sockets rest on: a socket takes its folder's entries when it's made,
+    /// each time it's made, and the OS checks them when someone connects.
+    #[test]
+    fn sockets_take_who_may_connect_from_their_folder() {
+        use std::os::unix::net::UnixListener;
+        // A short path: sockets allow about 100 bytes.
+        let d = PathBuf::from(format!("/tmp/ctx-acl-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        let d = std::fs::canonicalize(d).unwrap();
+        let node = Node::open(&d).unwrap();
+        node.let_connect(&[nobody()]).unwrap();
+        assert_eq!(node.connectors().unwrap(), vec![nobody()]);
+        assert_eq!(node.access_of(nobody()).unwrap(), None, "it may pass, not list or read");
+        let _socket = UnixListener::bind(d.join("s")).unwrap();
+        if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("ls").arg("-le").arg(d.join("s")).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(text.contains("inherited allow write"), "{text}");
+        }
+        node.let_connect(&[]).unwrap();
+        assert!(node.connectors().unwrap().is_empty() && node.named().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

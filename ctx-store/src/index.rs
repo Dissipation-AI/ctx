@@ -142,6 +142,20 @@ pub fn by_pattern(by: &str) -> String {
     if by.eq_ignore_ascii_case("me") { "you".into() } else { by.to_lowercase() }
 }
 
+/// Whether `by` is one of the names in a `ran_by` (`you and claude (pid 12)`, `dev (codex, pid 7)`):
+/// a whole name, so the account "c" isn't found in "claude".
+pub fn by_matches(ran_by: &str, by: &str) -> bool {
+    let spaced = |s: &str| format!(" {} ", s.to_lowercase().replace(['(', ')', ','], " "));
+    spaced(ran_by).contains(&format!(" {} ", by_pattern(by)))
+}
+
+/// [`by_matches`] in SQL, for the pattern [`by_like`] makes.
+const RAN_BY_SPACED: &str = "' ' || replace(replace(replace(lower(c.ran_by), '(', ' '), ')', ' '), ',', ' ') || ' '";
+
+fn by_like(by: &str) -> String {
+    format!("% {} %", like_escape(&by_pattern(by)))
+}
+
 impl Index {
     pub fn open(path: &Path) -> Result<Index> {
         if let Some(dir) = path.parent() {
@@ -350,8 +364,8 @@ impl Index {
             args.push(Box::new(format!("{}/%", like_escape(folder.trim_end_matches('/')))));
         }
         if let Some(by) = &n.by {
-            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND lower(c.ran_by) LIKE ?{} ESCAPE '\\')", args.len() + 1));
-            args.push(Box::new(format!("%{}%", like_escape(&by_pattern(by)))));
+            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND {RAN_BY_SPACED} LIKE ?{} ESCAPE '\\')", args.len() + 1));
+            args.push(Box::new(by_like(by)));
         }
         sql.push_str(" ORDER BY t.last_active_ms DESC");
         let mut st = self.conn.prepare(&sql)?;
@@ -386,8 +400,8 @@ impl Index {
             args.push(Box::new(format!("{}/%", like_escape(folder.trim_end_matches('/')))));
         }
         if let Some(by) = &n.by {
-            sql.push_str(&format!(" AND lower(c.ran_by) LIKE ?{} ESCAPE '\\'", args.len() + 1));
-            args.push(Box::new(format!("%{}%", like_escape(&by_pattern(by)))));
+            sql.push_str(&format!(" AND {RAN_BY_SPACED} LIKE ?{} ESCAPE '\\'", args.len() + 1));
+            args.push(Box::new(by_like(by)));
         }
         sql.push_str(&format!(" ORDER BY c.started_ms DESC LIMIT ?{}", args.len() + 1));
         args.push(Box::new(limit as i64));
@@ -540,6 +554,11 @@ mod tests {
         assert_eq!(ix.search_commands("deploy", &at, 10).unwrap().len(), 1);
         let elsewhere = Narrow { folder: Some("/code/sit".into()), ..Default::default() };
         assert_eq!(ix.search_commands("deploy", &elsewhere, 10).unwrap().len(), 0);
+        ix.add_command(&cmd(2, 3, "deploy again", "you and c", 25)).unwrap();
+        let by_c = Narrow { by: Some("c".into()), ..Default::default() };
+        assert_eq!(ix.search_commands("deploy", &by_c, 10).unwrap().len(), 1, "c isn't claude");
+        assert!(by_matches("dev (codex, pid 7)", "codex") && by_matches("dev (codex, pid 7)", "Dev"));
+        assert!(by_matches("you and c", "me") && !by_matches("claude (pid 5)", "c"));
         let since = Narrow { since_ms: Some(15), ..Default::default() };
         assert_eq!(ix.search_commands("cargo", &since, 10).unwrap().len(), 0);
         assert_eq!(ix.candidate_tabs(&by_claude).unwrap().iter().map(|t| t.number).collect::<Vec<_>>(), vec![2]);

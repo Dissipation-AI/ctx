@@ -408,6 +408,7 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
         Step::Fix { path, uid, gid, mode } => fix(path, *uid, *gid, *mode),
         Step::Grant { path, who, access } => grant(path, *who, *access),
         Step::Observe { owner, home, who } => observe(*owner, home, *who),
+        Step::Connect { owner, home, drive, view } => connect(*owner, home, drive, view),
         Step::File { path, content, mode } => match content {
             None => match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
@@ -423,24 +424,43 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
 /// nothing root makes in a home it doesn't own can be steered by links.
 fn observe(owner: u32, home: &Path, who: Who) -> Result<(), String> {
     let data = home.join(plan::CTX_DATA);
-    if Machine.stat(&data).is_none() {
-        sys::as_account(owner, || {
-            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).recursive(true).create(&data)
-        })
-        .map_err(|e| format!("making {} as uid {owner}: {e}", data.display()))?;
-    }
-    let mut folder = home.to_path_buf();
-    for part in std::iter::once(None).chain(Path::new(plan::CTX_DATA).components().map(Some)) {
-        if let Some(c) = part {
-            folder.push(c);
-        }
-        if folder == data {
-            break;
-        }
-        let node = ctx_accounts::acl::Node::open(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        node.allow_passing(who).map_err(|e| format!("{}: {e}", folder.display()))?;
+    folder_of(owner, &data)?;
+    for folder in plan::ways_in(home).iter().filter(|f| **f != data) {
+        node(folder)?.allow_passing(who).map_err(|e| format!("{}: {e}", folder.display()))?;
     }
     grant(&data, who, Some(sys::Access::Read))
+}
+
+/// Let exactly `drive` and `view` connect to the sockets of `home`'s ctx server. A running server
+/// sees its folder change and listens anew, so its sockets take the new entries.
+fn connect(owner: u32, home: &Path, drive: &[Who], view: &[Who]) -> Result<(), String> {
+    let data = home.join(plan::CTX_DATA);
+    for (name, who) in [(plan::DRIVE, drive), (plan::VIEW, view)] {
+        let folder = data.join(name);
+        folder_of(owner, &folder)?;
+        node(&folder)?.let_connect(who).map_err(|e| format!("{}: {e}", folder.display()))?;
+    }
+    for folder in plan::ways_in(home) {
+        for who in drive.iter().chain(view) {
+            node(&folder)?.allow_passing(*who).map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn node(folder: &Path) -> Result<ctx_accounts::acl::Node, String> {
+    ctx_accounts::acl::Node::open(folder).map_err(|e| format!("{}: {e}", folder.display()))
+}
+
+/// A private folder of `owner`'s in its own home, made as `owner` if it's missing.
+fn folder_of(owner: u32, path: &Path) -> Result<(), String> {
+    if Machine.stat(path).is_some() {
+        return Ok(());
+    }
+    sys::as_account(owner, || {
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).recursive(true).create(path)
+    })
+    .map_err(|e| format!("making {} as uid {owner}: {e}", path.display()))
 }
 
 /// Owner and mode of a folder, refusing a link.

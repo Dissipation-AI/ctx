@@ -1,5 +1,5 @@
 //! The memory limit on macOS, which has no per-account memory limit of its own (Linux holds it in
-//! the account's slice). While an account has a tab, the helper process that started the tab
+//! the account's slice). While an account's ctx server runs, the helper process that started it
 //! (root, waiting for it) watches every process of the account: when their memory together is
 //! over the account's `memory` limit, it stops the largest command (its process group) and says
 //! so in that command's terminal. One watcher per account at a time: the others wait on a lock
@@ -54,7 +54,7 @@ mod mac {
         fn devname(dev: libc::dev_t, kind: libc::mode_t) -> *const libc::c_char;
     }
 
-    /// Wait for `pid` (the tab's program) to end, watching `name`'s memory meanwhile.
+    /// Wait for `pid` (the account's ctx server) to end, watching `name`'s memory meanwhile.
     pub fn until_exit(pid: i32, name: &str, uid: u32) {
         let dir = std::path::Path::new(config::RUN).join("memory");
         let _ = std::fs::create_dir_all(&dir);

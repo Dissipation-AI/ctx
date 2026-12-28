@@ -207,7 +207,7 @@ pub const VERBS: &[Verb] = &[
         examples: &[
             (
                 "ctx list tabs",
-                "Every open window and its tabs: number, name, folder, what's running, idle or busy, unread output.",
+                "Every open window and its tabs: number, name, folder, what's running, idle or busy, unread output. Tabs of the agents you may see are listed with their account.",
             ),
             ("ctx list closed tabs", "Saved tabs that aren't running any more. Newest 20; `up to 100` for more."),
             (
@@ -221,7 +221,7 @@ pub const VERBS: &[Verb] = &[
             ("ctx list launchers", "Scoped launchers ctx made, and which tabs are running them now."),
             (
                 "ctx list agents",
-                "The agents (accounts in ctx-agents): administrators, grants, spaces, limits and tabs.",
+                "The agents, as ctx-fence's record has them: grants, spaces, limits and who sees their tabs.",
             ),
         ],
         hidden: false,
@@ -250,6 +250,10 @@ pub const VERBS: &[Verb] = &[
             (
                 "ctx read command 14 in tab 212",
                 "One specific command and its output. Cite a line as `tab 212, command 14, line 3`.",
+            ),
+            (
+                "ctx read tab 4 of agent \"email-agent\"",
+                "A tab in another account's own ctx server. Every sentence that names a tab takes `of agent`, if the OS lets you reach that account.",
             ),
         ],
         hidden: false,
@@ -339,6 +343,7 @@ pub const VERBS: &[Verb] = &[
             ("ctx open window", "A new window with one tab in your home folder."),
             ("ctx open window at ~/code/site", "…starting in that folder."),
             ("ctx open tab", "A new tab in the current window (the Agents window for agents)."),
+            ("ctx open tab of agent \"email-agent\"", "A tab as that agent, in its own server, beside this one."),
             (
                 "ctx open tab in window 2 at ~/code/site named \"Dev server\"",
                 "Any combination of window, folder and name. Prints the new tab's number.",
@@ -764,6 +769,7 @@ pub const OTHER_WORDS: &[&str] = &[
     "json",
     "toon",
     "results",
+    "of",
     "agents",
     "antigravity",
     "cursor",

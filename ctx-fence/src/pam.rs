@@ -32,25 +32,17 @@ pub fn session() -> Res<i32> {
     let parent = dir.parent().ok_or_else(|| Fail::failed("no parent"))?;
     std::fs::create_dir_all(parent).map_err(|e| Fail::failed(e.to_string()))?;
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).ok();
-    own_folder(&dir, a.uid, 0o700, true)?;
-    // Its door folder, in a folder everyone may make things in: one someone else made first is
-    // refused, never taken over (what's inside could be theirs).
-    if std::path::Path::new(crate::door::DOORS).is_dir() {
-        own_folder(&crate::door::door_dir(a.uid), a.uid, 0o711, false)?;
-    }
+    own_folder(&dir, a.uid, 0o700)?;
     Ok(0)
 }
 
-/// Make `dir` (if missing) the account's folder with `mode`. `take`: one that is there already
-/// becomes the account's (root's own folder tree); otherwise it must be the account's already.
-fn own_folder(dir: &std::path::Path, uid: u32, mode: u32, take: bool) -> Res<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+/// Make `dir` (if missing) the account's folder with `mode`; one that is there already becomes
+/// the account's (it's in root's own folder tree).
+fn own_folder(dir: &std::path::Path, uid: u32, mode: u32) -> Res<()> {
+    use std::os::unix::fs::PermissionsExt;
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
             return Err(Fail::failed(format!("{} isn't a folder", dir.display())));
-        }
-        Ok(m) if !take && m.uid() != uid => {
-            return Err(Fail::failed(format!("{} belongs to someone else (uid {})", dir.display(), m.uid())));
         }
         Ok(_) => {}
         Err(_) => std::fs::create_dir(dir).map_err(|e| Fail::failed(format!("{}: {e}", dir.display())))?,
@@ -60,7 +52,6 @@ fn own_folder(dir: &std::path::Path, uid: u32, mode: u32, take: bool) -> Res<()>
 }
 
 const PAM_SUCCESS: c_int = 0;
-const PAM_TTY: c_int = 3;
 const PAM_RUSER: c_int = 8;
 const PAM_CONV_ERR: c_int = 19;
 
@@ -132,9 +123,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// `pam_start(service, user)`, the terminal and the asker named, the account checked
+    /// `pam_start(service, user)`, the asker named, the account checked
     /// (`pam_acct_mgmt`: an expired, that is locked, account fails here too), the session opened.
-    pub fn open(service: &str, user: &str, tty: Option<&str>, asker: &str) -> Result<Session, String> {
+    pub fn open(service: &str, user: &str, asker: &str) -> Result<Session, String> {
         let lib = lib()?;
         let c = |s: &str| CString::new(s).map_err(|_| "a NUL in a PAM item".to_string());
         let (service, user) = (c(service)?, c(user)?);
@@ -145,11 +136,6 @@ impl Session {
             return Err(format!("pam_start failed ({r})"));
         }
         let mut s = Session { lib, h, open: false };
-        if let Some(t) = tty {
-            let t = c(t)?;
-            // SAFETY: PAM copies the string.
-            s.check(unsafe { (s.lib.set_item)(s.h, PAM_TTY, t.as_ptr().cast()) }, "pam_set_item(PAM_TTY)")?;
-        }
         let asker = c(asker)?;
         // SAFETY: as above.
         s.check(unsafe { (s.lib.set_item)(s.h, PAM_RUSER, asker.as_ptr().cast()) }, "pam_set_item(PAM_RUSER)")?;

@@ -23,8 +23,11 @@ use std::time::{Duration, Instant};
 const LISTENER: usize = 0;
 const SIGNALS: usize = 1;
 const TAB_KEY_BASE: usize = 1 << 40;
-/// The agent door's socket (see `Paths::door`).
-const DOOR_LISTENER: usize = TAB_KEY_BASE - 1;
+/// The sockets other accounts connect to (see `Paths::drive_socket`).
+const DRIVE_LISTENER: usize = TAB_KEY_BASE - 1;
+const VIEW_LISTENER: usize = TAB_KEY_BASE - 2;
+/// How long a viewer has to do what an agent handed it.
+const HAND_WITHIN: Duration = Duration::from_secs(30);
 const ZSHENV: &str = include_str!("../../shell/zsh/.zshenv");
 const CTX_ZSH: &str = include_str!("../../shell/ctx.zsh");
 const ZSH_COMPLETION: &str = include_str!("../../shell/_ctx");
@@ -76,7 +79,38 @@ pub const RESTART_ANYWAY_MAGIC: &[u8] = b"ctx: restart the server, stopping what
 pub struct Window {
     pub number: u64,
     pub name: Option<String>,
+    /// Its tabs in order: this server's by number, and other accounts' by place id
+    /// ([`peer::place`]), which only a viewer connected to their server can show.
     pub tabs: Vec<u64>,
+}
+
+/// What a client may do here, decided by the socket it could open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// This account's own programs.
+    Own,
+    /// Another account, through `drive.sock`: everything that's about tabs.
+    Drive,
+    /// Another account, through `view.sock`: looking.
+    View,
+}
+
+/// A socket for other accounts, and when its folder last changed (its access entries among that):
+/// a new socket takes the folder's entries of the moment, so a change means a new socket.
+struct Shared {
+    /// `None`: it couldn't be made; the reason is in the server's log.
+    listener: Option<UnixListener>,
+    folder_changed: Option<(i64, i64)>,
+}
+
+/// Something handed to a viewer, waiting for its word.
+struct Handing {
+    id: u64,
+    viewer: usize,
+    asker: usize,
+    /// The asker's id for the request.
+    asked: Option<u64>,
+    until: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,8 +127,11 @@ enum Mode {
 
 struct Client {
     stream: UnixStream,
+    reach: Reach,
     inbuf: FrameBuffer,
     out: Vec<u8>,
+    /// Open files to send along, each with how many bytes of `out` go before it.
+    out_fds: Vec<(usize, OwnedFd)>,
     hello: Option<Hello>,
     identity: Identity,
     mode: Mode,
@@ -102,7 +139,7 @@ struct Client {
     waiting: bool,
     close_after_flush: bool,
     mismatched: bool,
-    /// Descriptors that came with its messages (SCM_RIGHTS), for `RunPiped`.
+    /// Descriptors that came with its messages (SCM_RIGHTS), for `RunPiped` and `Hand`.
     fds: Vec<OwnedFd>,
 }
 
@@ -180,13 +217,15 @@ pub struct Server {
     /// The window layout last written to disk (see `save_layout`).
     saved_layout: Vec<(u64, Option<String>, Vec<u64>)>,
     config: Config,
-    /// What agents' accounts may do with each other's homes, as the OS answers it.
-    access: std::cell::RefCell<crate::accounts::Access>,
     config_mtime: Option<std::time::SystemTime>,
     poller: sys::Poller,
     listener: UnixListener,
-    /// Where agent accounts connect, opened when the first one's tab starts.
-    door: Option<UnixListener>,
+    /// Where other accounts connect; the OS decides which can.
+    drive: Option<Shared>,
+    view: Option<Shared>,
+    /// What agents handed to a viewer that hasn't answered yet.
+    handing: Vec<Handing>,
+    next_handing: u64,
     signals: OwnedFd,
     tabs: BTreeMap<u64, Tab>,
     windows: Vec<Window>,
@@ -276,9 +315,9 @@ impl Server {
         crate::fence::confine_server().map_err(|e| format!("couldn't put the server inside its fences: {e}"))?;
         let paths = Paths::resolve(sys::user_temp_dir(), sys::uid(), &sys::home());
         for d in [&paths.data, &paths.runtime, &paths.tabs()] {
-            std::fs::create_dir_all(d).map_err(|e| format!("couldn't create {}: {e}", d.display()))?;
-            set_mode(d, 0o700);
+            private_folder(d).map_err(|e| format!("couldn't create {}: {e}", d.display()))?;
         }
+        set_mode(&paths.runtime, 0o700);
         let config = Config::load(&paths.config).unwrap_or_else(|e| {
             eprintln!("ctx server: {e}; using defaults");
             Config::default()
@@ -321,13 +360,15 @@ impl Server {
         let launch_path = exe.parent().map(|d| d.join("ctx-launch")).unwrap_or_else(|| PathBuf::from("ctx-launch"));
 
         let mut server = Server {
-            access: Default::default(),
             config_mtime: std::fs::metadata(&paths.config).and_then(|m| m.modified()).ok(),
             paths,
             config,
             poller,
             listener,
-            door: None,
+            drive: None,
+            view: None,
+            handing: Vec::new(),
+            next_handing: 1,
             signals: sig_r,
             tabs: BTreeMap::new(),
             windows: Vec::new(),
@@ -359,6 +400,7 @@ impl Server {
             unconfirmed: Vec::new(),
         };
         server.make_folders();
+        server.listen_for_others();
         server.recover();
         Ok(server)
     }
@@ -366,7 +408,11 @@ impl Server {
     /// The CTX folders (`[folders]`), made if they're missing. Every tab gets them as
     /// `CTX_AGENTS`, `CTX_CONTEXT` and `CTX_WORKSPACES`, and tools count on them being there.
     fn make_folders(&self) {
-        for (_, path) in self.config.folders.env(&sys::home()) {
+        for (name, path) in self.config.folders.env(&sys::home()) {
+            // An agent has no agents' homes of its own.
+            if name == "CTX_AGENTS" && crate::fence::not_a_person() {
+                continue;
+            }
             if let Err(e) = std::fs::create_dir_all(&path) {
                 eprintln!("ctx server: couldn't make {path}: {e}");
             }
@@ -446,6 +492,17 @@ impl Server {
                 eprintln!("ctx server: couldn't reopen tab {n}: {}", e.message);
             }
         }
+        // Places of other accounts' tabs: their servers kept running, or will say they're gone.
+        for (w, name, tabs) in &state.windows {
+            let theirs: Vec<u64> = tabs.iter().copied().filter(|t| peer::split(*t).0.is_some()).collect();
+            if theirs.is_empty() {
+                continue;
+            }
+            match self.windows.iter_mut().find(|x| x.number == *w) {
+                Some(win) => win.tabs.extend(theirs),
+                None => self.windows.push(Window { number: *w, name: name.clone(), tabs: theirs }),
+            }
+        }
         // Keep each window's tab order.
         for (w, _, order) in &state.windows {
             if let Some(win) = self.windows.iter_mut().find(|x| x.number == *w) {
@@ -475,8 +532,9 @@ impl Server {
             };
             for (key, readable, writable) in ready {
                 match key {
-                    LISTENER => self.accept(false),
-                    DOOR_LISTENER => self.accept(true),
+                    LISTENER => self.accept(Reach::Own),
+                    DRIVE_LISTENER => self.accept(Reach::Drive),
+                    VIEW_LISTENER => self.accept(Reach::View),
                     SIGNALS => self.on_signal(),
                     k if k >= TAB_KEY_BASE => {
                         let n = (k - TAB_KEY_BASE) as u64;
@@ -655,6 +713,11 @@ impl Server {
                 }
             }
             self.tz = sys::tz_offset();
+            self.listen_for_others();
+        }
+        while let Some(i) = self.handing.iter().position(|h| now >= h.until) {
+            let h = self.handing.remove(i);
+            self.handed(h, Err("The viewer in the person's session didn't answer.".into()));
         }
         // Daily retention.
         if now.duration_since(self.last_maintenance) >= Duration::from_secs(86_400) {
@@ -667,21 +730,70 @@ impl Server {
     // Clients
     // -----------------------------------------------------------------------------------------
 
-    fn accept(&mut self, door: bool) {
+    /// Listen for other accounts, or listen anew when a socket or its folder's access entries
+    /// changed. Who may connect is up to the entries the socket takes from its folder
+    /// (`ctx-fence` puts them there), so nobody is checked here.
+    fn listen_for_others(&mut self) {
+        for (path, key) in [(self.paths.drive_socket(), DRIVE_LISTENER), (self.paths.view_socket(), VIEW_LISTENER)] {
+            let Some(folder) = path.parent() else { continue };
+            let now = changed(folder);
+            let old = if key == DRIVE_LISTENER { &mut self.drive } else { &mut self.view };
+            if now.is_some() && old.as_ref().is_some_and(|s| s.folder_changed == now) {
+                continue;
+            }
+            if let Some(l) = old.take().and_then(|s| s.listener) {
+                self.poller.delete(l.as_raw_fd());
+                // Whoever got in under the old entries has to get in again.
+                let reach = if key == DRIVE_LISTENER { Reach::Drive } else { Reach::View };
+                let gone: Vec<usize> = self.clients.iter().filter(|(_, c)| c.reach == reach).map(|(k, _)| *k).collect();
+                for k in gone {
+                    self.drop_client(k);
+                }
+            }
+            let listener = match shared_socket(&path) {
+                Ok(l) => {
+                    self.poller.add(l.as_raw_fd(), key, false);
+                    Some(l)
+                }
+                // A trial in a deep folder (CTX_HOME): nobody else's business anyway.
+                Err(e) if e.kind() == io::ErrorKind::InvalidFilename => None,
+                Err(e) => {
+                    eprintln!("ctx server: other accounts can't connect: {}: {e}", path.display());
+                    None
+                }
+            };
+            let made = Some(Shared { listener, folder_changed: changed(folder) });
+            if key == DRIVE_LISTENER {
+                self.drive = made;
+            } else {
+                self.view = made;
+            }
+        }
+    }
+
+    fn accept(&mut self, reach: Reach) {
         loop {
-            let accepted = match (&self.door, door) {
-                (Some(d), true) => d.accept(),
-                (None, true) => return,
-                _ => self.listener.accept(),
+            let accepted = match reach {
+                Reach::Own => self.listener.accept(),
+                Reach::Drive | Reach::View => {
+                    let s = if reach == Reach::Drive { &self.drive } else { &self.view };
+                    match s.as_ref().and_then(|s| s.listener.as_ref()) {
+                        Some(l) => l.accept(),
+                        None => return,
+                    }
+                }
             };
             match accepted {
                 Ok((stream, _)) => {
                     let fd = stream.as_raw_fd();
-                    // Our own user, and the accounts of configured agents.
-                    match sys::peer_uid(fd) {
-                        Some(u) if u == sys::uid() || self.principal_for(u).is_some() => {}
-                        _ => continue,
-                    }
+                    // The account's own socket is in a folder only it can enter; this is for a
+                    // folder someone opened up by hand.
+                    let own = sys::peer_uid(fd) == Some(sys::uid());
+                    let reach = match reach {
+                        Reach::Own if !own => continue,
+                        _ if own => Reach::Own,
+                        r => r,
+                    };
                     let _ = stream.set_nonblocking(true);
                     let _ = sys::set_cloexec_nonblock(fd, true);
                     let key = self.next_key;
@@ -691,8 +803,10 @@ impl Server {
                         key,
                         Client {
                             stream,
+                            reach,
                             inbuf: FrameBuffer::default(),
                             out: Vec::new(),
+                            out_fds: Vec::new(),
                             hello: None,
                             identity: Identity::unknown(),
                             mode: Mode::Requests,
@@ -738,6 +852,11 @@ impl Server {
             }
         }
         self.waiters.retain(|w| w.client != key);
+        self.handing.retain(|h| h.asker != key);
+        while let Some(i) = self.handing.iter().position(|h| h.viewer == key) {
+            let h = self.handing.remove(i);
+            self.handed(h, Err("The viewer in the person's session went away.".into()));
+        }
     }
 
     fn on_client_readable(&mut self, key: usize) {
@@ -760,6 +879,10 @@ impl Server {
                     }
                 }
             }
+        }
+        // Nothing asks for more descriptors than `RunPiped`'s three.
+        if let Some(c) = self.clients.get_mut(&key) {
+            c.fds.truncate(8);
         }
         loop {
             let frame = match self.clients.get_mut(&key).map(|c| c.inbuf.next_frame()) {
@@ -788,6 +911,14 @@ impl Server {
         }
     }
 
+    /// Send a message with an open file.
+    fn send_with_file(&mut self, key: usize, msg: &impl serde::Serialize, file: Option<OwnedFd>) {
+        if let (Some(c), Some(f)) = (self.clients.get_mut(&key), file) {
+            c.out_fds.push((c.out.len(), f));
+        }
+        self.send(key, msg);
+    }
+
     fn reply(&mut self, key: usize, r: Response) {
         let id = self.current_id;
         self.reply_with_id(key, id, r);
@@ -809,13 +940,26 @@ impl Server {
         let mut drop_it = false;
         if let Some(c) = self.clients.get_mut(&key) {
             while !c.out.is_empty() {
-                match c.stream.write(&c.out) {
+                // A file goes with the first byte of its message, so a write stops before the next.
+                let with = c.out_fds.first().is_some_and(|(at, _)| *at == 0);
+                let next = c.out_fds.iter().map(|(at, _)| *at).find(|at| *at > 0).unwrap_or(c.out.len());
+                let sent = if with {
+                    let fd = c.out_fds[0].1.as_raw_fd();
+                    peer::send_some_with_fds(c.stream.as_raw_fd(), &c.out[..next], &[fd])
+                } else {
+                    c.stream.write(&c.out[..next])
+                };
+                match sent {
                     Ok(0) => {
                         drop_it = true;
                         break;
                     }
                     Ok(n) => {
                         c.out.drain(..n);
+                        if with {
+                            c.out_fds.remove(0);
+                        }
+                        c.out_fds.iter_mut().for_each(|(at, _)| *at -= n);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -852,7 +996,8 @@ impl Server {
         let has_hello = self.clients.get(&key).is_some_and(|c| c.hello.is_some());
         let mismatched = self.clients.get(&key).is_some_and(|c| c.mismatched);
         if mismatched {
-            if frame == RESTART_MAGIC || frame == RESTART_ANYWAY_MAGIC {
+            let may = self.clients.get(&key).is_some_and(|c| c.reach != Reach::View);
+            if may && (frame == RESTART_MAGIC || frame == RESTART_ANYWAY_MAGIC) {
                 let busy: Vec<u64> = self.tabs.values().filter(|t| t.busy()).map(|t| t.number).collect();
                 if busy.is_empty() || frame == RESTART_ANYWAY_MAGIC {
                     self.restart = true;
@@ -910,23 +1055,27 @@ impl Server {
                     &|p| tabs.values().find(|t| t.launch_pid == p).map(|t| t.number),
                 )
             };
-            identity.principal = self.principal_for(uid);
             identity.via_hook = hello.kind == ClientKind::Hook;
-            if identity.principal.is_some() {
-                identity.is_agent = true;
+            // Another account: a person's (whoever oversees this one) or another agent's.
+            if uid != sys::uid() {
+                let name = peer::account_of(uid).map(|a| a.name).unwrap_or_else(|| format!("uid {uid}"));
+                identity.person = crate::fence::is_person(&name);
+                identity.is_agent |= !identity.person;
+                identity.principal = Some(name);
             }
-            // CTX.app is the person at the keyboard, whoever launched it; a process an agent rule
-            // covers can't claim to be it.
-            let is_app = hello.kind == ClientKind::App && identity.principal.is_none();
+            let app = hello.kind == ClientKind::App;
+            // CTX.app is the person at the keyboard, whoever launched it; an agent's account can't
+            // claim to be it.
+            let is_app = app && (identity.principal.is_none() || identity.person);
             if let Some(c) = self.clients.get_mut(&key) {
                 c.identity = identity;
-                c.identity.is_app = c.identity.is_app || is_app;
+                c.identity.is_app = is_app;
                 if is_app {
                     c.identity.is_agent = false;
                 }
                 c.hello = Some(hello);
                 // CTX.app talks in stream messages from the start.
-                if is_app {
+                if app {
                     c.mode = Mode::App(Vec::new());
                 }
             }
@@ -978,6 +1127,7 @@ impl Server {
                         self.current_id = None;
                     }
                     StreamIn::Detach => self.drop_client(key),
+                    StreamIn::Handed { id, result } => self.viewer_answered(key, id, result),
                     _ => {}
                 }
             }
@@ -1122,7 +1272,7 @@ impl Server {
             return;
         }
         self.log_request(key, &env, target);
-        if let Some(e) = self.refused(key, &env.request, target) {
+        if let Some(e) = self.refused(key, &env.request) {
             self.reply(key, Response::Error(e));
             return;
         }
@@ -1170,144 +1320,59 @@ impl Server {
         self.resolve_any(key, t).ok()
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Resolving names
-    // -----------------------------------------------------------------------------------------
-
-    // -----------------------------------------------------------------------------------------
-    // Agents
-    // -----------------------------------------------------------------------------------------
-
-    /// Whether `name` is an agent: an account in `ctx-agents`.
-    fn account_agent(&self, name: &str) -> Option<ctx_accounts::accounts::Account> {
-        crate::accounts::agent(name)
-    }
-
-    /// The agent a client is: the agent account it runs as. `None`: it runs as you.
-    fn principal_for(&self, uid: u32) -> Option<String> {
-        if uid == sys::uid() {
+    /// Why a client of another account may not make this request, if it may not.
+    fn refused(&self, key: usize, r: &Request) -> Option<ErrorReply> {
+        let c = self.clients.get(&key)?;
+        if c.reach == Reach::Own {
             return None;
         }
-        crate::accounts::agent_by_uid(uid).map(|a| a.name)
-    }
-
-    fn principal(&self, key: usize) -> Option<&str> {
-        self.clients.get(&key).and_then(|c| c.identity.principal.as_deref())
-    }
-
-    /// Whether a client may see (list, read, find) or, with `drive`, drive (run, type, press,
-    /// close) a tab belonging to `owner`.
-    fn may(&self, key: usize, owner: Option<&str>, drive: bool) -> bool {
-        let Some(p) = self.principal(key) else { return true };
-        if owner == Some(p) {
-            return true;
-        }
-        // An agent account: the OS decides. Reading the owner's home lets it see the tab;
-        // writing it lets it drive the tab. Your tabs run as you, and no agent can write your
-        // home's access list, so no agent sees or drives yours.
-        let Some(me) = self.account_agent(p) else { return false };
-        let Some(o) = owner.and_then(|o| self.account_agent(o)) else { return false };
-        self.access.borrow_mut().may(&me, &o, drive)
-    }
-
-    fn tab_owner(&self, n: u64) -> Option<String> {
-        match self.tabs.get(&n) {
-            Some(t) => t.owner.clone(),
-            None => self.index.owner(n).ok().flatten(),
-        }
-    }
-
-    fn sees(&self, key: usize, n: u64) -> bool {
-        self.may(key, self.tab_owner(n).as_deref(), false)
-    }
-
-    /// Why a client may not make this request, if it may not.
-    fn refused(&self, key: usize, r: &Request, target: Option<u64>) -> Option<ErrorReply> {
-        let p = self.principal(key)?;
+        let me = sys::username();
+        let who = c.identity.principal.as_deref().unwrap_or("another account");
         let no = |m: String| Some(ErrorReply::new(ErrorKind::NotAllowed, m));
-        if matches!(
+        // These act as this account outside any tab, or arrange its own windows.
+        if matches!(r, Request::RunPiped { .. } | Request::Piped { .. } | Request::Place { .. } | Request::Hand { .. })
+        {
+            return no(format!("Only programs of the account \"{me}\" itself may ask its ctx server for that."));
+        }
+        let looks = matches!(
             r,
-            Request::Input { .. }
+            Request::ListTabs
+                | Request::ListClosedTabs { .. }
+                | Request::ListCommands { .. }
+                | Request::ListActivity { .. }
+                | Request::Read { .. }
+                | Request::Find { .. }
+                | Request::Status
+                | Request::Wait { .. }
                 | Request::Subscribe { .. }
-                | Request::SetLook { .. }
                 | Request::History { .. }
                 | Request::SearchTab { .. }
                 | Request::SavedTab { .. }
-        ) {
-            return no("Only CTX.app sends that.".into());
-        }
-        if matches!(r, Request::ReopenLastSession) {
-            return no(format!(
-                "Only you reopen the last session's tabs, not the agent \"{p}\". Reopen one of your own with `ctx reopen tab <number>`."
-            ));
-        }
-        if matches!(r, Request::Restart { .. }) {
-            return no(format!(
-                "Restarting the server stops every tab's shell, so only you can do it, not the agent \"{p}\"."
-            ));
-        }
-        let drives = matches!(
-            r,
-            Request::Run { .. }
-                | Request::Type { .. }
-                | Request::Press { .. }
-                | Request::CloseTab { .. }
-                | Request::RenameTab { .. }
-                | Request::Move { .. }
-                | Request::Clear { .. }
-                | Request::Attach { .. }
-                | Request::Reopen { .. }
-                | Request::Forget { .. }
-                // A copy carries the tab's exported variables.
-                | Request::OpenTab { like: Some(_), .. }
+                | Request::Records { .. }
+                | Request::MatchingTabs { .. }
+                | Request::Processes { .. }
+                | Request::Starters { .. }
         );
-        if drives
-            && let Some(n) = target
-            && !self.may(key, self.tab_owner(n).as_deref(), true)
-        {
-            if !self.sees(key, n) {
-                return Some(ErrorReply::new(
-                    ErrorKind::NoSuchTab,
-                    format!("There is no tab {n}. {} `ctx list tabs` shows them all.", self.open_tab_list_for(key)),
-                ));
-            }
-            let whose = match self.tab_owner(n) {
-                Some(o) => format!("the agent \"{o}\""),
-                None => "the person at this Mac".into(),
-            };
+        if c.reach == Reach::View && !looks {
             return no(format!(
-                "Tab {n} belongs to {whose}, and the agent \"{p}\" can't run commands, type or press keys in it. Open a tab of its own: ctx open tab named \"<task>\""
-            ));
-        }
-        let window = match r {
-            Request::CloseWindow { window, .. } | Request::RenameWindow { window, .. } => {
-                self.resolve_window(window).ok()
-            }
-            _ => None,
-        };
-        if let Some(w) = window
-            && let Some(win) = self.windows.iter().find(|x| x.number == w)
-            && win.tabs.iter().any(|t| !self.may(key, self.tab_owner(*t).as_deref(), true))
-        {
-            return no(format!(
-                "Window {w} has tabs the agent \"{p}\" can't drive, so it can't close or rename the window."
+                "\"{who}\" may look at the tabs of \"{me}\" (list, read, find, wait), but not open, change or type into them."
             ));
         }
         None
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Resolving names
+    // -----------------------------------------------------------------------------------------
 
     fn client_tab(&self, key: usize) -> Option<u64> {
         let c = self.clients.get(&key)?;
         c.identity.in_tab.filter(|t| self.tabs.contains_key(t))
     }
 
-    /// The open tabs this client may see, as a sentence.
-    fn open_tab_list_for(&self, key: usize) -> String {
-        self.tab_numbers(self.tabs.keys().copied().filter(|n| self.sees(key, *n)).collect())
-    }
-
-    fn tab_numbers(&self, nums: Vec<u64>) -> String {
-        let nums: Vec<String> = nums.iter().map(|n| n.to_string()).collect();
+    /// The open tabs, as a sentence.
+    fn open_tab_list(&self) -> String {
+        let nums: Vec<String> = self.tabs.keys().map(|n| n.to_string()).collect();
         match nums.len() {
             0 => "No tabs are open.".into(),
             1 => format!("The open tab is {}.", nums[0]),
@@ -1321,30 +1386,29 @@ impl Server {
             TabRef::This => self.client_tab(key).ok_or_else(|| {
                 ErrorReply::new(
                     ErrorKind::NoSuchTab,
-                    format!("Which tab? This isn't running inside a CTX tab, so say which one: in \"<name>\" or in tab <number>. {} `ctx list tabs` shows them.", self.open_tab_list_for(key)),
+                    format!("Which tab? This isn't running inside a CTX tab, so say which one: in \"<name>\" or in tab <number>. {} `ctx list tabs` shows them.", self.open_tab_list()),
                 )
             }),
             TabRef::Number(n) => {
-                if self.tabs.contains_key(n) && self.sees(key, *n) {
+                if self.tabs.contains_key(n) {
                     Ok(*n)
-                } else if !self.tabs.contains_key(n) && self.index.tab(*n).ok().flatten().is_some() && self.sees(key, *n) {
+                } else if self.index.tab(*n).ok().flatten().is_some() {
                     Err(ErrorReply::new(ErrorKind::NoSuchTab, format!("Tab {n} is closed. `ctx read last 20 lines in tab {n}` reads it, and `ctx reopen tab {n}` brings it back.")))
                 } else {
                     Err(ErrorReply::new(
                         ErrorKind::NoSuchTab,
-                        format!("There is no tab {n}. {} `ctx list tabs` shows them all, and `ctx list closed tabs` shows ones that have been closed.", self.open_tab_list_for(key)),
+                        format!("There is no tab {n}. {} `ctx list tabs` shows them all, and `ctx list closed tabs` shows ones that have been closed.", self.open_tab_list()),
                     ))
                 }
             }
             TabRef::Name(name) => {
-                let visible = || self.tabs.values().filter(|t| self.may(key, t.owner.as_deref(), false));
-                if let Some(t) = visible().find(|t| t.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))) {
+                if let Some(t) = self.tabs.values().find(|t| t.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))) {
                     return Ok(t.number);
                 }
                 // Closest open name, for a near miss.
                 let lower = name.to_lowercase();
                 let mut best: Option<(&Tab, usize)> = None;
-                for t in visible() {
+                for t in self.tabs.values() {
                     if let Some(n) = &t.name {
                         let d = ctx_distance(&lower, &n.to_lowercase());
                         if d <= 2.max(lower.len() / 4) && best.is_none_or(|(_, bd)| d < bd) {
@@ -1356,17 +1420,25 @@ impl Server {
                     return Err(ErrorReply::new(ErrorKind::NoSuchTab, format!("There's no open tab named \"{name}\". Did you mean \"{}\" (tab {})?", t.name.clone().unwrap_or_default(), t.number)));
                 }
                 if let Ok(closed) = self.index.closed_tabs_named(name)
-                    && let Some(c) = closed.iter().find(|c| self.sees(key, c.number))
+                    && let Some(c) = closed.first()
                 {
                     return Err(ErrorReply::new(
                         ErrorKind::NoSuchTab,
                         format!("The tab named \"{name}\" is closed (tab {n}). `ctx read last 20 lines in tab {n}` reads it, and `ctx reopen tab {n}` brings it back.", n = c.number),
                     ));
                 }
-                let names: Vec<String> = visible().filter_map(|t| t.name.as_ref().map(|n| format!("\"{n}\""))).collect();
-                let listing = if names.is_empty() { self.open_tab_list_for(key) } else { format!("Open tabs with names: {}.", names.join(", ")) };
+                let names: Vec<String> = self.tabs.values().filter_map(|t| t.name.as_ref().map(|n| format!("\"{n}\""))).collect();
+                let listing = if names.is_empty() { self.open_tab_list() } else { format!("Open tabs with names: {}.", names.join(", ")) };
                 Err(ErrorReply::new(ErrorKind::NoSuchTab, format!("There's no tab named \"{name}\". {listing} `ctx list tabs` shows them all.")))
             }
+        }
+    }
+
+    /// An open tab, or the place of another account's (its server knows whether it's open).
+    fn resolve_place(&self, key: usize, t: &TabRef) -> Result<u64, ErrorReply> {
+        match t {
+            TabRef::Number(n) if peer::split(*n).0.is_some() => Ok(*n),
+            _ => self.resolve(key, t),
         }
     }
 
@@ -1375,16 +1447,13 @@ impl Server {
         match self.resolve(key, t) {
             Ok(n) => Ok(n),
             Err(e) => match t {
-                TabRef::Number(n) if self.index.tab(*n).ok().flatten().is_some() && self.sees(key, *n) => Ok(*n),
-                TabRef::Name(name) => match self
-                    .index
-                    .closed_tabs_named(name)
-                    .ok()
-                    .and_then(|v| v.into_iter().find(|r| self.sees(key, r.number)))
-                {
-                    Some(row) => Ok(row.number),
-                    None => Err(e),
-                },
+                TabRef::Number(n) if self.index.tab(*n).ok().flatten().is_some() => Ok(*n),
+                TabRef::Name(name) => {
+                    match self.index.closed_tabs_named(name).ok().and_then(|v| v.into_iter().next()) {
+                        Some(row) => Ok(row.number),
+                        None => Err(e),
+                    }
+                }
                 _ => Err(e),
             },
         }
@@ -1450,9 +1519,9 @@ impl Server {
 
     fn handle(&mut self, key: usize, req: Request) -> Handled {
         match req {
-            Request::ListTabs => ok(Output::Tabs(self.tab_list_for(Some(key)))),
-            Request::ListClosedTabs { limit } => self.list_closed(key, limit),
-            Request::Starters { limit } => self.starters(key, limit),
+            Request::ListTabs => ok(Output::Tabs(self.tab_list())),
+            Request::ListClosedTabs { limit } => self.list_closed(limit),
+            Request::Starters { limit } => self.starters(limit),
             Request::ReopenLastSession => self.reopen_last_session(key),
             Request::Hand { what } => self.hand(key, what),
             Request::Processes { tab } => self.processes(key, &tab),
@@ -1460,11 +1529,12 @@ impl Server {
             Request::ListActivity { filter, limit } => self.list_activity(key, filter, limit),
             Request::Read { tab, what, colors, max_lines } => self.read(key, &tab, what, colors, max_lines),
             Request::Find { text, filter, limit } => self.find(key, &text, filter, limit),
-            Request::Status => ok(Output::Status(self.status(key))),
+            Request::Status => ok(Output::Status(self.status())),
             Request::OpenWindow { folder, name } => self.open_window(key, folder, name),
-            Request::OpenTab { window, folder, name, agent, like, under } => {
-                self.open_tab(key, window, folder, name, agent, like, under)
+            Request::OpenTab { window, folder, name, like, under } => {
+                self.open_tab(key, window, folder, name, like, under)
             }
+            Request::Place { tabs, after, gone, show } => self.place(&tabs, after, &gone, show),
             Request::Piped { command, folder } => self.piped_tab(key, command, folder),
             Request::RunPiped { argv, folder, env } => self.run_piped(key, argv, folder, env),
             Request::CloseTab { tab, without_asking } => self.close_tab(key, &tab, without_asking),
@@ -1505,7 +1575,7 @@ impl Server {
             Request::Input { tab, input } => self.app_input(key, tab, input),
             Request::Records { tab } => self.records(key, &tab),
             Request::MatchingTabs { filter, limit } => self.matching_tabs(key, filter, limit),
-            Request::WhoRan { pid } => self.who_ran(key, pid),
+            Request::WhoRan { pid } => self.who_ran(pid),
             Request::Restart { without_asking } => self.restart_request(without_asking),
         }
     }
@@ -1544,7 +1614,7 @@ impl Server {
             folder: t.folder.clone(),
             window: t.window,
             opened_by: t.opened_by.clone(),
-            owner: t.owner.clone(),
+            owner: None,
             title: t.title.clone(),
             state: state.into(),
             running,
@@ -1563,12 +1633,6 @@ impl Server {
     }
 
     fn tab_list(&self) -> TabList {
-        self.tab_list_for(None)
-    }
-
-    /// The tabs a client may see (`None`: all of them, for CTX.app).
-    fn tab_list_for(&self, key: Option<usize>) -> TabList {
-        let shown = |t: &&Tab| key.is_none_or(|k| self.may(k, t.owner.as_deref(), false));
         TabList {
             windows: self
                 .windows
@@ -1576,25 +1640,51 @@ impl Server {
                 .map(|w| WindowInfo {
                     number: w.number,
                     name: w.name.clone(),
-                    tabs: w
-                        .tabs
-                        .iter()
-                        .filter_map(|n| self.tabs.get(n))
-                        .filter(shown)
-                        .map(|t| self.tab_info(t))
-                        .collect(),
+                    tabs: w.tabs.iter().filter_map(|n| self.tabs.get(n)).map(|t| self.tab_info(t)).collect(),
+                    places: w.tabs.clone(),
                 })
-                .filter(|w| key.is_none() || !w.tabs.is_empty())
                 .collect(),
-            caller: key.and_then(|k| self.principal(k)).map(str::to_string),
+            unanswered: vec![],
         }
+    }
+
+    /// `Request::Place`: other accounts' tabs in this one's windows.
+    fn place(&mut self, tabs: &[u64], after: Option<u64>, gone: &[u64], show: bool) -> Handled {
+        let theirs = |t: &u64| peer::split(*t).0.is_some();
+        for w in self.windows.iter_mut() {
+            w.tabs.retain(|t| !(theirs(t) && gone.contains(t)));
+        }
+        for t in tabs.iter().filter(|t| theirs(t)) {
+            if self.windows.iter().any(|w| w.tabs.contains(t)) {
+                continue;
+            }
+            let beside = after.and_then(|a| {
+                self.windows.iter().enumerate().find_map(|(i, w)| Some((i, w.tabs.iter().position(|x| *x == a)? + 1)))
+            });
+            match beside {
+                Some((i, at)) => self.windows[i].tabs.insert(at, *t),
+                None => {
+                    let w = self.agent_window();
+                    if let Some(w) = self.windows.iter_mut().find(|x| x.number == w) {
+                        w.tabs.push(*t);
+                    }
+                }
+            }
+        }
+        self.windows.retain(|w| !w.tabs.is_empty());
+        self.broadcast_tabs();
+        if let Some(tab) = tabs.first().copied().filter(|_| show) {
+            for k in self.apps() {
+                self.send(k, &StreamOut::Show { tab });
+            }
+        }
+        done("Placed.")
     }
 
     /// What you usually start tabs with: each tab's first command (with an environment
     /// activation before it joined on), counted by folder and command, most used first.
-    fn starters(&self, key: usize, limit: u32) -> Handled {
-        let mut rows = self.index.first_commands(400).unwrap_or_default();
-        rows.retain(|(tab, ..)| self.sees(key, *tab));
+    fn starters(&self, limit: u32) -> Handled {
+        let rows = self.index.first_commands(400).unwrap_or_default();
         // Each tab's first commands: (folder, command, when).
         type Firsts = Vec<(String, String, i64)>;
         let mut per_tab: Vec<(u64, Firsts)> = Vec::new();
@@ -1645,12 +1735,8 @@ impl Server {
         ok(Output::Processes(ProcessList { tab: n, processes }))
     }
 
-    fn list_closed(&self, key: usize, limit: u32) -> Handled {
-        let (mut rows, mut total) = self.index.closed_tabs(limit).unwrap_or_default();
-        if self.principal(key).is_some() {
-            rows.retain(|r| self.sees(key, r.number));
-            total = rows.len() as u64;
-        }
+    fn list_closed(&self, limit: u32) -> Handled {
+        let (rows, total) = self.index.closed_tabs(limit).unwrap_or_default();
         ok(Output::ClosedTabs(ClosedTabList {
             tabs: rows
                 .into_iter()
@@ -1712,12 +1798,7 @@ impl Server {
         };
         let since_ms = filter.since.map(|s| s * 1000);
         let by = filter.by.clone().map(|b| b.to_lowercase());
-        let me = self.principal(key).map(str::to_string);
         let entries = self.activity.read(limit as usize, &|l| {
-            // An agent sees what happened in tabs it may see, and its own requests.
-            if me.is_some() && !l.tab.map_or(l.principal == me, |t| self.sees(key, t)) {
-                return false;
-            }
             if let Some(t) = tab
                 && l.tab != Some(t)
             {
@@ -1745,11 +1826,10 @@ impl Server {
         ok(Output::Activity(ActivityList { entries: entries.iter().map(|l| l.entry()).collect() }))
     }
 
-    fn status(&self, key: usize) -> Status {
+    fn status(&self) -> Status {
         let tabs = self
             .tabs
             .values()
-            .filter(|t| self.sees(key, t.number))
             .map(|t| TabMemory {
                 number: t.number,
                 name: t.name.clone(),
@@ -1885,8 +1965,7 @@ impl Server {
         let folder = folder.unwrap_or_else(sys::home);
         let w = self.new_window(name.clone());
         let by = self.clients.get(&key).map(|c| c.identity.ran_by()).unwrap_or_else(|| "you".into());
-        let owner = self.principal(key).map(str::to_string);
-        match self.spawn_tab(None, w, &folder, None, &by, owner, None) {
+        match self.spawn_tab(None, w, &folder, None, &by, None) {
             Ok(mut o) => {
                 self.last_window = Some(w);
                 o.new_window = true;
@@ -1907,7 +1986,6 @@ impl Server {
         window: Option<WindowRef>,
         folder: Option<String>,
         name: Option<String>,
-        agent: Option<String>,
         like: Option<TabRef>,
         under: Option<TabRef>,
     ) -> Handled {
@@ -1921,28 +1999,6 @@ impl Server {
             Some(Err(e)) => return Handled::Reply(Response::Error(e)),
             None => None,
         };
-        // A tab for a named agent: you may open one for any agent, an agent only for itself.
-        if let Some(a) = &agent {
-            if self.account_agent(a).is_none() {
-                return err(
-                    ErrorKind::NotAllowed,
-                    format!(
-                        "There's no agent \"{a}\". `ctx list agents` shows them; `ctx make agent named \"{a}\"` makes one."
-                    ),
-                );
-            }
-            // You, the agent itself, or (for agents that are accounts) an agent that may write
-            // its home: its administrator.
-            if let Some(p) = self.principal(key)
-                && p != a
-                && !self.may(key, Some(a), true)
-            {
-                return err(
-                    ErrorKind::NotAllowed,
-                    format!("Only you, the agent \"{a}\" itself, or an agent that administers it may open its tabs."),
-                );
-            }
-        }
         let name = match name {
             Some(n) => match self.validate_name(&n, None, false) {
                 Ok(n) => Some(n),
@@ -1962,13 +2018,14 @@ impl Server {
             },
         };
         let folder = folder.or_else(|| source.and_then(|n| self.tabs.get(&n)).map(|t| t.folder.clone()));
-        let folder = folder.or_else(|| agent.as_deref().and_then(|a| self.account_agent(a)).map(|a| a.home));
         let folder = folder.unwrap_or_else(|| {
             if let Some(t) = self.client_tab(key).and_then(|t| self.tabs.get(&t)) {
                 return t.folder.clone();
             }
+            // Where the asker is, unless it's another account: its folder is no place of this one's.
             self.clients
                 .get(&key)
+                .filter(|c| c.reach == Reach::Own)
                 .and_then(|c| c.hello.as_ref())
                 .map(|h| h.folder.clone())
                 .filter(|f| std::path::Path::new(f).is_dir())
@@ -1976,22 +2033,7 @@ impl Server {
         });
         let by = self.clients.get(&key).map(|c| c.identity.ran_by()).unwrap_or_else(|| "you".into());
         if let Some(src) = source {
-            // A copy carries the tab's exported variables and history, which whoever owns the tab
-            // could have planted, so it runs as that owner (you may copy your agents' tabs; the
-            // copy is theirs). Nothing crosses from one account into another's.
-            let src_owner = self.tab_owner(src);
-            if let Some(a) = &agent
-                && src_owner.as_deref() != Some(a.as_str())
-            {
-                return err(
-                    ErrorKind::NotAllowed,
-                    format!(
-                        "A copy of tab {src} runs as whoever owns tab {src} ({}), so it can't be the agent \"{a}\"'s.",
-                        src_owner.as_deref().map_or("you".to_string(), |o| format!("the agent \"{o}\""))
-                    ),
-                );
-            }
-            return match self.copy_tab(src, w, &folder, name, &by, src_owner) {
+            return match self.copy_tab(src, w, &folder, name, &by) {
                 Ok(o) => {
                     self.place_under(o.tab, parent);
                     self.when_ready(key, o)
@@ -1999,8 +2041,7 @@ impl Server {
                 Err(e) => Handled::Reply(Response::Error(e)),
             };
         }
-        let owner = agent.or_else(|| self.principal(key).map(str::to_string));
-        match self.spawn_tab(None, w, &folder, name, &by, owner, None) {
+        match self.spawn_tab(None, w, &folder, name, &by, None) {
             Ok(o) => {
                 self.place_under(o.tab, parent);
                 self.when_ready(key, o)
@@ -2094,7 +2135,6 @@ impl Server {
         folder: &str,
         name: Option<String>,
         by: &str,
-        owner: Option<String>,
     ) -> Result<Opened, ErrorReply> {
         let failed = |m: String| ErrorReply::new(ErrorKind::Failed, m);
         let Some(t) = self.tabs.get_mut(&src) else {
@@ -2117,14 +2157,13 @@ impl Server {
             prefill: None,
             next_command: 1,
             opened_by: by.to_string(),
-            owner,
             opened_ms: now_ms(),
             columns,
             rows,
             copied_from: Some((src, from_name)),
             parent: None,
         };
-        let mut o = self.spawn_tab(Some(number), window, folder, name, by, None, Some(r))?;
+        let mut o = self.spawn_tab(Some(number), window, folder, name, by, Some(r))?;
         // Beside the tab it copies, when they share a window.
         if let Some(w) = self.windows.iter_mut().find(|w| w.number == window)
             && let Some(i) = w.tabs.iter().position(|&x| x == src)
@@ -2137,8 +2176,7 @@ impl Server {
         Ok(o)
     }
 
-    /// Start a tab's shell, under its owner's profile when an agent owns it. `reopen` carries
-    /// what to restore (the owner included).
+    /// Start a tab's shell. `reopen` carries what to restore.
     #[allow(clippy::too_many_arguments)]
     fn spawn_tab(
         &mut self,
@@ -2147,13 +2185,8 @@ impl Server {
         folder: &str,
         name: Option<String>,
         opened_by: &str,
-        owner: Option<String>,
         reopen: Option<Reopening>,
     ) -> Result<Opened, ErrorReply> {
-        let owner = match &reopen {
-            Some(r) => r.owner.clone(),
-            None => owner,
-        };
         let failed = |m: String| ErrorReply::new(ErrorKind::Failed, m);
         if !self.launch_path.exists() {
             return Err(failed(format!(
@@ -2182,8 +2215,11 @@ impl Server {
         let mut env = self.shell_env(number, window, is_zsh);
         // A tab an agent opens has no one to page through output, so its shell turns pagers off.
         let opener = reopen.as_ref().map(|r| r.opened_by.as_str()).unwrap_or(opened_by);
-        // In an agent's or service's own account, "you" is the agent itself.
-        if opener != "you" || crate::fence::not_a_person() {
+        // In an agent's or service's own account, "you" is the agent itself, and a person who
+        // opened the tab is there by name.
+        let person = if crate::fence::not_a_person() { opener != "you" } else { opener == "you" }
+            && (opener == "you" || crate::fence::is_person(opener));
+        if !person {
             env.push(("CTX_NO_PAGER".into(), "1".into()));
             // ...and its commands go to a history file of agents' own, not into yours, where ↑ in
             // your tabs would bring them up (zsh's share_history reads them in live).
@@ -2221,34 +2257,9 @@ impl Server {
             }
         }
         let mut args = vec!["ctx-launch".to_string()];
-        // An agent's tab, started as its account by the ctx helper.
-        let mut as_agent: Option<String> = None;
-        let mut limits = ctx_protocol::helper::Limits::default();
-        let mut rc_dir = self.paths.runtime.clone();
-        // ctx-fence keeps this machine's accounts: it decides who may start whom, and fences the
-        // tab and gives it its limits itself.
-        let fenced = owner.is_some() && crate::fence::present();
-        if let Some(o) = &owner {
-            if !fenced {
-                let acct = self.account_agent(o).ok_or_else(|| {
-                    failed(format!("This tab belongs to the agent \"{o}\", which has no account on this computer now."))
-                })?;
-                let file = crate::accounts::file(&acct)
-                    .map_err(|e| failed(format!("The agent \"{o}\"'s tab didn't open: {e}")))?;
-                limits = file.limits;
-            }
-            let door =
-                self.open_door().map_err(|e| failed(format!("couldn't open the way in for agent accounts: {e}")))?;
-            self.door_env(&mut env, &door);
-            rc_dir = door.join("shell");
-            as_agent = Some(o.clone());
-            // Your ~/Agents isn't the agent's to reach: its spaces are in CTX_SPACES.
-            env.retain(|(k, _)| k != "CTX_AGENT" && k != "CTX_AGENTS");
-            env.push(("CTX_AGENT".into(), o.clone()));
-        }
         let shell_argv = if shell_name == "bash" {
             // A login bash can't take an rc file; this one reads the login files itself.
-            let rc = rc_dir.join("ctx.bashrc").display().to_string();
+            let rc = self.paths.runtime.join("ctx.bashrc").display().to_string();
             vec!["bash".to_string(), "--rcfile".into(), rc, "-i".into()]
         } else {
             vec![format!("-{shell_name}")]
@@ -2256,31 +2267,8 @@ impl Server {
         args.extend([folder.clone(), shell.clone()]);
         args.extend(shell_argv.iter().cloned());
         let piping = self.piping.take();
-        let pid = match as_agent {
-            _ if piping.is_some() => piping.unwrap_or(0),
-            Some(agent) if fenced => {
-                let req = ctx_fence::start::Start {
-                    account: agent.clone(),
-                    folder: folder.clone(),
-                    program: shell.clone(),
-                    argv: shell_argv,
-                    env: env.clone(),
-                };
-                ctx_fence::start::request(&req, slave.as_raw_fd())
-                    .map_err(|e| failed(format!("couldn't start the agent \"{agent}\"'s shell: {e}")))?
-            }
-            Some(agent) => {
-                let req = ctx_protocol::helper::SpawnRequest {
-                    agent: agent.clone(),
-                    folder: folder.clone(),
-                    program: shell.clone(),
-                    argv: shell_argv,
-                    env: env.clone(),
-                    limits,
-                };
-                sys::helper_spawn(&req, slave.as_raw_fd())
-                    .map_err(|e| failed(format!("couldn't start the agent \"{agent}\"'s shell: {e}")))?
-            }
+        let pid = match piping {
+            Some(p) => p,
             None => {
                 let disclaim = sys::can_disclaim() && std::env::var_os("CTX_NO_DISCLAIM").is_none();
                 sys::spawn(&self.launch_path, &args, &env, Some(slave.as_raw_fd()), disclaim)
@@ -2322,7 +2310,6 @@ impl Server {
             host: sys::hostname(),
             location: format!("{}@{}", sys::username(), sys::hostname()),
             opened_by: reopen.as_ref().map(|r| r.opened_by.clone()).unwrap_or_else(|| opened_by.to_string()),
-            owner: owner.clone(),
             parent: reopen.as_ref().and_then(|r| r.parent),
             opened_ms: reopen.as_ref().map(|r| r.opened_ms).unwrap_or(now),
             master,
@@ -2383,10 +2370,6 @@ impl Server {
             columns,
             rows,
         });
-        if let Some(o) = &owner {
-            tab.log.push(&Record::Owner { owner: o.clone() });
-        }
-        let _ = self.index.set_owner(number, owner.as_deref());
         let _ = self.index.upsert_tab(&TabRow {
             number,
             name: name.clone(),
@@ -2433,78 +2416,21 @@ impl Server {
         })
     }
 
-    /// The way in for agent accounts, which can't reach anything of yours: a socket anyone may
-    /// connect to (the server answers only the accounts of configured agents) and a copy of the
-    /// shell integration, in a folder others may pass through but not list.
-    fn open_door(&mut self) -> io::Result<PathBuf> {
-        let door = self.paths.door();
-        std::fs::create_dir_all(&door)?;
-        // Doors sit in folders anyone may make things in (/tmp, /run/ctx-doors): one someone
-        // else made first, or a link, would let them change what agents' tabs run.
-        {
-            use std::os::unix::fs::MetadataExt;
-            let m = std::fs::symlink_metadata(&door)?;
-            if !m.is_dir() || m.uid() != sys::uid() {
-                return Err(io::Error::other(format!("{} isn't a folder of yours", door.display())));
-            }
-        }
-        set_mode(&door, 0o711);
-        let shell = door.join("shell");
-        write_shell_files(&shell)?;
-        for d in [shell.clone(), shell.join("zsh")] {
-            set_mode(&d, 0o755);
-            for e in std::fs::read_dir(&d)?.flatten() {
-                if e.path().is_file() {
-                    set_mode(&e.path(), 0o644);
-                }
-            }
-        }
-        if self.door.is_none() {
-            let socket = self.paths.door_socket();
-            if let Some(d) = socket.parent() {
-                std::fs::create_dir_all(d)?;
-                set_mode(d, 0o711);
-            }
-            let _ = std::fs::remove_file(&socket);
-            let l = UnixListener::bind(&socket)?;
-            set_mode(&socket, 0o666);
-            l.set_nonblocking(true)?;
-            sys::set_cloexec_nonblock(l.as_raw_fd(), true)?;
-            self.poller.add(l.as_raw_fd(), DOOR_LISTENER, false);
-            self.door = Some(l);
-        }
-        Ok(door)
-    }
-
-    /// An agent account's tab reaches the server and the shell integration through the door.
-    fn door_env(&self, env: &mut Vec<(String, String)>, door: &Path) {
-        let shell = door.join("shell");
-        let set = |env: &mut Vec<(String, String)>, k: &str, v: String| {
-            env.retain(|(ek, _)| ek != k);
-            env.push((k.to_string(), v));
-        };
-        for (k, v) in [
-            ("ZDOTDIR", shell.join("zsh")),
-            ("CTX_INTEGRATION", shell.join("ctx.zsh")),
-            ("CTX_COMPLETION", shell.join("_ctx")),
-            ("CTX_SOCKET", self.paths.door_socket()),
-        ] {
-            set(env, k, v.display().to_string());
-        }
-        // Your launchers, history and files aren't the agent's.
-        env.retain(|(k, _)| {
-            !matches!(k.as_str(), "CTX_LAUNCHERS" | "CTX_REOPEN_HISTORY" | "CTX_AGENT_HISTORY" | "CTX_USER_ZDOTDIR")
-        });
+    /// An agent's own shells know whose they are, find `ctx`, and hand what they `open` or copy to
+    /// the person's session.
+    fn agent_env(&self, env: &mut Vec<(String, String)>) {
+        env.retain(|(k, _)| !matches!(k.as_str(), "CTX_AGENT" | "CTX_AGENTS" | "CTX_BRIDGES"));
+        env.push(("CTX_AGENT".into(), sys::username()));
         if let Some(bin) = self.server_exe.parent() {
             prepend_path(env, bin);
         }
-        // `open`, `xdg-open`, `pbcopy` and `pbpaste` reach your session through the server.
-        let bridges = door.join("bin");
-        if write_bridges(&bridges, &self.server_exe).is_ok() {
-            set_mode(door, 0o711);
-            prepend_path(env, &bridges);
-            env.retain(|(k, _)| k != "CTX_BRIDGES");
-            env.push(("CTX_BRIDGES".into(), bridges.display().to_string()));
+        let bridges = self.paths.runtime.join("bin");
+        match write_bridges(&bridges, &self.server_exe) {
+            Ok(()) => {
+                prepend_path(env, &bridges);
+                env.push(("CTX_BRIDGES".into(), bridges.display().to_string()));
+            }
+            Err(e) => eprintln!("ctx server: couldn't write {}: {e}", bridges.display()),
         }
     }
 
@@ -2543,8 +2469,10 @@ impl Server {
         for (k, v) in self.config.folders.env(&sys::home()) {
             set(&mut env, k, v);
         }
-        // Spaces agents work in together (each a group and a folder here).
-        set(&mut env, "CTX_SPACES", ctx_accounts::accounts::spaces_dir().display().to_string());
+        // Spaces agents work in together, each a folder here.
+        if let Some(d) = crate::fence::spaces_root() {
+            set(&mut env, "CTX_SPACES", d.display().to_string());
+        }
         if self.config.ssh_integration {
             set(&mut env, "CTX_SSH_COMMAND", ssh_command());
         }
@@ -2570,6 +2498,9 @@ impl Server {
             set(&mut env, "ZDOTDIR", self.zdotdir.display().to_string());
             set(&mut env, "CTX_INTEGRATION", self.integration.display().to_string());
             set(&mut env, "CTX_COMPLETION", self.paths.runtime.join("_ctx").display().to_string());
+        }
+        if crate::fence::not_a_person() {
+            self.agent_env(&mut env);
         }
         env
     }
@@ -2696,6 +2627,7 @@ impl Server {
                 );
             }
         }
+        // Other accounts' tabs lose their place here; whoever asked closes them at their servers.
         for n in tabs {
             self.close_now(n);
         }
@@ -2745,7 +2677,7 @@ impl Server {
     }
 
     fn move_tab(&mut self, key: usize, tab: &TabRef, to: &WindowRef, position: Option<u32>) -> Handled {
-        let n = match self.resolve(key, tab) {
+        let n = match self.resolve_place(key, tab) {
             Ok(n) => n,
             Err(e) => return Handled::Reply(Response::Error(e)),
         };
@@ -2776,7 +2708,7 @@ impl Server {
         }
         let _ = self.index.set_window(n, wn);
         self.broadcast_tabs();
-        done(format!("Moved tab {n} to window {wn}."))
+        done(format!("Moved {} to window {wn}.", place_words(n)))
     }
 
     fn clear(&mut self, key: usize, tab: &TabRef) -> Handled {
@@ -2823,48 +2755,61 @@ impl Server {
 
     // ----- reopening -----
 
-    /// A link, file or text an agent hands to your session (its `open`, `xdg-open`, `pbcopy`).
-    fn hand(&mut self, key: usize, what: ctx_protocol::Handed) -> Handled {
-        use ctx_protocol::Handed;
-        let who = self.principal(key).map(|p| format!("the agent \"{p}\"")).unwrap_or_else(|| "you".into());
-        match what {
-            Handed::Link(url) => {
-                let l = url.to_ascii_lowercase();
-                if !(l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:")) {
-                    return err(ErrorKind::NotAllowed, "Only web and mail links open in the person's session.");
-                }
-                match sys::open_in_session(&url) {
-                    Ok(()) => done(format!("Opened {url} for {who}.")),
-                    Err(e) => err(ErrorKind::Failed, e),
-                }
-            }
-            Handed::File { name, bytes } => {
-                let name = handed_name(&name);
-                if !opens_safely(&name) {
-                    return err(
-                        ErrorKind::NotAllowed,
-                        format!(
-                            "\"{name}\" isn't a document, picture, sound or video, so it doesn't open in the person's session (programs, scripts and apps never do). Put it in a shared folder and tell them."
-                        ),
-                    );
-                }
-                let dir = self.paths.runtime.join("handed").join(now_ms().to_string());
-                let path = dir.join(&name);
-                let wrote = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes));
-                if let Err(e) = wrote {
-                    return err(ErrorKind::Failed, format!("couldn't keep the file to open: {e}"));
-                }
-                set_mode(&path, 0o444);
-                match sys::open_in_session(&path.display().to_string()) {
-                    Ok(()) => done(format!("Opened {name} for {who} (a copy in {}).", dir.display())),
-                    Err(e) => err(ErrorKind::Failed, e),
-                }
-            }
-            Handed::Clipboard(text) => match sys::copy_to_clipboard(&text) {
-                Ok(()) => done(format!("Copied {} characters to the clipboard for {who}.", text.chars().count())),
-                Err(e) => err(ErrorKind::Failed, e),
+    /// A link, file or text this account hands to a person's session (its `open`, `xdg-open`,
+    /// `pbcopy`): passed to a viewer the person has connected here, which decides what to do.
+    fn hand(&mut self, key: usize, what: Handed) -> Handled {
+        let file = match (&what, self.clients.get_mut(&key)) {
+            (Handed::File { name }, Some(c)) => match c.fds.is_empty() {
+                true => return err(ErrorKind::Failed, format!("{name} didn't come with the request.")),
+                false => Some(c.fds.remove(0)),
             },
+            _ => None,
+        };
+        // The viewer showing the asker's tab, else any; CTX.app before a terminal.
+        let from = self.client_tab(key);
+        let viewer = self
+            .clients
+            .iter()
+            .filter(|(_, c)| c.reach == Reach::Drive && c.identity.person)
+            .filter_map(|(k, c)| match &c.mode {
+                Mode::App(tabs) => Some((from.is_some_and(|t| tabs.contains(&t)), true, *k)),
+                Mode::Attached(t) => Some((from == Some(*t), false, *k)),
+                _ => None,
+            })
+            .max();
+        let Some((_, _, viewer)) = viewer else {
+            return err(
+                ErrorKind::Failed,
+                "Nobody is watching this account's tabs in CTX.app or `ctx attach` now, so there's no session to open it in.",
+            );
+        };
+        let id = self.next_handing;
+        self.next_handing += 1;
+        self.handing.push(Handing {
+            id,
+            viewer,
+            asker: key,
+            asked: self.current_id,
+            until: Instant::now() + HAND_WITHIN,
+        });
+        self.send_with_file(viewer, &StreamOut::Hand { id, what }, file);
+        Handled::Deferred
+    }
+
+    /// A viewer says what came of something handed to it.
+    fn viewer_answered(&mut self, viewer: usize, id: u64, result: Result<String, String>) {
+        if let Some(i) = self.handing.iter().position(|h| h.id == id && h.viewer == viewer) {
+            let h = self.handing.remove(i);
+            self.handed(h, result);
         }
+    }
+
+    fn handed(&mut self, h: Handing, result: Result<String, String>) {
+        let r = match result {
+            Ok(message) => Response::Ok(Output::Done(Done { message })),
+            Err(m) => Response::Error(ErrorReply::new(ErrorKind::NotAllowed, m)),
+        };
+        self.reply_with_id(h.asker, h.asked, r);
     }
 
     /// Every tab of the last session that isn't open now, each back in its window (a window
@@ -2917,6 +2862,16 @@ impl Server {
         }
         let h = History::load(&path, self.tz)
             .map_err(|e| ErrorReply::new(ErrorKind::Failed, format!("couldn't read tab {n}'s record: {e}")))?;
+        // From before each account had its own server: its shell was the agent's, and here it
+        // would be yours.
+        if let Some(o) = &h.owner {
+            return Err(ErrorReply::new(
+                ErrorKind::NotAllowed,
+                format!(
+                    "Tab {n} was the agent \"{o}\"'s, whose tabs are in its own ctx server now, so it can't be reopened here. `ctx switch to agent \"{o}\"` opens a new one; `ctx read everything in tab {n}` still reads this one."
+                ),
+            ));
+        }
         // A name now used by an open tab isn't taken back.
         let name = h
             .name
@@ -2953,23 +2908,19 @@ impl Server {
             prefill,
             next_command: h.next_command_number(),
             opened_by: h.opened_by.clone(),
-            owner: h.owner.clone(),
             opened_ms: h.opened_ms,
             columns: h.columns,
             rows: h.rows,
             copied_from: None,
             parent: h.parent,
         };
-        self.spawn_tab(Some(n), window, &h.folder, name, by, None, Some(r))
+        self.spawn_tab(Some(n), window, &h.folder, name, by, Some(r))
     }
 
     // ----- doing things -----
 
     fn client_ran_by(&self, key: usize) -> String {
-        self.clients
-            .get(&key)
-            .map(|c| if c.identity.is_app { "you".into() } else { c.identity.ran_by() })
-            .unwrap_or_else(|| "you".into())
+        self.clients.get(&key).map(|c| c.identity.ran_by()).unwrap_or_else(|| "you".into())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3230,13 +3181,18 @@ impl Server {
         Handled::Deferred
     }
 
+    /// The CTX.app clients of this account.
+    fn apps(&self) -> Vec<usize> {
+        let ours = |c: &Client| c.reach == Reach::Own && matches!(c.mode, Mode::App(_));
+        self.clients.iter().filter(|(_, c)| ours(c)).map(|(k, _)| *k).collect()
+    }
+
     fn show(&mut self, key: usize, tab: &TabRef) -> Handled {
-        let n = match self.resolve(key, tab) {
+        let n = match self.resolve_place(key, tab) {
             Ok(n) => n,
             Err(e) => return Handled::Reply(Response::Error(e)),
         };
-        let apps: Vec<usize> =
-            self.clients.iter().filter(|(_, c)| matches!(c.mode, Mode::App(_))).map(|(k, _)| *k).collect();
+        let apps = self.apps();
         if let Some(t) = self.tabs.get_mut(&n) {
             t.unread_lines = 0;
         }
@@ -3245,17 +3201,20 @@ impl Server {
             let app = std::path::Path::new("/Applications/CTX.app");
             if app.exists() {
                 let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(app).spawn();
-                return done(format!("Opening CTX.app at tab {n}."));
+                return done(format!("Opening CTX.app at {}.", place_words(n)));
             }
             return err(
                 ErrorKind::Unsupported,
-                format!("CTX.app isn't running or installed. To use tab {n} from this terminal: ctx attach to tab {n}"),
+                format!(
+                    "CTX.app isn't running or installed. To use {0} from this terminal: ctx attach to {0}",
+                    place_words(n)
+                ),
             );
         }
         for k in apps {
             self.send(k, &StreamOut::Show { tab: n });
         }
-        done(format!("Showing tab {n} in CTX.app."))
+        done(format!("Showing {} in CTX.app.", place_words(n)))
     }
 
     fn records(&mut self, key: usize, tab: &TabRef) -> Handled {
@@ -3282,16 +3241,15 @@ impl Server {
             .unwrap_or_default()
             .into_iter()
             .map(|t| t.number)
-            .filter(|n| self.sees(key, *n))
             .take(limit as usize)
             .collect();
         ok(Output::TabNumbers(tabs))
     }
 
-    fn who_ran(&self, key: usize, pid: i32) -> Handled {
-        // The tab whose process tree contains this pid (only among tabs the caller may see).
+    fn who_ran(&self, pid: i32) -> Handled {
+        // The tab whose process tree contains this pid.
         let chain = sys::ancestors(pid);
-        let tab = chain.iter().find_map(|p| self.tab_of_pid(p.pid)).filter(|n| self.sees(key, *n));
+        let tab = chain.iter().find_map(|p| self.tab_of_pid(p.pid));
         let Some(n) = tab else {
             return ok(Output::RanBy(RanBy { tab: None, ran_by: "unknown".into(), agent_involved: false }));
         };
@@ -3521,16 +3479,14 @@ impl Server {
         // Names.
         if narrow.by.is_none() && narrow.folder.is_none() {
             for row in self.index.search_names(text, 50).unwrap_or_default() {
-                if tab.is_some_and(|t| t != row.number)
-                    || narrow.since_ms.is_some_and(|s| row.last_active_ms < s)
-                    || !self.sees(key, row.number)
-                {
+                if tab.is_some_and(|t| t != row.number) || narrow.since_ms.is_some_and(|s| row.last_active_ms < s) {
                     continue;
                 }
                 total += 1;
                 hits.push((
                     row.last_active_ms,
                     FindHit {
+                        owner: None,
                         tab: row.number,
                         tab_name: row.name.clone(),
                         found_in: "name".into(),
@@ -3548,13 +3504,11 @@ impl Server {
         }
         // Command text.
         for c in self.index.search_commands(text, &narrow, 200).unwrap_or_default() {
-            if !self.sees(key, c.tab) {
-                continue;
-            }
             total += 1;
             hits.push((
                 c.started_ms,
                 FindHit {
+                    owner: None,
                     tab: c.tab,
                     tab_name: self.tab_name(c.tab),
                     found_in: "command".into(),
@@ -3570,19 +3524,15 @@ impl Server {
             ));
         }
         // Output, newest tabs first.
-        let by_pat = narrow.by.as_ref().map(|b| ctx_store::index::by_pattern(b));
         for row in self.index.candidate_tabs(&narrow).unwrap_or_default() {
-            if !self.sees(key, row.number) {
-                continue;
-            }
             let cmds: HashMap<u64, ctx_store::index::CommandRow> =
                 self.index.commands(row.number).unwrap_or_default().into_iter().map(|c| (c.number, c)).collect();
             let mut tab_hits: Vec<(i64, FindHit)> = Vec::new();
             let path = self.paths.tab_log(row.number);
             let _ = search_lines(&path, &needle, |h| {
                 let cmd = h.command.and_then(|c| cmds.get(&c));
-                if let Some(p) = &by_pat
-                    && !cmd.is_some_and(|c| c.ran_by.to_lowercase().contains(p.as_str()))
+                if let Some(by) = &narrow.by
+                    && !cmd.is_some_and(|c| ctx_store::index::by_matches(&c.ran_by, by))
                 {
                     return true;
                 }
@@ -3600,6 +3550,7 @@ impl Server {
                 tab_hits.push((
                     at,
                     FindHit {
+                        owner: None,
                         tab: row.number,
                         tab_name: row.name.clone(),
                         found_in: "output".into(),
@@ -3623,21 +3574,13 @@ impl Server {
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.line.cmp(&a.1.line)));
         let shown = hits.len().min(limit);
-        let note = if total as usize > shown {
-            Some(format!(
-                "showing the newest {} of {} matches; narrow with in \"<tab>\", at <folder>, by <who> or since <time>, or say up to {} results",
-                shown,
-                thousands(total),
-                (limit * 5).min(1000)
-            ))
-        } else {
-            None
-        };
+        let note = find_note(shown, total);
         ok(Output::Found(FindResults {
             text: text.to_string(),
             hits: hits.into_iter().take(limit).map(|(_, h)| h).collect(),
             total,
             note,
+            unanswered: vec![],
         }))
     }
 
@@ -3699,15 +3642,22 @@ impl Server {
         }
     }
 
+    /// Who's typing, for a client that is a person at a keyboard.
+    fn typist(&self, key: usize) -> String {
+        self.clients.get(&key).and_then(|c| c.identity.principal.clone()).unwrap_or_else(|| "you".into())
+    }
+
     fn on_attached_input(&mut self, key: usize, n: u64, msg: StreamIn) {
         match msg {
+            StreamIn::Handed { id, result } => self.viewer_answered(key, id, result),
             StreamIn::Bytes(b) => {
+                let by = self.typist(key);
                 if b.contains(&b'\r') {
                     self.enter_pressed(n);
                 }
                 if let Some(t) = self.tabs.get_mut(&n) {
                     if b.contains(&b'\r') || b.contains(&b'\n') || !b.is_empty() {
-                        t.contributors.push("you".into());
+                        t.contributors.push(by);
                     }
                     t.to_pty.extend_from_slice(&b);
                 }
@@ -3769,14 +3719,15 @@ impl Server {
         done("Subscribed.")
     }
 
-    fn app_input(&mut self, _key: usize, n: u64, input: AppInput) -> Handled {
+    fn app_input(&mut self, key: usize, n: u64, input: AppInput) -> Handled {
+        let by = self.typist(key);
         let Some(t) = self.tabs.get_mut(&n) else {
             return err(ErrorKind::NoSuchTab, format!("Tab {n} isn't open."));
         };
         match input {
             AppInput::Key { key, text } if key == "enter" || key == "return" => {
                 let bytes = t.term.encode_key(&key).or_else(|| text.map(|s| s.into_bytes())).unwrap_or_default();
-                t.contributors.push("you".into());
+                t.contributors.push(by);
                 self.enter_pressed(n);
                 if let Some(t) = self.tabs.get_mut(&n) {
                     t.to_pty.extend_from_slice(&bytes);
@@ -3785,16 +3736,16 @@ impl Server {
             AppInput::Key { key, text } => {
                 let bytes = t.term.encode_key(&key).or_else(|| text.map(|s| s.into_bytes())).unwrap_or_default();
                 if key == "enter" || key == "return" || !bytes.is_empty() {
-                    t.contributors.push("you".into());
+                    t.contributors.push(by);
                 }
                 t.to_pty.extend_from_slice(&bytes);
             }
             AppInput::Text(s) => {
-                t.contributors.push("you".into());
+                t.contributors.push(by);
                 t.to_pty.extend_from_slice(s.as_bytes());
             }
             AppInput::Paste(s) => {
-                t.contributors.push("you".into());
+                t.contributors.push(by);
                 let b = t.term.encode_paste(&s);
                 t.to_pty.extend_from_slice(&b);
             }
@@ -4039,12 +3990,6 @@ impl Server {
     /// `Output::Exited`.
     fn run_piped(&mut self, key: usize, argv: Vec<String>, folder: String, env: Vec<(String, String)>) -> Handled {
         let Some(c) = self.clients.get_mut(&key) else { return Handled::Deferred };
-        // Only this server's own account: an agent reaching your server through its door must
-        // never get a program run as you.
-        if sys::peer_uid(c.stream.as_raw_fd()) != Some(sys::uid()) {
-            c.fds.clear();
-            return err(ErrorKind::NotAllowed, "Only this server's own account may run programs through it.");
-        }
         if c.fds.len() != 3 || argv.is_empty() {
             c.fds.clear();
             return err(ErrorKind::Failed, "A piped run needs a program and its three standard streams.");
@@ -4087,9 +4032,8 @@ impl Server {
         };
         let w = self.default_window(key);
         let by = self.clients.get(&key).map(|c| c.identity.ran_by()).unwrap_or_else(|| "you".into());
-        let owner = self.principal(key).map(str::to_string);
         self.piping = Some(pid);
-        let opened = self.spawn_tab(None, w, &folder, None, &by, owner, None);
+        let opened = self.spawn_tab(None, w, &folder, None, &by, None);
         self.piping = None;
         match opened {
             Ok(o) => {
@@ -4155,8 +4099,12 @@ impl Server {
             self.broadcast_tabs();
         }
         if let Some(c) = &fx.clipboard {
-            let apps: Vec<usize> =
-                self.clients.iter().filter(|(_, cl)| matches!(cl.mode, Mode::App(_))).map(|(k, _)| *k).collect();
+            let apps: Vec<usize> = self
+                .clients
+                .iter()
+                .filter(|(_, cl)| matches!(cl.mode, Mode::App(_)) && cl.reach != Reach::View)
+                .map(|(k, _)| *k)
+                .collect();
             for k in apps {
                 self.send(k, &StreamOut::Clipboard { tab: n, text: c.clone() });
             }
@@ -4521,7 +4469,9 @@ impl Server {
             self.end_tab(n, reason);
         }
         self.flush_all_clients();
-        let _ = std::fs::remove_file(self.paths.socket());
+        for s in [self.paths.socket(), self.paths.drive_socket(), self.paths.view_socket()] {
+            let _ = std::fs::remove_file(s);
+        }
     }
 }
 
@@ -4541,7 +4491,6 @@ struct Reopening {
     prefill: Option<String>,
     next_command: u64,
     opened_by: String,
-    owner: Option<String>,
     opened_ms: i64,
     columns: u16,
     rows: u16,
@@ -4772,22 +4721,69 @@ fn write_bridges(dir: &Path, ctx: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A handed file's name: its last part, no leading dots, something even if empty.
-fn handed_name(name: &str) -> String {
-    let base = name.rsplit('/').next().unwrap_or("").trim_start_matches('.').trim();
-    if base.is_empty() { "file".into() } else { base.chars().filter(|c| !c.is_control()).collect() }
+/// Make a folder only this account can enter, if it's missing. One that's there keeps its
+/// permissions: on Linux a chmod would cut the access list of the accounts that may pass.
+fn private_folder(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path) {
+        Err(_) if path.is_dir() => Ok(()),
+        r => r,
+    }
 }
 
-/// Kinds of file that open in a viewer or editor, never run: documents, pictures, sound and video.
-/// (An allow list: a new kind of runnable file must not slip through.)
-fn opens_safely(name: &str) -> bool {
-    const KINDS: &[&str] = &[
-        "pdf", "txt", "md", "markdown", "csv", "tsv", "json", "log", "rtf", "html", "htm", "xml", "yaml", "yml",
-        "toml", "tex", "bib", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "pages", "numbers",
-        "key", "epub", "png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "tif", "bmp", "svg", "ico", "mp3", "m4a",
-        "wav", "aac", "flac", "ogg", "mp4", "m4v", "mov", "webm", "mkv", "avi", "ics", "vcf", "eml",
-    ];
-    name.rsplit_once('.').is_some_and(|(_, ext)| KINDS.contains(&ext.to_ascii_lowercase().as_str()))
+/// When a folder's inode last changed: what's in it, its permissions or its access list.
+fn changed(folder: &Path) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(folder).ok().map(|m| (m.ctime(), m.ctime_nsec()))
+}
+
+/// Listen on a socket other accounts may use if its folder's access entries, which it inherits,
+/// say so.
+fn shared_socket(path: &Path) -> io::Result<UnixListener> {
+    if path.as_os_str().len() >= ctx_protocol::config::SOCKET_PATH_BYTES {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    }
+    if let Some(d) = path.parent() {
+        private_folder(d)?;
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // The mode's group bits cap inherited entries on Linux, so they stay open there; the group
+    // itself gets nothing from the folder's list, and can't enter a folder without one.
+    let mask = if cfg!(target_os = "linux") { 0o007 } else { 0o177 };
+    // SAFETY: umask can't fail; the server has one thread.
+    let old = unsafe { libc::umask(mask) };
+    let made = UnixListener::bind(path);
+    // SAFETY: as above.
+    unsafe { libc::umask(old) };
+    let l = made?;
+    l.set_nonblocking(true)?;
+    sys::set_cloexec_nonblock(l.as_raw_fd(), true)?;
+    Ok(l)
+}
+
+/// `tab 4`, or `tab 4 of agent "b"` for another account's.
+/// What `find` says when it shows `shown` of `total` matches.
+pub fn find_note(shown: usize, total: u64) -> Option<String> {
+    (total > shown as u64).then(|| {
+        format!(
+            "showing the newest {shown} of {} matches; narrow with in \"<tab>\", at <folder>, by <who> or since <time>, or say up to {} results",
+            thousands(total),
+            (shown * 5).min(1000)
+        )
+    })
+}
+
+fn place_words(place: u64) -> String {
+    match peer::split(place) {
+        (None, n) => format!("tab {n}"),
+        (Some(uid), n) => {
+            let name = peer::account_of(uid).map(|a| a.name).unwrap_or_else(|| uid.to_string());
+            format!("tab {n} of agent \"{name}\"")
+        }
+    }
 }
 
 fn set_mode(path: &std::path::Path, mode: u32) {

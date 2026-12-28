@@ -151,6 +151,8 @@ pub trait Observe {
     fn passes(&self, path: &Path, who: Who) -> bool;
     /// Every group's name.
     fn group_names(&self) -> Vec<String>;
+    /// Who may connect to the sockets made in the folder `path`.
+    fn connectors(&self, path: &Path) -> Vec<Who>;
     /// Everyone the access list of `path` names (its default list too).
     fn named(&self, path: &Path) -> Vec<Who>;
     /// The mount point of the file system holding `path`.
@@ -324,6 +326,9 @@ impl Observe for Machine {
         ctx_accounts::acl::Node::resolve(path)
             .is_ok_and(|n| n.named().is_ok_and(|w| w.contains(&who)) && n.access_of(who).is_ok_and(|a| a.is_none()))
     }
+    fn connectors(&self, path: &Path) -> Vec<Who> {
+        ctx_accounts::acl::Node::resolve(path).and_then(|n| n.connectors()).unwrap_or_default()
+    }
     fn named(&self, path: &Path) -> Vec<Who> {
         ctx_accounts::acl::Node::resolve(path).and_then(|n| n.named()).unwrap_or_default()
     }
@@ -346,6 +351,7 @@ pub struct Fake {
     pub expired: BTreeSet<String>,
     pub grants: Vec<(PathBuf, Who, Access)>,
     pub passes: Vec<(PathBuf, Who)>,
+    pub connectors: Vec<(PathBuf, Who)>,
     /// Mount point per path prefix (longest wins); none: "/".
     pub mounts: Vec<PathBuf>,
     pub quotas: BTreeMap<PathBuf, BTreeMap<u32, u64>>,
@@ -413,6 +419,9 @@ impl Observe for Fake {
     }
     fn group_names(&self) -> Vec<String> {
         self.groups.keys().cloned().collect()
+    }
+    fn connectors(&self, path: &Path) -> Vec<Who> {
+        self.connectors.iter().filter(|g| g.0 == path).map(|g| g.1).collect()
     }
     fn named(&self, path: &Path) -> Vec<Who> {
         let mut v: Vec<Who> = self.grants.iter().filter(|g| g.0 == path).map(|g| g.1).collect();

@@ -9,7 +9,7 @@ pub mod pieces;
 
 use crate::exec::{Caller, Out, message};
 use ctx_cli::parse::Format;
-use ctx_protocol::helper::HELPER_VERSION;
+use ctx_fence::helper::HELPER_VERSION;
 use ctx_protocol::with_schema;
 use install::Owner;
 use pieces::{Commits, Places, app_program, build_of};
@@ -102,7 +102,7 @@ pub fn run(without_asking: bool, format: Format, caller: Caller) -> Out {
             Err(e) => refuse(out, &format!("Nothing was changed: {e}")),
         };
     }
-    if crate::accounts::running_as_agent() {
+    if ctx_server::fence::not_a_person() {
         return refuse(out, &format!("Only the person this computer belongs to can update ctx: {INSTALL}"));
     }
     match prepare() {
@@ -166,7 +166,7 @@ fn words(c: &Commits) -> String {
 /// Root: have the owner's own account fetch and build, then become the new set's installer.
 fn as_root(without_asking: bool) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
-    let owner = Owner::find(&Places::new())?;
+    let owner = Owner::find()?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     // `env` carries what sudo would drop.
     let mut c = owner.command(Path::new("/usr/bin/env"));
@@ -403,7 +403,7 @@ fn stage(src: &Path, set: &Path, commits: &Commits) -> Result<(), String> {
     let io = |e: std::io::Error| format!("couldn't gather the build: {e}");
     std::fs::create_dir_all(set.join("bin")).map_err(io)?;
     let built = src.join("ctx/target/release");
-    for b in ["ctx", "ctx-launch", "ctx-helper", "ctx-fence"] {
+    for b in ["ctx", "ctx-launch", "ctx-fence"] {
         std::fs::copy(built.join(b), set.join("bin").join(b)).map_err(io)?;
     }
     run_quiet(
@@ -439,7 +439,7 @@ fn try_out(ctx: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     let command = |args: &[&str]| {
         let mut c = Command::new(ctx);
-        c.args(args).env("CTX_HOME", &home).env("CTX_ASSIST", "off").env_remove("CTX_TAB").env_remove("CTX_SOCKET");
+        c.args(args).env("CTX_HOME", &home).env("CTX_ASSIST", "off").env_remove("CTX_TAB");
         c.stdin(Stdio::null());
         c
     };

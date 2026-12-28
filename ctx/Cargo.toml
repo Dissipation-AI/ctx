@@ -7,9 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ctx-accounts.workspace = true
 ctx-ask.workspace = true
 ctx-cli.workspace = true
+ctx-fence.workspace = true
 ctx-mcp.workspace = true
 ctx-protocol.workspace = true
 ctx-server.workspace = true
