@@ -204,8 +204,8 @@ pub struct Piece {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Installed {
     pub pieces: Vec<Piece>,
-    /// Every piece works with every other.
-    pub match_each_other: bool,
+    /// Every piece works with every other; None when a piece is too old to say what it is.
+    pub match_each_other: Option<bool>,
     /// What's wrong, or worth knowing, and the command that fixes it.
     pub advice: Option<String>,
 }
@@ -253,22 +253,26 @@ pub fn installed(places: &Places, home: &Path) -> Installed {
         });
     }
     let advice = advice(&files, &run, places.journal().exists());
-    Installed { pieces, match_each_other: advice.as_ref().is_none_or(|a| a.0), advice: advice.map(|a| a.1) }
+    Installed { pieces, match_each_other: advice.as_ref().map_or(Some(true), |a| a.0), advice: advice.map(|a| a.1) }
 }
 
-/// (the pieces still work together, what to say); None when all is well.
-fn advice(files: &[(&str, Option<Build>)], run: &Running, interrupted: bool) -> Option<(bool, String)> {
+/// (whether the pieces work together, if that's known; what to say). None when all is well.
+fn advice(files: &[(&str, Option<Build>)], run: &Running, interrupted: bool) -> Option<(Option<bool>, String)> {
     if interrupted {
-        return Some((false, format!("An update was cut off part way. {UPDATE}")));
-    }
-    if let Some((name, _)) = files.iter().find(|f| f.1.is_none()) {
-        return Some((false, format!("{name} is from before builds of ctx could say which they are. {UPDATE}")));
+        return Some((Some(false), format!("An update was cut off part way. {UPDATE}")));
     }
     let builds: Vec<(&str, &Build)> = files.iter().filter_map(|(n, b)| Some((*n, b.as_ref()?))).collect();
-    let (first, b0) = builds.first()?;
+    let Some((first, b0)) = builds.first() else {
+        return (!files.is_empty()).then(|| {
+            (
+                None,
+                format!("Can't tell whether they match: they're from before ctx could say which build it is. {UPDATE}"),
+            )
+        });
+    };
     if let Some((name, b)) = builds.iter().find(|b| b.1.protocol != b0.protocol) {
         return Some((
-            false,
+            Some(false),
             format!(
                 "{first} speaks protocol {} and {name} speaks {}, so they don't work together. {UPDATE}",
                 b0.protocol, b.protocol
@@ -282,7 +286,7 @@ fn advice(files: &[(&str, Option<Build>)], run: &Running, interrupted: bool) -> 
             UPDATE
         };
         return Some((
-            false,
+            Some(false),
             format!(
                 "The running server speaks protocol {p} and the installed ctx speaks {}, so they don't work together. {fix}",
                 b0.protocol
@@ -291,23 +295,34 @@ fn advice(files: &[(&str, Option<Build>)], run: &Running, interrupted: bool) -> 
     }
     if let Some(h) = run.helper.filter(|h| b0.helper.unwrap_or(HELPER_VERSION) != *h) {
         return Some((
-            false,
+            Some(false),
             format!(
                 "The root helper is version {h} and the installed ctx needs {}. {UPDATE}",
                 b0.helper.unwrap_or(HELPER_VERSION)
             ),
         ));
     }
+    let unknown: Vec<&str> = files.iter().filter(|f| f.1.is_none()).map(|f| f.0).collect();
+    if !unknown.is_empty() {
+        let (are, s) = if unknown.len() == 1 { ("is", "it is") } else { ("are", "they are") };
+        return Some((
+            None,
+            format!(
+                "Can't tell whether they match: {} {are} from before ctx could say which build {s}. {UPDATE}",
+                unknown.join(" and ")
+            ),
+        ));
+    }
     if let Some((name, _)) = builds.iter().find(|b| b.1.ctx != b0.ctx) {
         return Some((
-            true,
+            Some(true),
             format!("{first} and {name} are different builds that work together. To put them on one: sudo ctx update"),
         ));
     }
     let server = run.server_version.as_deref().and_then(|v| v.split_once('+')).map(|v| v.1);
     if run.server_protocol.is_some() && server != Some(b0.ctx.as_str()) {
         return Some((
-            true,
+            Some(true),
             "The running server is another build, which works with the installed ctx. It moves to the installed one when it next restarts: ctx restart server".into(),
         ));
     }
@@ -328,7 +343,7 @@ pub fn lines(i: &Installed) -> Vec<String> {
         out.push(l);
     }
     match &i.advice {
-        Some(a) if i.match_each_other => out.push(format!("  {a}")),
+        Some(a) if i.match_each_other != Some(false) => out.push(format!("  {a}")),
         Some(a) => out.push(format!("  THEY DON'T MATCH. {a}")),
         None => out.push("  They match.".into()),
     }
@@ -378,20 +393,23 @@ mod tests {
         let said = |files: &[(&str, Option<Build>)], run: &Running| advice(files, run, false).unwrap();
         // What happened on 2026-12-27: the command line was behind the app and its server.
         let (ok, a) = said(&[("ctx", b("a", 12)), ("CTX.app", b("b", 13))], &server("b", 13));
-        assert!(!ok && a.contains("sudo ctx update"), "{a}");
+        assert!(ok == Some(false) && a.contains("sudo ctx update"), "{a}");
         let (ok, a) = said(&[("ctx", b("a", 12))], &server("b", 13));
-        assert!(!ok && a.contains("sudo ctx update"), "{a}");
+        assert!(ok == Some(false) && a.contains("sudo ctx update"), "{a}");
         // Only the server is behind: a restart is enough.
         let (ok, a) = said(&[("ctx", b("b", 14)), ("CTX.app", b("b", 14))], &server("a", 13));
-        assert!(!ok && a.ends_with("ctx restart server"), "{a}");
+        assert!(ok == Some(false) && a.ends_with("ctx restart server"), "{a}");
         let old_helper = Running { helper: Some(3), ..server("a", 13) };
         let (ok, a) = said(&[("ctx", b("a", 13))], &old_helper);
-        assert!(!ok && a.contains("helper is version 3"), "{a}");
-        let (ok, _) = said(&[("ctx", None), ("CTX.app", b("a", 13))], &server("a", 13));
-        assert!(!ok);
+        assert!(ok == Some(false) && a.contains("helper is version 3"), "{a}");
+        // One that can't say what it is proves nothing, unless the others already don't match.
+        let (ok, a) = said(&[("ctx", None), ("CTX.app", b("a", 13))], &server("a", 13));
+        assert!(ok.is_none() && a.contains("Can't tell") && a.contains("sudo ctx update"), "{a}");
+        assert!(said(&[("ctx", None), ("CTX.app", None)], &server("a", 13)).0.is_none());
+        assert_eq!(said(&[("ctx", None), ("CTX.app", b("a", 14))], &server("a", 13)).0, Some(false));
         // Different builds of one protocol work together.
-        assert!(said(&[("ctx", b("a", 13)), ("CTX.app", b("b", 13))], &server("b", 13)).0);
-        assert!(said(&[("ctx", b("b", 13))], &server("a", 13)).0);
-        assert!(!advice(&[("ctx", b("a", 13))], &server("a", 13), true).unwrap().0);
+        assert!(said(&[("ctx", b("a", 13)), ("CTX.app", b("b", 13))], &server("b", 13)).0 == Some(true));
+        assert!(said(&[("ctx", b("b", 13))], &server("a", 13)).0 == Some(true));
+        assert_eq!(advice(&[("ctx", b("a", 13))], &server("a", 13), true).unwrap().0, Some(false));
     }
 }
