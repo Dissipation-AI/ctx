@@ -6,7 +6,7 @@ use ctx_protocol::peer::{self, Account, NoLink};
 use ctx_protocol::*;
 use std::io::{self, IsTerminal};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const LABEL: &str = "com.ctx.server";
@@ -227,20 +227,11 @@ fn start_server_of(a: &Account) -> Result<(), NoServer> {
     .map_err(no)
 }
 
-/// The ctx another account can run: this one, unless others can't reach it (a build of yours in
-/// your home); then the one installed for the computer.
+/// The ctx another account's server runs: the one installed for the computer, which every account
+/// can run (a build of yours may be in your home, or outside what an agent's fence lets it run).
 fn shared_program() -> PathBuf {
-    let own = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_default();
-    if anyone_can_run(&own) {
-        return own;
-    }
-    ["/usr/local/bin/ctx", "/usr/bin/ctx"].map(PathBuf::from).into_iter().find(|p| p.is_file()).unwrap_or(own)
-}
-
-/// Whether every account may enter the folders on the way to `program` and run it.
-fn anyone_can_run(program: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    program.ancestors().all(|p| p.metadata().is_ok_and(|m| m.permissions().mode() & 0o001 != 0))
+    let installed = ["/usr/local/bin/ctx", "/usr/bin/ctx"].map(PathBuf::from).into_iter().find(|p| p.is_file());
+    installed.unwrap_or_else(|| std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_default())
 }
 
 /// A connection to an account's server that is starting.
