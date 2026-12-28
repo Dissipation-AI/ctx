@@ -45,12 +45,18 @@ pub enum Caller {
     Mcp,
 }
 
+/// The folder this runs in, under the name the shell reached it by (as `pwd` prints it), which is
+/// also how a shell reports it to a tab.
+pub fn current_folder() -> String {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let real = std::env::current_dir().unwrap_or_else(|_| ctx_server::sys::home().into());
+    let named = std::env::var_os("PWD").map(std::path::PathBuf::from);
+    named.filter(|p| p.is_absolute() && id(p).is_some() && id(p) == id(&real)).unwrap_or(real).display().to_string()
+}
+
 pub fn context() -> parse::Context {
-    parse::Context {
-        folder: std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ctx_server::sys::home()),
-        home: ctx_server::sys::home(),
-        now_ms: ctx_protocol::time::now_ms(),
-    }
+    parse::Context { folder: current_folder(), home: ctx_server::sys::home(), now_ms: ctx_protocol::time::now_ms() }
 }
 
 pub fn style() -> Style {

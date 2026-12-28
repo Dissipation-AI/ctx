@@ -30,7 +30,7 @@ fn hello(kind: ClientKind) -> Hello {
         protocol: PROTOCOL_VERSION,
         client_version: VERSION.into(),
         kind,
-        folder: std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ctx_server::sys::home()),
+        folder: crate::exec::current_folder(),
         in_tab: std::env::var("CTX_TAB").ok().and_then(|t| t.parse().ok()),
         declared_name: std::env::var("CTX_AGENT_NAME").ok().filter(|s| !s.trim().is_empty()),
         interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),

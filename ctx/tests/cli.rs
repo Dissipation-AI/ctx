@@ -1215,3 +1215,19 @@ fn sessions_come_in_the_same_json_and_toon_as_everything_else() {
     assert_eq!(v, serde_json::json!({ "schema": 1, "sessions": [] }));
     assert!(s.ctx(&["list", "sessions", "as", "toon"]).ok().stdout.starts_with("schema: 1\n"));
 }
+
+#[test]
+fn a_folder_named_by_a_link_finds_what_ran_in_it() {
+    let s = Server::start("linkfolder");
+    std::fs::create_dir_all(s.home.join("real")).unwrap();
+    std::os::unix::fs::symlink(s.home.join("real"), s.home.join("link")).unwrap();
+    let (real, link) = (s.home.join("real"), s.home.join("link"));
+    let (real, link) = (real.to_str().unwrap(), link.to_str().unwrap());
+    s.ctx(&["open", "tab", "named", "L", "at", real]).ok();
+    s.ctx(&["run", "in", "L", "echo needle"]).ok();
+    for folder in [real, link] {
+        let found = s.ctx(&["find", "needle", "at", folder]).ok().stdout.clone();
+        assert!(found.contains("  > needle"), "at {folder}: {found}");
+    }
+    assert!(!s.ctx(&["find", "needle", "at", "/usr"]).stdout.contains("  > needle"));
+}

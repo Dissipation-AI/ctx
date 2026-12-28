@@ -133,6 +133,39 @@ const COMMAND_COLUMNS: &str = "c.tab, c.number, c.text, c.folder, c.location, c.
 type Result<T> = rusqlite::Result<T>;
 
 /// `LIKE` pattern with `%`, `_` and `\` escaped.
+/// The ways a record may have written `folder`: as named, and with its links resolved (macOS's
+/// `/tmp` is `/private/tmp`; which one a shell reports depends on how it got there).
+pub fn spellings(folder: &str) -> Vec<String> {
+    let mut v = vec![folder.to_string()];
+    v.extend(std::fs::canonicalize(folder).ok().and_then(|p| p.into_os_string().into_string().ok()));
+    v.dedup();
+    v
+}
+
+/// Whether `recorded` is the folder with these `spellings`, or inside it.
+pub fn in_folder(recorded: &str, spellings: &[String]) -> bool {
+    spellings.iter().any(|f| is_or_under(recorded, f))
+}
+
+fn is_or_under(recorded: &str, folder: &str) -> bool {
+    recorded == folder || recorded.strip_prefix(folder.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// SQL for `column` being `folder` or inside it; its values go on the end of `args`.
+fn folder_sql(columns: &[&str], folder: &str, args: &mut Vec<Box<dyn rusqlite::ToSql>>) -> Vec<String> {
+    let mut any = vec![Vec::new(); columns.len()];
+    for f in spellings(folder) {
+        let i = args.len() + 1;
+        for (c, any) in columns.iter().zip(&mut any) {
+            any.push(format!("{c} = ?{i} OR {c} LIKE ?{} ESCAPE '\\'", i + 1));
+        }
+        let under = format!("{}/%", like_escape(f.trim_end_matches('/')));
+        args.push(Box::new(f));
+        args.push(Box::new(under));
+    }
+    any.into_iter().map(|a| format!("({})", a.join(" OR "))).collect()
+}
+
 fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
@@ -354,14 +387,11 @@ impl Index {
             args.push(Box::new(since));
         }
         if let Some(folder) = &n.folder {
-            let i = args.len() + 1;
+            let is = folder_sql(&["t.folder", "c.folder"], folder, &mut args);
             sql.push_str(&format!(
-                " AND (t.folder = ?{i} OR t.folder LIKE ?{} ESCAPE '\\' OR EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND (c.folder = ?{i} OR c.folder LIKE ?{} ESCAPE '\\')))",
-                i + 1,
-                i + 1
+                " AND ({} OR EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND {}))",
+                is[0], is[1]
             ));
-            args.push(Box::new(folder.clone()));
-            args.push(Box::new(format!("{}/%", like_escape(folder.trim_end_matches('/')))));
         }
         if let Some(by) = &n.by {
             sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND {RAN_BY_SPACED} LIKE ?{} ESCAPE '\\')", args.len() + 1));
@@ -394,10 +424,8 @@ impl Index {
             args.push(Box::new(since));
         }
         if let Some(folder) = &n.folder {
-            let i = args.len() + 1;
-            sql.push_str(&format!(" AND (c.folder = ?{i} OR c.folder LIKE ?{} ESCAPE '\\')", i + 1));
-            args.push(Box::new(folder.clone()));
-            args.push(Box::new(format!("{}/%", like_escape(folder.trim_end_matches('/')))));
+            let is = folder_sql(&["c.folder"], folder, &mut args);
+            sql.push_str(&format!(" AND {}", is[0]));
         }
         if let Some(by) = &n.by {
             sql.push_str(&format!(" AND {RAN_BY_SPACED} LIKE ?{} ESCAPE '\\'", args.len() + 1));
@@ -533,6 +561,31 @@ mod tests {
         ix.upsert_tab(&tab(40, Some(5))).unwrap();
         assert_eq!(ix.next_number("tab").unwrap(), 41);
         assert_eq!(ix.next_number("window").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_folder_is_found_by_its_link_and_by_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("ctx-ix-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/in")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let real = std::fs::canonicalize(dir.join("real")).unwrap().to_str().unwrap().to_string();
+        let link = dir.join("link").to_str().unwrap().to_string();
+        let ix = Index::in_memory().unwrap();
+        for (n, folder) in [(1, format!("{real}/in")), (2, link.clone()), (3, format!("{real}ly"))] {
+            ix.upsert_tab(&TabRow { folder: "/".into(), ..tab(n, None) }).unwrap();
+            ix.add_command(&CommandRow { folder, ..cmd(n, 1, "make all", "you", n as i64) }).unwrap();
+        }
+        let hits = |f: &str| {
+            let n = Narrow { folder: Some(f.into()), ..Default::default() };
+            let tabs = ix.candidate_tabs(&n).unwrap().len();
+            assert_eq!(tabs, ix.search_commands("make", &n, 10).unwrap().len());
+            tabs
+        };
+        assert_eq!((hits(&link), hits(&real), hits("/")), (2, 1, 3));
+        let both = spellings(&link);
+        assert!(in_folder(&format!("{real}/in"), &both) && !in_folder(&format!("{real}ly"), &both));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

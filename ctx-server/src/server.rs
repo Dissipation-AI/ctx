@@ -3533,6 +3533,7 @@ impl Server {
         for row in self.index.candidate_tabs(&narrow).unwrap_or_default() {
             let cmds: HashMap<u64, ctx_store::index::CommandRow> =
                 self.index.commands(row.number).unwrap_or_default().into_iter().map(|c| (c.number, c)).collect();
+            let folder = narrow.folder.as_deref().map(ctx_store::index::spellings);
             let mut tab_hits: Vec<(i64, FindHit)> = Vec::new();
             let path = self.paths.tab_log(row.number);
             let _ = search_lines(&path, &needle, |h| {
@@ -3542,10 +3543,8 @@ impl Server {
                 {
                     return true;
                 }
-                if let Some(f) = &narrow.folder
-                    && !cmd.is_some_and(|c| {
-                        c.folder == *f || c.folder.starts_with(&format!("{}/", f.trim_end_matches('/')))
-                    })
+                if let Some(f) = &folder
+                    && !cmd.is_some_and(|c| ctx_store::index::in_folder(&c.folder, f))
                 {
                     return true;
                 }

@@ -92,6 +92,7 @@ fn list(mut out: Out, harness: Option<String>, folder: Option<String>, limit: u3
         _ => h,
     });
     let mut rows = Vec::new();
+    let folder = folder.as_deref().map(ctx_store::index::spellings);
     for f in ctx_sessions::find_all(&roots()) {
         if rows.len() >= limit as usize {
             break;
@@ -102,7 +103,7 @@ fn list(mut out: Out, harness: Option<String>, folder: Option<String>, limit: u3
         let s = ctx_sessions::peek(&f);
         if let Some(want) = &folder {
             let cwd = s.header.cwd.clone().unwrap_or_default();
-            if !(cwd == *want || cwd.starts_with(&format!("{}/", want.trim_end_matches('/')))) {
+            if !ctx_store::index::in_folder(&cwd, want) {
                 continue;
             }
         }
