@@ -69,10 +69,26 @@ fn with_ctx_path(rel: &str, text: &str, ctx: &str) -> String {
             &format!("\"command\": \"{} hook ", inner(&crate::hook::shell_quote(ctx))),
         )
     } else if rel.ends_with("/ctx-shell") {
-        text.replace("exec ctx ", &format!("exec {} ", crate::hook::shell_quote(ctx)))
+        text.replace("ctx=ctx\n", &format!("ctx={}\n", crate::hook::shell_quote(ctx)))
     } else {
         text.replace("const CTX = \"ctx\";", &format!("const CTX = {};", Value::String(ctx.into())))
     }
+}
+
+/// Delete what an earlier ctx staged in `dir` and this one no longer has (a retired skill would
+/// otherwise be installed for ever), and the folders that leaves empty.
+fn prune(root: &Path, dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            prune(root, &path)?;
+            let _ = std::fs::remove_dir(&path); // only if it's empty
+        } else if !FILES.iter().any(|(rel, _)| root.join(rel) == path) {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Write the built-in plugins to `<data>/integrations`, returning that folder.
@@ -92,6 +108,7 @@ fn stage() -> Result<PathBuf, String> {
                 .map_err(|e| format!("Couldn't make {} runnable: {e}", path.display()))?;
         }
     }
+    prune(&root, &root).map_err(|e| format!("Couldn't clean up {}: {e}", root.display()))?;
     Ok(root)
 }
 
@@ -362,7 +379,7 @@ fn remove_hooks(agent: &str, folder: Option<&str>) -> Result<String, String> {
                 edit_json(&settings, |e| shell_prefix_json(e, &wrapper, false))?;
             }
             run("claude", &["plugin", "uninstall", "ctx@ctx", "--scope", scope], folder)?;
-            Ok("Removed ctx's Claude Code plugin and shell wrapper. New sessions use Claude's own shell.".into())
+            Ok("Removed ctx's Claude Code plugin and shell wrapper. New sessions use Claude's own shell; ones already open keep running commands through ctx until you restart them.".into())
         }
         ("antigravity", None) => {
             run("agy", &["plugin", "uninstall", "ctx"], None)?;
@@ -751,6 +768,21 @@ mod tests {
     }
 
     #[test]
+    fn files_an_earlier_ctx_staged_are_pruned() {
+        let root = std::env::temp_dir().join(format!("ctx-prune-{}", std::process::id()));
+        let kept = root.join("ctx-skills/skills/using-ctx/SKILL.md");
+        let retired = root.join("ctx-skills/skills/retired/reference/old.md");
+        for f in [&kept, &retired] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        prune(&root, &root).unwrap();
+        assert!(kept.exists());
+        assert!(!root.join("ctx-skills/skills/retired").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn staged_plugins_name_this_ctx() {
         assert_eq!(
             staged_json("antigravity/hooks.json")["ctx"]["PreToolUse"][0]["hooks"][0]["command"],
@@ -764,7 +796,7 @@ mod tests {
         assert_eq!(staged_json("cursor/hooks.json")["hooks"]["preToolUse"][0]["command"], "'/a b/ctx' hook cursor");
         assert!(staged("pi/ctx.ts").contains("const CTX = \"/a b/ctx\";"));
         assert!(staged("opencode/index.js").contains("const CTX = \"/a b/ctx\";"));
-        assert!(staged("claude/bin/ctx-shell").contains("\nexec '/a b/ctx' hook claude-shell \"$1\"\n"));
+        assert!(staged("claude/bin/ctx-shell").contains("\nctx='/a b/ctx'\n"));
     }
 
     #[test]

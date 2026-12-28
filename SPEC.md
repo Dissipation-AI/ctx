@@ -591,6 +591,11 @@ agents can't fall back to a throwaway shell. Each agent has its own extension me
   command that outlived its wait, a prompt) runs in the first idle `Claude 4db0312f 2`, `3`…, or a
   new copy. Copies carry the session's folder and exported variables. The other agents' hooks and
   `ctx mcp` route the same way.
+  The wrapper adds no time limit of its own (2026-12-27): at the Bash tool's timeout Claude moves
+  the call to the background itself, and ctx only says, just before, which tab it's in. Calls made
+  at once that pick the same tab pick again. A call Claude stops has its command stopped. If ctx is
+  uninstalled while a session is open, the wrapper runs the session's commands in Claude's own
+  shell.
   To make ctx the only shell instead, `permissions.deny: ["Bash"]` removes the Bash tool from
   Claude's context entirely and `ctx mcp` supplies `shell` (a hook that denies calls is pointless
   when the tool can be removed).
