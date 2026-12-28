@@ -798,7 +798,7 @@ ctx had become an everything command: a terminal like tmux, plus making accounts
 1. **`ctx`, the terminal.** Tabs, windows, recording, saved tabs, `run`, `read`, `ask`, ssh, sessions. It never makes, changes or removes an account. Opening a tab as another account (`ctx switch to agent "b"`, File ▸ New Tab As) stays a ctx sentence, but ctx doesn't become the account itself: it hands the tab's terminal to the accounts tool's door (below) and shows what comes back.
 2. **`ctx-fence`, the accounts tool** (a second binary from this repo, installed on the Mac and on Linux). It is a program, not a skill (checked 2026-12-19): a skill is instructions a model follows, and the door runs where no model is (sshd, ctx's helper, Paperclip's runs) and must hold even against the agent it starts. Debian 13's `setpriv` can apply `no_new_privs`, Landlock file rules and a seccomp filter loaded from a file, and `runuser` opens a PAM session, but `setpriv` has no Landlock scopes (abstract sockets, signals) and no way to build a filter that checks `clone`'s flags, and neither checks who is asking or reads the record. So `ctx-fence` keeps its own door, using the `landlock` and `seccompiler` crates. A skill does teach agents and PMs how to use it. Everything in "Agents are accounts" below that changes the OS moves here: making, removing, locking and limiting agents, granting paths, spaces and projects, and the root helper. Its sentences keep ctx's grammar (`ctx-fence make agent named "b"`). It owns:
    - **The record.** One file per account and one per space, in a git repo owned by root: `/etc/ctx-fence` on Linux, `/Library/Application Support/ctx-fence` on macOS. The format is CTXOS's agent and space TOML (`ctx-os/SPEC.md`, "The agent TOML" and "Spaces and projects"), without the CTXOS-only tables. `ctx-fence apply` makes the machine match it. `ctx-agent.toml` in agents' homes goes: colour and limits live in the record, outside the agent's reach, so the rule about believing that file only while the agent doesn't own it goes too.
-   - **The door.** The only way any process starts as an account that isn't the caller's: ctx's switch, Paperclip's runs, and SSH logins (sshd runs the door as its forced command for agents). The door opens a login session for the account (PAM on Linux, so the account's slice limits, private `/tmp` and anything a machine adds through PAM apply), sets its groups and folder, applies the account's fences, and runs the program. On Linux the fences are `no_new_privs`, a Landlock rule set built from the account's home, spaces, projects and grants, and a seccomp filter (what `ctxos launch` does today). On macOS there is no PAM session (it would add nothing a tab needs); the fences are the account, its groups and file access lists, the process limit and low priority set when it starts, and the memory limit, which ctx-fence's helper holds while the account has a tab it started (the owner's server can neither read another account's memory use nor signal its processes); macOS offers nothing like Landlock to an unprivileged tool. A program started through the door can't tell which caller asked for it, and nothing that started it can loosen its fences. A key limited to one command (`command="…"` on its line in root's key file) gets that command through the door, as sshd would give it without the door's forced command, which overrides it: the door learns which key was used from sshd (`ExposeAuthInfo`), and refuses to start anything when a key file has such a line and sshd didn't say.
+   - **The door.** The only way any process starts as an account that isn't the caller's: ctx's switch, Paperclip's runs, and SSH logins (sshd runs the door as its forced command for agents). The door opens a login session for the account (PAM on Linux, so the account's slice limits, private `/tmp` and anything a machine adds through PAM apply), sets its groups and folder, applies the account's fences, and runs the program. On Linux the fences are `no_new_privs`, a Landlock rule set built from the account's home, spaces, projects and grants, and a seccomp filter (what `ctxos launch` does today). On macOS there is no PAM session (it would add nothing a tab needs); the fences are the account, its groups and file access lists, the process limit and low priority set when it starts, and the memory limit, which ctx-fence's helper holds while the account's server runs (your server can neither read another account's memory use nor signal its processes); macOS offers nothing like Landlock to an unprivileged tool. A program started through the door can't tell which caller asked for it, and nothing that started it can loosen its fences. A key limited to one command (`command="…"` on its line in root's key file) gets that command through the door, as sshd would give it without the door's forced command, which overrides it: the door learns which key was used from sshd (`ExposeAuthInfo`), and refuses to start anything when a key file has such a line and sshd didn't say.
    - **Shared repos.** Each project's `repo` folder belongs to the machine's repo owner (CTXOS's `merger`), which gets pass-through on the space's and project's folders as itself, in none of their groups. Git refuses to read a repository someone else owns unless the system config names it (`safe.directory`), so `apply` names each project's `repo` there by its exact path, never a pattern: a repository planted in a writable `shared/` folder stays refused, and its hooks never run as whoever reads it (Linux; checked on the Lima VM 2026-12-20).
    - **The helper.** The root part. One socket, the caller known by the kernel's peer credentials, as now. On Linux it is socket-activated (a root process per request, none idle); on macOS it stays a launchd daemon. It replaces both `ctx-helper` and CTXOS's gate.
    - **Delegation.** An account with `manages` may make, change and remove accounts inside its namespaces, never giving more than it holds (CTXOS's PM rule, now on both platforms).
@@ -808,6 +808,19 @@ ctx had become an everything command: a terminal like tmux, plus making accounts
 **Agents run in ctx tabs.** An agent program (claude, pi, codex…) always runs in a ctx tab as its agent, started through the door, whether you started it by switching to the agent or Paperclip started it for a ticket. So every run is visible in CTX.app, recorded, and fenced the same way. A program that is fed through pipes rather than typed at (Paperclip's runs over SSH: a script line, then the prompt on standard input until it closes, standard output read apart from standard error, workspaces copied as binary tar) runs in a **piped tab**: the door keeps the program's standard input, output and error as pipes to whoever started it, and copies everything through them, unchanged, into a tab of the agent's ctx server that is recorded and shown like any other but can't be typed into. A terminal can't carry such a program (checked 2026-12-20 through the door: lines over 4096 bytes and the end of input never arrive, binary input is corrupted, output and errors merge, and `claude -p` refuses a terminal as its input). Each SSH connection with a command is its own piped tab.
 
 **One ctx server per account runs every program of that account** (decided 2026-12-20). The program of a piped tab is started by the account's ctx server, not by the command that asked for it: `ctx piped` hands the server its standard input, output and error (descriptor passing) and its environment, passes on the signals it gets, and ends with the program's exit status; if it goes away first (the SSH connection dropped), the program gets a hangup. The server runs the program through its piped runner, which keeps the pipes the asker's own, byte for byte, and copies them into the tab. So all of an account's programs share the one set of fences the server has, whichever login asked: on Linux each login through the door gets its own Landlock domain, which can't signal processes outside it, and `/proc` hides other logins' processes from it, so programs started in different logins couldn't see or signal each other (checked 2026-12-20: Paperclip starts its runner with `nohup setsid` in one SSH command and checks on it, by `/proc/<pid>/stat` and `kill -0`, from others, and killed every run as unidentifiable). Exactly one server runs per account: it holds a lock in its runtime folder while it runs, and a command that can't connect starts a server only when nobody holds that lock (two servers would split an account's tabs and orphan one set). A server whose account is a fenced agent or service puts itself inside the account's fences when it starts, as the door would, so a server started some other way (`su` to the account) can't run the account's programs unfenced, and none starts for a locked or inactive account. If no server can be reached, `ctx piped` runs the program itself, unrecorded. Many short commands make many short piped tabs; that is expected (Paperclip's runner plumbing is about a hundred SSH commands a run).
+
+**An account's tabs live only in its own server, on the Mac as on Linux** (decided 2026-12-27; not built yet). Until now `ctx switch to agent "b"` opened `b`'s tab inside the server of whoever switched. That server let agents in through a second socket (`CTX_SOCKET`, the "door" folder) and its own code decided which tabs each might touch. Now the operating system decides, because an agent has no way to connect to your server at all:
+- **Switching.** `ctx switch to agent "b"` asks `ctx-fence`'s helper to run `ctx` as `b`. That starts `b`'s server if none runs, and the tab opens there. The server that asked never holds `b`'s terminal.
+- **Starting an agent's server on macOS.** An agent has no login session on the screen, so its server isn't a LaunchAgent. The helper starts it, detached, with a macOS identity of its own: it must never inherit the helper's Full Disk Access or the asking terminal's permissions. Your own server is still the LaunchAgent `com.ctx.server`.
+- **Who may connect.** An account's own programs use the socket in its private runtime folder. For other accounts, each server also listens in its data folder, on `drive.sock` (everything) and `view.sock` (list, read, find and watch only). The file permissions on those two are the whole rule: whoever may write the account's home can open the first, its observers can open the second. You can reach every agent's, an agent can reach those it administers or observes, and no agent can reach yours. The server has no list of its own to check.
+- **Trust runs one way.** An agent controls its own server, so whatever that server sends is untrusted input. A client takes the account's name from the kernel's peer credentials, never from the server, and refuses a socket whose server runs as another account.
+- **Naming tabs.** Tab numbers and names belong to a server. `ctx read tab 4` means your own tab 4; `ctx read tab 4 of agent "b"` means `b`'s. Every sentence that names a tab takes `of agent "b"`. `ctx list tabs`, `ctx find` and `ctx ask … about all tabs` cover every server the caller can reach and label each result with its account. A server that doesn't answer is named in the output, never silently left out.
+- **Windows.** Your server keeps the arrangement of your windows. A place in one can hold a reference to an agent's tab (account and number), so `ctx move` works on it. A tab an agent opens by itself appears in the Agents window.
+- **Records.** An account's recordings, search index and activity log are in its own home. Tabs of agents recorded in your server before this change stay in your history.
+- **Ending.** Restarting or crashing one server ends only that account's tabs. `ctx-fence lock` and `ctx-fence apply` end that account's server with everything else it runs.
+- **What this doesn't cover.** The boundary is the account. A program running as you, including an agent you start in your own shell, can still type into your tabs. To contain an agent, switch to its account.
+
+This removes the door folder and socket, `CTX_SOCKET`, and the per-agent checks in the server. `ctx-helper` goes too: `scripts/install.sh` installs `ctx-fence` in its place, and its `--remove` takes `ctx-fence` out again.
 
 **Two relationships between accounts, added with the split:**
 - **Maintainer of** a service account: a service (software that runs on its own, such as a bridge or a bot) runs as its own account with only the access it needs. Its maintainer is an agent that may change the service's code (it gets the service's project, with merge rights on CTXOS) and may switch into the service account to run and debug it, with exactly the service's access. It is the agent tickets about that service go to.
@@ -823,7 +836,7 @@ What follows in "Agents are accounts" still describes the rules; where it says `
 
 ctx adds no permission system of its own. An agent is an operating-system account, and what it may reach is decided by the operating system's own accounts, groups, file owners and access lists, the way people share a Unix machine or an HPC cluster. ctx makes that easy: every operation is a `ctx` sentence (the model), and CTX.app's Agents window only runs those sentences as you (view and controller). Everything works the same from a terminal, so an agent can run the same sentences, and the OS decides whether it may.
 
-**Terms.** An *agent* is an account with an instruction file (CLAUDE.md / AGENTS.md) and what it was granted. A *tab* runs some process as some account; it may be running an agent program (claude, codex, pi, agy, cursor, opencode…), but it is not the agent. *You* are the person's account, the one the ctx server runs as.
+**Terms.** An *agent* is an account with an instruction file (CLAUDE.md / AGENTS.md) and what it was granted. A *tab* runs some process as some account; it may be running an agent program (claude, codex, pi, agy, cursor, opencode…), but it is not the agent. *You* are the person's account, the one that owns the agents. Your ctx server runs as you, and each agent's runs as that agent.
 
 **An agent is an account.**
 
@@ -832,7 +845,7 @@ ctx adds no permission system of its own. An agent is an operating-system accoun
 - Homes are private spaces; spaces (below) are the collaborative ones. An agent's home is never inside yours: an account that may pass through a folder can reach, by name, anything inside it that other accounts may read, and most files are made readable to everyone.
 - Agent programs and their logins are the agent's business, as for any new user on the machine: the first time `claude` (or `codex`, `pi`…) runs as the agent, it asks the agent's account to log in. ctx never copies credentials between accounts.
 
-**Who is who.** The server knows each client by the account it runs as (the kernel's peer credentials on the socket). Your account is you. An account in `ctx-agents` is that agent. Any other account is refused. Folders, programs and names a process claims don't decide anything. A tab belongs to the account it runs as.
+**Who is who.** A server holds only its own account's tabs, and file permissions decide which other accounts can connect to it ("An account's tabs live only in its own server", above). The server records who did what by the account each client runs as (the kernel's peer credentials on the socket). Folders, programs and names a process claims don't decide anything. A tab belongs to the account it runs as.
 
 **What an agent may reach is the OS's answer.**
 
@@ -845,7 +858,7 @@ ctx adds no permission system of its own. An agent is an operating-system accoun
   - This is how one agent looks after others; there is no built-in manager agent. Make one if you want it: `ctx make agent named "foreman"`, then `ctx allow agent "foreman" to read agent "email-agent"`.
 - `ctx allow every agent to read <path>` grants it to the group `ctx-agents`.
 - `ctx forbid …` takes a grant back. `forbid … to write` leaves read access.
-- **Tabs follow files.** An account sees a tab if the tab runs as that account, or if it can read the home of the tab's account. It drives the tab (run, type, press, close, reopen, copy) if it can write that home. You see and drive every agent's tab. No agent ever sees or drives yours, because your tabs run as you.
+- **Tabs follow files.** An account sees a tab if the tab runs as that account, or if it is that account's observer or administrator. Only an administrator, who can write that account's home, drives it (run, type, press, close, reopen, copy). The OS enforces this on the two sockets in the account's data folder. You see and drive every agent's tab. No agent ever sees or drives yours, because it can't open your server's sockets.
 - `ctx show agent "b"` lists `b`'s grants. ctx keeps a note of each grant it made and checks it against the OS every time it shows them, so a change made in Finder or with chmod shows up, and a grant that no longer holds says so.
 
 **`ctx-agent.toml`**, in each agent's home, holds what the OS has no place for: the agent's colour and its limits.
@@ -853,7 +866,7 @@ ctx adds no permission system of its own. An agent is an operating-system accoun
 - `b` owns its home, so it could replace the file with its own. The server therefore believes the file only while its owner isn't `b`. If `b` replaced it, `b`'s tabs don't start until an administrator runs `ctx reset agent "b"`.
 
 **Talking to an agent.** `ctx switch to agent "b"` works like `su`.
-- It opens a tab as `b` in `b`'s home. In CTX.app that tab opens next to the current one and takes the focus. In any other terminal, ctx attaches the terminal to it until its shell exits.
+- It opens a tab in `b`'s own ctx server, in `b`'s home. In CTX.app that tab opens next to the current one and takes the focus. In any other terminal, ctx attaches the terminal to it until its shell exits.
 - From there you run whatever agent program you like.
 - CTX.app has the same thing under File ▸ New Tab As, and in the Agents window.
 - You need no password to switch. An agent may switch only to an agent it administers.
@@ -872,11 +885,12 @@ ctx adds no permission system of its own. An agent is an operating-system accoun
 | `ctx reset agent "b"` | Rewrites `ctx-agent.toml` as yours, with the defaults. |
 | `ctx set up agent "b"` | Installs ctx's hooks and skills for each agent program on its PATH, as `b`, in a tab that closes after. `ctx make agent` does it too. |
 
-**Your session's helpers.** An account has no login session on the screen, so its `open`, `pbcopy` and `xdg-open` can't reach yours. In agents' tabs these names run ctx, and the server does the work in your session:
+**Your session's helpers.** An account has no login session on the screen, so its `open`, `pbcopy` and `xdg-open` can't reach yours. In agents' tabs these names run ctx, which hands the request to the agent's own server. That server passes it to a viewer you have connected to it (CTX.app, or `ctx attach`), and the viewer does the work in your session. The viewer applies these rules itself, because it can't trust the agent's server to:
 - Web and mail links open.
-- A file opens if the agent can read it (it hands the server the open file, not a path) and it isn't a program, script or app.
+- A file opens if the agent can read it (it hands over the open file, not a path) and it isn't a program, script or app.
 - `pbcopy` text goes to your clipboard.
 - `pbpaste` is refused: your clipboard is yours.
+- With no viewer of yours connected, the command fails and says so.
 
 This is how an agent hands its work back to you.
 
@@ -1068,7 +1082,9 @@ at the prompt, not run, so reconnecting is one Enter.
 
 ### Processes
 
-- **One server per user**, started by launchd as a LaunchAgent (`com.ctx.server`). CTX.app
+- **One server per account**, holding that account's tabs and no one else's. An agent's is started
+  by `ctx-fence`'s helper (see "An account's tabs live only in its own server"). Yours is started
+  by launchd as a LaunchAgent (`com.ctx.server`). CTX.app
   registers it with `SMAppService.agent`. When the server isn't running, the CLI starts it through
   CTX.app if there is one (the app it's bundled in, else the one named on the first line of
   `<data>/server-registration`, which the app writes): `CTX --start-server`. Two registrations
@@ -1121,7 +1137,8 @@ stored naively. So:
 ### Protocol
 
 - Unix domain socket at `$TMPDIR/ctx-<uid>/server.sock`. The directory is mode 0700 and the
-  socket 0600.
+  socket 0600. Other accounts use `drive.sock` and `view.sock` in the account's data folder, where
+  file permissions decide who may connect.
 - Length-prefixed messages encoded with `postcard` (compact serde). Types are defined once in
   `ctx-protocol` and shared by the CLI and CTX.app. The protocol carries a version, and the
   server refuses mismatched clients with a clear message.
@@ -1415,6 +1432,17 @@ The sentence parser is hand-written (see Command reference → Implementation no
 14. The split (2026-12-19, see "Terminal, accounts, machine"): `ctx-fence` with the record,
     `apply`, the door and the helper; account and space sentences move out of `ctx`; spaces with
     projects on macOS; maintainer and observer; CTXOS's account code (`ctx-os`) folded into it.
+15. An account's tabs only in its own server (2026-12-27, see "Terminal, accounts, machine").
+    Check first, because the design rests on them: macOS applies access lists when connecting to a
+    Unix socket, and a socket made in an agent's home inherits the home's entries; a server the
+    helper starts doesn't get the helper's Full Disk Access. Then, in order: `drive.sock` and
+    `view.sock`; `ctx switch` through the agent's server; `of agent "b"` and merged lists in the
+    CLI; CTX.app connected to several servers; `open` and `pbcopy` through the viewer; delete the
+    door, `CTX_SOCKET` and `ctx-helper`.
+    Done when, on macOS and Linux: an agent's attempts to connect to your sockets fail with the
+    OS's own permission error; an observer can read a tab but not type into it; an administrator can
+    do both; restarting your server leaves an agent's tabs running; two accounts' tabs with the same
+    number are never confused; and the idle memory of an agent's server is measured and recorded.
 
 ## Testing
 
