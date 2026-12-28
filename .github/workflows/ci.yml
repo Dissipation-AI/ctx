@@ -87,6 +87,7 @@ jobs:
       - name: Update an older install, and fail to in every way (replaces the installed ctx with sudo)
         run: |
           # Five builds: skip the slow optimisations. In a file, since sudo drops the environment.
+          mkdir -p ~/.cargo
           printf '[profile.release]\nlto = false\ncodegen-units = 16\nopt-level = 1\n' >> ~/.cargo/config.toml
           cargo build --release
           scripts/update-e2e.sh
