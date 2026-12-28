@@ -394,6 +394,12 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
                 sys::run(&["rm", "-rf", "--one-file-system", "--", &tmp.display().to_string()])?;
             }
             std::fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            // The folder above may pass access entries on to what's made in it: they'd let others
+            // into a private folder as soon as its access list is opened for anyone.
+            let made = node(&tmp)?;
+            for who in made.named().map_err(|e| format!("{}: {e}", tmp.display()))? {
+                made.set(who, None, false).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            }
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
             if *skel && Path::new("/etc/skel").is_dir() {
                 // Root copies into a folder only root may enter yet; then it's handed over.

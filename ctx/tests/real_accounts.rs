@@ -136,12 +136,12 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     }
 
     // Your server's folder is one anybody can enter, so what refuses an agent is the sockets' own
-    // permissions and not a closed folder on the way.
-    let open_dir = PathBuf::from(format!("/tmp/ctx-real-{tag}"));
-    let _ = std::fs::remove_dir_all(&open_dir);
-    std::fs::create_dir_all(&open_dir).unwrap();
+    // permissions and not a closed folder on the way. (On Linux an agent has a /tmp of its own.)
+    let parent = if cfg!(target_os = "macos") { "/private/tmp" } else { "/var/lib" };
+    let open_dir = PathBuf::from(format!("{parent}/ctx-real-{tag}"));
+    let made_dir = run("sudo", &["-n", "install", "-d", "-o", &me(), open_dir.to_str().unwrap()]);
+    assert!(made_dir.1, "{}", made_dir.0);
     std::fs::set_permissions(&open_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::write(open_dir.join("connect.py"), CONNECT).unwrap();
     // SAFETY: the only test in this file; nothing else reads the environment concurrently.
     unsafe { std::env::set_var("TMPDIR", &open_dir) };
     let mut s = Server::start_with("r", &[("CTX_ACCOUNTS", &format!("{a},{b}"))]);
@@ -172,7 +172,9 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     // the OS's own error.
     let connect = |from: &Tab, paths: &[PathBuf]| {
         let paths: String = paths.iter().map(|p| format!(" '{}'", p.display())).collect();
-        from.run(&format!("python3 {}/connect.py{paths}", open_dir.display()))
+        // Inline: an agent's fence may keep it from reading a file there.
+        let script: String = CONNECT.bytes().map(|b| format!("{b:02x}")).collect();
+        from.run(&format!("python3 -c 'exec(bytes.fromhex(\"{script}\"))'{paths}"))
     };
     let mut yours = Vec::new();
     find_sockets(&s.dir, &mut yours);
@@ -206,12 +208,15 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     let home = |n: &str| PathBuf::from(run("sh", &["-c", &format!("eval echo ~{n}")]).0.trim());
     let data = home(b).join("Library/Application Support/ctx");
     let theirs = [data.join("drive/drive.sock"), data.join("view/view.sock")];
-    assert_eq!(connect(&ta, &theirs).matches("EACCES").count(), 2);
+    let o = connect(&ta, &theirs);
+    assert_eq!(o.matches("EACCES").count(), 2, "{o}");
     let on_b = |what: &str| format!("{what} tab {} of agent {b}", tb.number);
     ta.refused(&on_b("read"));
 
     // Observing: it reads, and can't type.
+    // (A change to what an account reaches ends what it was running, so its tab is opened again.)
     fence(&["allow", "agent", a, "to", "observe", "agent", b]);
+    let ta = Tab::open(&s, a);
     assert!(wait_for(|| ta.ctx(&on_b("read")).contains("marker-of-b")), "{}", ta.ctx(&on_b("read")));
     assert!(ta.ctx("list tabs").contains(&format!("of agent \"{b}\"")), "{}", ta.ctx("list tabs"));
     let o = connect(&ta, &theirs);
@@ -226,6 +231,7 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
 
     // Administering: both.
     fence(&["allow", "agent", a, "to", "write", home(b).to_str().unwrap()]);
+    let ta = Tab::open(&s, a);
     let typing = format!("run in tab {} of agent {b} 'id -un'", tb.number);
     assert!(wait_for(|| ta.ctx(&typing).lines().any(|l| l == b)), "{}", ta.ctx(&typing));
     assert!(ta.ctx(&on_b("read")).contains("marker-of-b"));
@@ -233,18 +239,20 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     // Taken back, both ways, for a connection too.
     fence(&["forbid", "agent", a, "to", "read", home(b).to_str().unwrap()]);
     fence(&["forbid", "agent", a, "to", "observe", "agent", b]);
+    let ta = Tab::open(&s, a);
     assert!(wait_for(|| connect(&ta, &theirs).matches("EACCES").count() == 2), "{}", connect(&ta, &theirs));
     ta.refused(&on_b("read"));
 
     // Your server stops and starts again; the agents' tabs run on.
     let shell = ta.run("echo $$");
+    let number = ta.number.clone();
     s.stop();
     s.spawn();
-    let ta = Tab { s: &s, agent: a, number: ta_number(&list, a) };
+    let ta = Tab { s: &s, agent: a, number };
     assert_eq!(ta.run("echo $$"), shell, "the agent's shell is another one");
 
     // What a server costs, idle, and whose permissions it runs with.
-    let (pids, _) = run("pgrep", &["-U", run("id", &["-u", a]).0.trim(), "-f", "ctx server"]);
+    let (pids, _) = run("sudo", &["-n", "pgrep", "-U", run("id", &["-u", a]).0.trim(), "-f", "ctx server"]);
     let pid = pids.lines().next().expect("the agent's server").to_string();
     std::thread::sleep(Duration::from_secs(3));
     if cfg!(target_os = "macos") {
@@ -259,15 +267,7 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
         eprintln!("{a}'s idle server: {}", o.trim());
     }
     drop(s);
-    let _ = std::fs::remove_dir_all(&open_dir);
-}
-
-/// The number of `agent`'s first tab in a list.
-fn ta_number(list: &str, agent: &str) -> String {
-    let of = format!("of agent \"{agent}\"");
-    let line = list.lines().find(|l| l.contains(&of)).expect("the agent's tab");
-    let after = line.split("tab ").nth(1).unwrap();
-    after.split_whitespace().next().unwrap().to_string()
+    run("sudo", &["-n", "rm", "-r", open_dir.to_str().unwrap()]);
 }
 
 fn find_sockets(d: &std::path::Path, out: &mut Vec<PathBuf>) {

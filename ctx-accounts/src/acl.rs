@@ -1283,8 +1283,12 @@ mod imp {
     }
 
     pub fn allow_passing(fd: RawFd, st: &libc::stat, who: Who) -> io::Result<()> {
-        if access_of(fd, who)?.is_some() {
-            return Ok(());
+        let refused = read(fd, ACCESS)?.is_some_and(|es| es.iter().any(|e| is(e, who) && e.perm == 0));
+        match access_of(fd, who)? {
+            // Cut to nothing by the folder's mode (a chmod 700 after the grant), not refused.
+            Some(Access::Nothing) if !refused => {}
+            Some(_) => return Ok(()),
+            None => {}
         }
         let mut acc = read_effective(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
         acc.retain(|e| !is(e, who));
@@ -1649,6 +1653,10 @@ mod tests {
             assert_eq!(access_of(&p, who).unwrap(), None);
         }
         // Passing through adds search only, and isn't a grant.
+        allow_passing(&d, who).unwrap();
+        assert_eq!(access_of(&d, who).unwrap(), None);
+        // Again after a chmod 700, which on Linux cuts every entry to nothing.
+        std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         allow_passing(&d, who).unwrap();
         assert_eq!(access_of(&d, who).unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);

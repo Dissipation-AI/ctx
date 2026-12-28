@@ -51,6 +51,17 @@ fn a_line_bash_refuses_ends_the_run() {
 }
 
 #[test]
+fn a_prompt_drawn_again_around_a_typed_line_is_not_a_refusal() {
+    // A line editor may draw its prompt again, marks and all, while a line is being put in (bash
+    // does for long ones). Only a prompt further down says the shell is done with the line.
+    let s = Server::start("redraw");
+    s.ctx(&["open", "tab", "named", "R", "at", "/tmp"]).ok();
+    let widget = "again() { zle .bracketed-paste; zle reset-prompt; zle -R; sleep 0.3; }; zle -N bracketed-paste again";
+    s.ctx(&["run", "in", "R", widget]).ok();
+    assert_eq!(s.ctx(&["run", "in", "R", "echo once"]).ok().stdout, "once\n");
+}
+
+#[test]
 fn refusals_say_what_to_do_instead() {
     let s = Server::start("refuse");
     s.ctx(&["open", "tab", "named", "Busy", "at", "/tmp"]).ok();

@@ -431,8 +431,15 @@ impl Tab {
                 if self.running.is_empty() {
                     self.term.reset_program_modes();
                 }
-                self.at_prompt = true;
+                let row = |pin: &Option<Pin>, t: &dyn Terminal| pin.as_ref().and_then(|p| t.pin_row(p));
+                let before = row(&self.prompt_pin, &*self.term);
                 self.prompt_pin = self.term.pin_cursor_row();
+                // The same prompt drawn again where it was, around the line being typed (bash does
+                // that for long ones): nothing ended.
+                if self.at_prompt && before.is_some() && before == row(&self.prompt_pin, &*self.term) {
+                    return;
+                }
+                self.at_prompt = true;
                 self.contributors.clear();
                 self.typing = false;
                 fx.prompt = true;
