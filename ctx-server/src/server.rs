@@ -873,7 +873,7 @@ impl Server {
                 let busy: Vec<u64> = self.tabs.values().filter(|t| t.busy()).map(|t| t.number).collect();
                 let message = format!(
                     "The running ctx server is version {} (protocol {}), and this ctx is version {} (protocol {}). {}",
-                    env!("CARGO_PKG_VERSION"),
+                    VERSION,
                     PROTOCOL_VERSION,
                     hello.client_version,
                     hello.protocol,
@@ -886,7 +886,7 @@ impl Server {
                 self.send(
                     key,
                     &Welcome::VersionMismatch {
-                        server_version: env!("CARGO_PKG_VERSION").into(),
+                        server_version: VERSION.into(),
                         server_protocol: PROTOCOL_VERSION,
                         message,
                         busy_tabs: busy,
@@ -930,10 +930,7 @@ impl Server {
                     c.mode = Mode::App(Vec::new());
                 }
             }
-            self.send(
-                key,
-                &Welcome::Accepted { server_version: env!("CARGO_PKG_VERSION").into(), server_pid: std::process::id() },
-            );
+            self.send(key, &Welcome::Accepted { server_version: VERSION.into(), server_pid: std::process::id() });
             return;
         }
         let mode = self.clients.get(&key).map(|c| c.mode.clone()).unwrap_or(Mode::Requests);
@@ -1765,7 +1762,7 @@ impl Server {
             .unwrap_or(0)
             + std::fs::metadata(self.paths.index()).map(|m| m.len()).unwrap_or(0);
         Status {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: VERSION.into(),
             protocol: PROTOCOL_VERSION,
             pid: std::process::id(),
             uptime_seconds: self.started.elapsed().as_secs(),

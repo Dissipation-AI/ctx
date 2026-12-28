@@ -65,6 +65,32 @@ jobs:
       - name: ctx-fence on a Mac (makes and deletes a throwaway agent with sudo)
         run: ctx-fence/dist/macos/selftest.sh
 
+  update:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Zig (on PATH, as `ctx update` builds from a login shell)
+        run: |
+          curl -sSL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          sudo mkdir -p /usr/local/bin
+          sudo ln -s "$RUNNER_TEMP/zig-aarch64-macos-${ZIG_VERSION}/zig" /usr/local/bin/zig
+
+      - name: Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Update an older install, and fail to in every way (replaces the installed ctx with sudo)
+        run: |
+          # Five builds: skip the slow optimisations. In a file, since sudo drops the environment.
+          printf '[profile.release]\nlto = false\ncodegen-units = 16\nopt-level = 1\n' >> ~/.cargo/config.toml
+          cargo build --release
+          scripts/update-e2e.sh
+
   linux:
     runs-on: ubuntu-24.04
     steps:

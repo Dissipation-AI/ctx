@@ -193,7 +193,7 @@ pub fn ask(req: &HelperRequest) -> Result<HelperReply, String> {
     match serde_json::from_str::<SpawnReply>(&answer) {
         Ok(SpawnReply::Refused { message }) => Ok(HelperReply::Refused {
             message: format!(
-                "{message} (The installed helper is older than this ctx; an administrator reinstalls it: sudo scripts/install.sh <you>.)"
+                "{message} (The installed helper is older than this ctx. This puts them on one version: sudo ctx update)"
             ),
         }),
         _ => Err(format!("the ctx helper's answer didn't make sense: {}", answer.trim())),

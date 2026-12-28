@@ -130,6 +130,9 @@ pub enum Command {
     Restart {
         without_asking: bool,
     },
+    Update {
+        without_asking: bool,
+    },
     RunServer,
     Mcp,
     /// Agents' accounts: making, sharing, limiting, switching.
@@ -1167,6 +1170,7 @@ fn to_command(parts: &Parts) -> Result<Command, ParseError> {
             }
         }
         "restart" => Command::Restart { without_asking: flag(parts, P::WithoutAsking) },
+        "update" => Command::Update { without_asking: flag(parts, P::WithoutAsking) },
         "help" => Command::Help(text_of(&parts.object)),
         "server" => Command::RunServer,
         "mcp" => Command::Mcp,
@@ -1704,6 +1708,8 @@ mod tests {
         assert_eq!(p(r#"remove launcher "sysadmin""#).command, Command::RemoveLauncher { name: "sysadmin".into() });
         assert_eq!(p(r#"rebuild launcher sysadmin"#).command, Command::RebuildLauncher { name: "sysadmin".into() });
         assert_eq!(p("restart server").command, Command::Restart { without_asking: false });
+        assert_eq!(p("update").command, Command::Update { without_asking: false });
+        assert_eq!(p("update without asking").command, Command::Update { without_asking: true });
         assert_eq!(p("attach to tab 4").command, Command::Attach { tab: TabRef::Number(4) });
         assert_eq!(
             p(r#"ask "why?" about tab 212"#).command,

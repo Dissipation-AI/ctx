@@ -3,7 +3,7 @@
 
 _ctx() {
   local -a verbs
-  verbs=(list read find ask status open close rename move clear reopen forget run type press wait show attach install remove mcp make rebuild restart help)
+  verbs=(list read find ask status open close rename move clear reopen forget run type press wait show attach install remove mcp make rebuild restart update help)
   if (( CURRENT == 2 )); then
     compadd -- $verbs
     return
@@ -35,6 +35,7 @@ _ctx() {
     make 'allowing as at for launcher named signed'
     rebuild 'as launcher'
     restart 'as server without'
+    update 'as without'
     help ''
   )
   tab_after=(
@@ -62,6 +63,7 @@ _ctx() {
     make ''
     rebuild ''
     restart ''
+    update ''
     help ''
   )
   if [[ " ${tab_after[$verb]} " == *" $prev "* ]]; then

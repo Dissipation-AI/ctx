@@ -68,7 +68,7 @@ fn me() -> Account {
 }
 
 /// Whether ctx runs as an agent (an account in ctx-agents) rather than as the person.
-fn running_as_agent() -> bool {
+pub(crate) fn running_as_agent() -> bool {
     accounts::is_agent(&me())
 }
 

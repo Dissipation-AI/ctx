@@ -1,0 +1,515 @@
+//! `ctx update`: every installed piece of ctx, moved together to the newest versions that passed
+//! CI. Fetching and building happen as you, in your cache folder, and change nothing installed.
+//! `sudo ctx update` does that part too (as you, not as root) and then has the new set install
+//! itself (`install.rs`), so `sudo` has its password before anything starts, and nothing here
+//! ever asks for one.
+
+pub mod install;
+pub mod pieces;
+
+use crate::exec::{Caller, Out, message};
+use ctx_cli::parse::Format;
+use ctx_protocol::helper::HELPER_VERSION;
+use ctx_protocol::with_schema;
+use install::Owner;
+use pieces::{Commits, Places, app_program, build_of};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const INSTALL: &str = "sudo ctx update";
+/// A whole build takes a few minutes; one stuck on a download never ends by itself.
+const BUILD_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Ctrl-C, or the terminal going away, during the build: it's in its own process group, so it has
+/// to be stopped by hand.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The account's login shell, for the programs only its own PATH has (cargo, zig, claude).
+pub fn login_shell_of(name: &str) -> String {
+    let found = std::ffi::CString::new(name).ok().and_then(|n| {
+        // SAFETY: getpwnam returns static storage or null; copied out at once.
+        unsafe {
+            let pw = libc::getpwnam(n.as_ptr());
+            (!pw.is_null() && !(*pw).pw_shell.is_null())
+                .then(|| std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned())
+        }
+    });
+    found.filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// Where sets are fetched and built: a cache, which may be deleted at any time.
+fn cache() -> PathBuf {
+    let home = PathBuf::from(ctx_server::sys::home());
+    if ctx_protocol::config::Paths::is_custom() {
+        return crate::client::paths().data.join("update");
+    }
+    match std::env::var_os("XDG_CACHE_HOME").filter(|c| !c.is_empty()) {
+        Some(c) => PathBuf::from(c).join("ctx/update"),
+        None if cfg!(target_os = "macos") => home.join("Library/Caches/ctx/update"),
+        None => home.join(".cache/ctx/update"),
+    }
+}
+
+/// Checkouts to build from as they are, instead of what passed CI on GitHub: a folder holding
+/// `ctx`, `ctx-app` and `bro`. For trying unmerged work, and for tests.
+fn local_checkouts() -> Option<PathBuf> {
+    std::env::var_os("CTX_UPDATE_FROM").filter(|f| !f.is_empty()).map(PathBuf::from)
+}
+
+enum Prepared {
+    /// Built and checked, in this folder.
+    Ready {
+        set: PathBuf,
+        commits: Commits,
+        restart: bool,
+    },
+    UpToDate,
+}
+
+/// `ctx update` and `sudo ctx update`.
+pub fn run(without_asking: bool, format: Format, caller: Caller) -> Out {
+    let mut out = Out::default();
+    let refuse = |out: Out, m: &str| {
+        let mut out = out;
+        out.ctx_error = true;
+        match format {
+            Format::Text => out.err(m),
+            _ => message(&mut out, m, format),
+        }
+        out.code(1)
+    };
+    if caller == Caller::Mcp {
+        return refuse(
+            out,
+            &format!("Updating ctx needs a terminal and an administrator. Ask the person to run: {INSTALL}"),
+        );
+    }
+    if std::env::current_exe().is_ok_and(|p| p.starts_with("/usr/bin")) {
+        return refuse(
+            out,
+            "This ctx came with the system's ctx package, which updates it (on CTXOS, with the system).",
+        );
+    }
+    if ctx_server::sys::uid() == 0 {
+        return match as_root(without_asking) {
+            Ok(code) => out.code(code),
+            Err(e) => refuse(out, &format!("Nothing was changed: {e}")),
+        };
+    }
+    if crate::accounts::running_as_agent() {
+        return refuse(out, &format!("Only the person this computer belongs to can update ctx: {INSTALL}"));
+    }
+    match prepare() {
+        Err(e) => refuse(out, &format!("Nothing was changed: {e}")),
+        Ok(Prepared::UpToDate) => {
+            let now = pieces::installed(&Places::new(), Path::new(&ctx_server::sys::home()));
+            match format {
+                Format::Text => {
+                    out.line("ctx is up to date.");
+                    pieces::lines(&now).iter().for_each(|l| out.line(l));
+                }
+                _ => print_json(&mut out, json!({"state": "up_to_date", "run": null, "installed": now}), format),
+            }
+            out
+        }
+        Ok(Prepared::Ready { commits, restart, .. }) => {
+            match format {
+                Format::Text => {
+                    out.line(format!("Ready to install: {}.", words(&commits)));
+                    out.line(if restart {
+                        "It has to restart the ctx server, and asks before it does."
+                    } else {
+                        "Open tabs keep running."
+                    });
+                    out.line(format!("Install it with: {INSTALL}"));
+                }
+                _ => print_json(
+                    &mut out,
+                    json!({"state": "ready", "run": INSTALL, "commits": commits, "restarts_server": restart}),
+                    format,
+                ),
+            }
+            out
+        }
+    }
+}
+
+fn print_json(out: &mut Out, v: serde_json::Value, format: Format) {
+    message_value(out, with_schema(v), format);
+}
+
+fn message_value(out: &mut Out, v: serde_json::Value, format: Format) {
+    if format == Format::Toon {
+        out.line(ctx_protocol::toon::encode(&v));
+    } else {
+        out.line(serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+}
+
+fn words(c: &Commits) -> String {
+    let short = |c: &str| c.chars().take(7).collect::<String>();
+    let mut w = format!("ctx {}", short(&c.ctx));
+    for (n, c) in [("CTX.app", &c.ctx_app), ("bro", &c.bro)] {
+        if let Some(c) = c {
+            w.push_str(&format!(", {n} {}", short(c)));
+        }
+    }
+    w
+}
+
+/// Root: have the owner's own account fetch and build, then become the new set's installer.
+fn as_root(without_asking: bool) -> Result<i32, String> {
+    use std::os::unix::process::CommandExt;
+    let owner = Owner::find(&Places::new())?;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    // `env` carries what sudo would drop.
+    let mut c = owner.command(Path::new("/usr/bin/env"));
+    if let Some(f) = local_checkouts() {
+        c.arg(format!("CTX_UPDATE_FROM={}", f.display()));
+    }
+    c.arg(&me).arg("update-prepare").stdout(Stdio::piped());
+    let o = c.spawn().and_then(|c| c.wait_with_output()).map_err(|e| format!("{c:?}: {e}"))?;
+    if !o.status.success() {
+        // It said why.
+        return Ok(1);
+    }
+    let set = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    if set.is_empty() {
+        println!("ctx is up to date. `ctx status` shows the installed versions.");
+        return Ok(0);
+    }
+    let mut c = Command::new(Path::new(&set).join("bin/ctx"));
+    c.args(["update-install", &set]);
+    if without_asking {
+        c.arg("--without-asking");
+    }
+    Err(format!("couldn't start the new ctx: {}", c.exec()))
+}
+
+/// `ctx update-prepare`, run as the owner by `sudo ctx update`: prints the set's folder, or
+/// nothing when there's nothing to install.
+pub fn prepare_main() -> i32 {
+    match prepare() {
+        Ok(Prepared::Ready { set, commits, .. }) => {
+            eprintln!("Built {}.", words(&commits));
+            println!("{}", set.display());
+            0
+        }
+        Ok(Prepared::UpToDate) => 0,
+        Err(e) => {
+            eprintln!("Nothing was changed: {e}");
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fetching
+// ---------------------------------------------------------------------------------------------
+
+fn run_quiet(cmd: &mut Command) -> Result<String, String> {
+    let o = cmd.stdin(Stdio::null()).output().map_err(|e| format!("couldn't run {:?}: {e}", cmd.get_program()))?;
+    if o.status.success() {
+        return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string());
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    Err(err.trim().lines().last().unwrap_or("it failed").to_string())
+}
+
+fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
+    run_quiet(Command::new("git").arg("-C").arg(folder).args(args).env("GIT_TERMINAL_PROMPT", "0"))
+}
+
+/// The newest commit on the repository's `main` whose CI run passed.
+fn newest_passed(repo: &str) -> Result<String, String> {
+    let url = format!(
+        "https://api.github.com/repos/Dissipation-AI/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1"
+    );
+    let body = run_quiet(Command::new("curl").args(["-fsS", "--max-time", "30", "--retry", "2", &url]))
+        .map_err(|e| format!("couldn't ask GitHub which {repo} passed its checks: {e}"))?;
+    passed_commit(&body).ok_or(format!("GitHub lists no version of {repo} that passed its checks"))
+}
+
+fn passed_commit(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let sha = v["workflow_runs"][0]["head_sha"].as_str()?;
+    (sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| sha.to_string())
+}
+
+/// Fetch `repo` into `folder` and check out the commit to install; returns it. `installed` (when
+/// known) is never replaced by an older commit of `main`: CI may still be running on it.
+fn fetch(repo: &str, folder: &Path, installed: Option<&str>) -> Result<String, String> {
+    if git(folder, &["rev-parse", "--git-dir"]).as_deref() != Ok(".git") {
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        git(folder, &["init", "-q"])?;
+    }
+    let commit = if let Some(from) = local_checkouts() {
+        let from = from.join(repo).display().to_string();
+        git(folder, &["fetch", "-q", &from, "HEAD"]).map_err(|e| format!("couldn't fetch {from}: {e}"))?;
+        git(folder, &["rev-parse", "FETCH_HEAD"])?
+    } else {
+        let passed = newest_passed(repo)?;
+        let url = format!("https://github.com/Dissipation-AI/{repo}.git");
+        git(folder, &["fetch", "-q", &url, "+refs/heads/main:refs/remotes/origin/main"])
+            .map_err(|e| format!("couldn't fetch {repo} from GitHub: {e}"))?;
+        let within = |a: &str, b: &str| git(folder, &["merge-base", "--is-ancestor", a, b]).is_ok();
+        if !within(&passed, "refs/remotes/origin/main") {
+            return Err(format!("{repo} {passed} passed its checks but isn't on main any more"));
+        }
+        match installed.and_then(|i| git(folder, &["rev-parse", "--verify", "-q", &format!("{i}^{{commit}}")]).ok()) {
+            Some(i) if i != passed && within(&passed, &i) && within(&i, "refs/remotes/origin/main") => {
+                eprintln!("The installed {repo} is newer than the newest that passed its checks; keeping it.");
+                i
+            }
+            _ => passed,
+        }
+    };
+    git(folder, &["checkout", "-q", "--detach", "-f", &commit])
+        .map_err(|e| format!("couldn't check out {repo}: {e}"))?;
+    Ok(commit)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Building
+// ---------------------------------------------------------------------------------------------
+
+fn same(a: &str, full: &str) -> bool {
+    a.len() >= 7 && full.starts_with(a)
+}
+
+/// Fetch, build and check the newest set, without touching anything installed.
+fn prepare() -> Result<Prepared, String> {
+    let dir = cache();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let _lock = ctx_server::sys::hold_lock(&dir.join("lock"))
+        .map_err(|_| "another `ctx update` is building right now".to_string())?;
+    let places = Places::new();
+    let app = places.app(Path::new(&ctx_server::sys::home()));
+    let ctx_now = build_of(&places.ctx).or_else(|| Some(app.as_ref()?).and_then(|a| build_of(&app_program(a))));
+    let app_now = app.as_ref().and_then(|a| build_of(&app_program(a)));
+
+    eprintln!("Looking for the newest versions...");
+    let src = dir.join("src");
+    let ctx = fetch("ctx", &src.join("ctx"), ctx_now.as_ref().map(|b| b.ctx.as_str()))?;
+    let (mut ctx_app, mut bro) = (None, None);
+    if app.is_some() {
+        ctx_app = Some(fetch("ctx-app", &src.join("ctx-app"), app_now.as_ref().map(|b| b.commit()))?);
+        bro = Some(fetch("bro", &src.join("bro"), None)?);
+    }
+    let commits = Commits { ctx, ctx_app, bro };
+    let running = pieces::running();
+    let receipt = std::fs::read(places.receipt())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| serde_json::from_value::<Commits>(v["commits"].clone()).ok());
+    let current = receipt.as_ref() == Some(&commits)
+        && !places.journal().exists()
+        && (!places.ctx.exists() || ctx_now.as_ref().is_some_and(|b| same(&b.ctx, &commits.ctx)))
+        && app_now.as_ref().is_none_or(|b| {
+            same(&b.ctx, &commits.ctx) && commits.ctx_app.as_ref().is_some_and(|c| same(b.commit(), c))
+        })
+        && app.is_some() == app_now.is_some()
+        && running.helper.is_none_or(|h| h == HELPER_VERSION);
+    if current {
+        return Ok(Prepared::UpToDate);
+    }
+
+    let set = dir.join("ready");
+    let ready = std::fs::read(set.join("set.json")).ok().and_then(|b| serde_json::from_slice::<Commits>(&b).ok());
+    if ready.as_ref() != Some(&commits) {
+        eprintln!("Building {} (a few minutes the first time)...", words(&commits));
+        build(&dir, &src, app.is_some())?;
+        eprintln!("Checking the build...");
+        let new = dir.join("ready.new");
+        stage(&src, &new, &commits)?;
+        let _ = std::fs::remove_dir_all(&set);
+        std::fs::rename(&new, &set).map_err(|e| format!("{}: {e}", set.display()))?;
+    }
+    let new = build_of(&set.join("bin/ctx")).ok_or("the new ctx doesn't run")?;
+    let restart = running.server_protocol.is_some_and(|p| p != new.protocol);
+    Ok(Prepared::Ready { set, commits, restart })
+}
+
+fn build(dir: &Path, src: &Path, app: bool) -> Result<(), String> {
+    let log_path = dir.join("build.log");
+    let log = std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let ctx = "cd \"$CTX_UPDATE_SRC/ctx\" && cargo build --release --locked";
+    let script = if app {
+        format!("unset CARGO_TARGET_DIR; (cd \"$CTX_UPDATE_SRC/ctx-app\" && cargo xtask bundle) && {ctx}")
+    } else {
+        format!("unset CARGO_TARGET_DIR; {ctx}")
+    };
+    // In a group of its own, so running out of time ends the compilers too.
+    use std::os::unix::process::CommandExt;
+    // Your login shell knows where cargo and zig are; this process may have been started without it.
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(s, stop as *const () as libc::sighandler_t);
+        }
+    }
+    let mut build = Command::new("nice")
+        .args(["-n", "10"])
+        .arg(login_shell_of(&ctx_server::sys::username()))
+        .args(["-lc", &format!("/bin/sh -c '{script}'")])
+        .env("CTX_UPDATE_SRC", src)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("couldn't start the build: {e}"))?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = build.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        let stopped = STOP.load(std::sync::atomic::Ordering::Relaxed);
+        if stopped || start.elapsed() > BUILD_LIMIT {
+            ctx_server::sys::kill_group(build.id() as i32, libc::SIGKILL);
+            let _ = build.wait();
+            return Err(if stopped {
+                "stopped".into()
+            } else {
+                format!(
+                    "the build took over {} minutes and was stopped. A firewall may be holding one of its downloads. Its output: {}",
+                    BUILD_LIMIT.as_secs() / 60,
+                    log_path.display()
+                )
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let end = lines[lines.len().saturating_sub(15)..].join("\n  ");
+    Err(format!("the build failed. The end of {}:\n  {end}", log_path.display()))
+}
+
+/// Gather what was built into `set`, and try it: every program says it's the right build, and a
+/// server of its own opens a tab.
+fn stage(src: &Path, set: &Path, commits: &Commits) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(set);
+    let io = |e: std::io::Error| format!("couldn't gather the build: {e}");
+    std::fs::create_dir_all(set.join("bin")).map_err(io)?;
+    let built = src.join("ctx/target/release");
+    for b in ["ctx", "ctx-launch", "ctx-helper", "ctx-fence"] {
+        std::fs::copy(built.join(b), set.join("bin").join(b)).map_err(io)?;
+    }
+    run_quiet(
+        Command::new("cp").arg("-R").arg(src.join("ctx/integrations/ctx-skills/skills")).arg(set.join("skills")),
+    )?;
+    let mut programs = vec![set.join("bin/ctx")];
+    if commits.ctx_app.is_some() {
+        let app = set.join("CTX.app");
+        run_quiet(Command::new("/usr/bin/ditto").arg(src.join("ctx-app/target/CTX.app")).arg(&app))?;
+        run_quiet(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app))?;
+        programs.push(app.join("Contents/Resources/bin/ctx"));
+        programs.push(app_program(&app));
+    }
+    let mut protocols = Vec::new();
+    for p in &programs {
+        let b = build_of(p).ok_or(format!("the new {} doesn't say what it is", p.display()))?;
+        if !same(&b.ctx, &commits.ctx) {
+            return Err(format!("the new {} is from ctx {}, not {}", p.display(), b.ctx, commits.ctx));
+        }
+        protocols.push(b.protocol);
+    }
+    if protocols.iter().any(|p| *p != protocols[0]) {
+        return Err(format!("the new pieces speak different protocols: {protocols:?}"));
+    }
+    try_out(&set.join("bin/ctx"))?;
+    std::fs::write(set.join("set.json"), serde_json::to_vec_pretty(commits).map_err(|e| e.to_string())?).map_err(io)
+}
+
+/// Start the new server in a folder of its own, open a tab in it, and stop it.
+fn try_out(ctx: &Path) -> Result<(), String> {
+    let home = std::env::temp_dir().join(format!("ctx-try-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let command = |args: &[&str]| {
+        let mut c = Command::new(ctx);
+        c.args(args).env("CTX_HOME", &home).env("CTX_ASSIST", "off").env_remove("CTX_TAB").env_remove("CTX_SOCKET");
+        c.stdin(Stdio::null());
+        c
+    };
+    let log = std::fs::File::create(home.join("log")).map_err(|e| e.to_string())?;
+    let mut server =
+        command(&["server"]).stdout(Stdio::null()).stderr(log).spawn().map_err(|e| format!("the new server: {e}"))?;
+    let start = Instant::now();
+    let result = loop {
+        match run_quiet(&mut command(&["open", "tab", "named", "Try", "at", "/"])) {
+            Ok(_) => break run_quiet(&mut command(&["status"])).map(|_| ()),
+            Err(e) if start.elapsed() > Duration::from_secs(10) || !matches!(server.try_wait(), Ok(None)) => {
+                let said = std::fs::read_to_string(home.join("log")).unwrap_or_default();
+                break Err(format!("the new server doesn't work: {e} {}", said.trim()));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    ctx_server::sys::kill(server.id() as i32, libc::SIGTERM);
+    let start = Instant::now();
+    while matches!(server.try_wait(), Ok(None)) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&home);
+    result
+}
+
+/// What `ctx status` adds to the server's own answer: the installed pieces.
+pub fn add_to_status(mut out: Out, format: Format) -> Out {
+    if !pieces::applies() {
+        return out;
+    }
+    let now = pieces::installed(&Places::new(), Path::new(&ctx_server::sys::home()));
+    match format {
+        Format::Text => pieces::lines(&now).iter().for_each(|l| out.line(l)),
+        // The answer, or the error, is one object: the pieces go in it.
+        Format::Json | Format::Toon => {
+            let parsed = if format == Format::Json { serde_json::from_str(&out.stdout).ok() } else { None };
+            let v: Option<serde_json::Value> = parsed;
+            if let Some(serde_json::Value::Object(mut m)) = v {
+                m.insert("installed".into(), json!(now));
+                out.stdout.clear();
+                message_value(&mut out, serde_json::Value::Object(m), format);
+            } else {
+                out.stdout.push_str(&ctx_protocol::toon::encode(&json!({ "installed": now })));
+                out.stdout.push('\n');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_whole_commit_counts_as_passed() {
+        let sha = "7797c961665c0bc7171de9d72f6151e1b6e13338";
+        assert_eq!(passed_commit(&format!(r#"{{"workflow_runs":[{{"head_sha":"{sha}"}}]}}"#)).as_deref(), Some(sha));
+        assert_eq!(passed_commit(r#"{"total_count":0,"workflow_runs":[]}"#), None);
+        assert_eq!(passed_commit(r#"{"workflow_runs":[{"head_sha":"--upload-pack=x"}]}"#), None);
+        assert_eq!(passed_commit("rate limited"), None);
+    }
+
+    #[test]
+    fn short_commits_match_their_whole_one() {
+        assert!(same("7797c961665c", "7797c961665c0bc7171de9d72f6151e1b6e13338"));
+        assert!(!same("", "7797c961665c0bc7171de9d72f6151e1b6e13338"));
+        assert!(!same("unknown", "7797c961665c0bc7171de9d72f6151e1b6e13338"));
+    }
+}

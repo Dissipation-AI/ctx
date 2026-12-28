@@ -2,7 +2,7 @@
 //! `ctx mcp` returns it to the agent.
 
 use crate::client::{self, Connection};
-use crate::{ask, instructions, integrations, launchers};
+use crate::{ask, instructions, integrations, launchers, update};
 use ctx_cli::parse::{self, Command, Format, Sentence};
 use ctx_cli::render::{self, Style};
 use ctx_cli::{grammar, help};
@@ -62,6 +62,21 @@ pub fn run(args: &[String], caller: Caller) -> Out {
     // Asked by a scoped launcher inside a ctx tab; not a sentence.
     if caller == Caller::Cli && args.len() == 2 && args[0] == "launcher-check" {
         return launchers::check(&args[1]);
+    }
+    // What this build is, and `ctx update`'s own steps (see update/); not sentences.
+    if caller == Caller::Cli {
+        match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["--version"] => {
+                let mut out = Out::default();
+                out.line(update::pieces::version_line());
+                return out;
+            }
+            ["update-prepare"] => return Out::default().code(update::prepare_main()),
+            ["update-install", ..] => return Out::default().code(update::install::main(&args[1..])),
+            ["update-probe"] => return Out::default().code(update::install::probe_main()),
+            ["update-restart-server", p] => return Out::default().code(update::install::restart_server_main(p)),
+            _ => {}
+        }
     }
     // Claude Code's shell wrapper (integrations/claude/bin/ctx-shell); not a sentence.
     if caller == Caller::Cli && args.len() == 3 && args[0] == "hook" && args[1] == "claude-shell" {
@@ -268,6 +283,10 @@ fn execute(s: Sentence, caller: Caller) -> Out {
                 out.code(1)
             }
         },
+        Command::Server(Request::Status) => {
+            update::add_to_status(server_request(s.canonical, Request::Status, format, caller), format)
+        }
+        Command::Update { without_asking } => update::run(without_asking, format, caller),
         Command::Server(req) => server_request(s.canonical, req, format, caller),
         Command::Attach { tab } => {
             if caller == Caller::Mcp {

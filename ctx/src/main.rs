@@ -13,6 +13,7 @@ mod integrations;
 mod launchers;
 mod piped;
 mod sessions;
+mod update;
 
 use std::io::Write;
 
