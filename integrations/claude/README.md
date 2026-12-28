@@ -10,10 +10,13 @@ A plugin that makes ctx Claude Code's shell:
   session's folder on first use), then tells Claude the folder the tab ended in. Anything else
   (hooks, the status line, MCP servers, a single ctx sentence) runs as it would have.
 - `hooks/hooks.json` adds a `PreToolUse` hook on `Bash`, `ctx hook claude`, that only notes each
-  call's options for the wrapper: the Bash tool's timeout becomes `within`, and a background
-  command runs `… without waiting` in its own copy of the session tab, named for the command
+  call's options for the wrapper: whether it's a background call, how long Claude
+  waits, and which subagent made it. A background command runs in its own copy of the session tab, named for the command
   (`Claude <session> - bun run dev`, reused when idle). A call that finds the session tab busy runs
-  in the first idle `Claude <session> 2`, `3`…, so the session's shell is never "busy".
+  in the first idle `Claude <session> 2`, `3`…, so the session's shell is never "busy";
+  calls made at once each get their own tab. ctx never stops waiting before Claude does: at the Bash
+  tool's timeout Claude moves the call to the background, as it does without ctx, and just before
+  that ctx prints which tab it's in. Interrupting a call stops its command.
 - The hook never changes the call. Auto mode reviews the input Claude wrote and refuses a call a
   hook changed ("a hook changed this call's input after auto mode reviewed it"; checked with Claude
   Code 2.1.323 on 2026-11-21, for plugin and settings hooks alike), so an earlier version that

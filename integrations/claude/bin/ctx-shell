@@ -1,4 +1,12 @@
 #!/bin/sh
 # Claude Code runs every shell command line through this (CLAUDE_CODE_SHELL_PREFIX, set by
 # `ctx install hooks for claude`): Bash calls go to the session's ctx tab, the rest runs as is.
-exec ctx hook claude-shell "$1"
+# A session keeps this setting until it ends, so if ctx has been uninstalled since, the line runs
+# in the shell Claude wrote it for, as it would have without ctx.
+ctx=ctx
+if command -v "$ctx" >/dev/null 2>&1; then exec "$ctx" hook claude-shell "$1"; fi
+case "$1" in
+    */shell-snapshots/snapshot-zsh*) exec /bin/zsh -c "$1" ;;
+    */shell-snapshots/snapshot-bash*) exec /bin/bash -c "$1" ;;
+    *) exec /bin/sh -c "$1" ;;
+esac

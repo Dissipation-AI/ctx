@@ -17,6 +17,8 @@ pub struct Out {
     pub code: i32,
     /// The failure came from ctx itself (not from a command `run` ran).
     pub ctx_error: bool,
+    /// That failure: the tab was busy, so nothing was run in it.
+    pub busy: bool,
 }
 
 impl Out {
@@ -211,6 +213,7 @@ pub fn print_output(out: &mut Out, o: &Output, format: Format) {
 
 pub fn print_error(out: &mut Out, e: &ErrorReply, format: Format) -> i32 {
     out.ctx_error = true;
+    out.busy = e.error == ErrorKind::Busy;
     match format {
         Format::Json | Format::Toon => out.line(structured(&e.to_json(), format)),
         Format::Text => out.err(&e.message),
