@@ -3899,7 +3899,8 @@ impl Server {
         self.save_layout();
         let apps: Vec<usize> =
             self.clients.iter().filter(|(_, c)| matches!(c.mode, Mode::App(_))).map(|(k, _)| *k).collect();
-        if apps.is_empty() {
+        // Tabs that end because the server stops aren't closed: an app keeps them until it's back.
+        if apps.is_empty() || self.quit {
             return;
         }
         let list = self.tab_list();
