@@ -463,7 +463,8 @@ impl Install {
             println!("That failed ({e}). Putting the old pieces back...");
             self.undo(&swaps).map_err(|u| format!("{e}; and putting the old pieces back failed: {u}"))?;
             let mut after = vec![self.restart_helper()];
-            self.quit_app();
+            // It may not have been closed yet: the helper is checked first.
+            app_was_open |= self.quit_app();
             if let Some(p) = old_server.filter(|_| server_restarted) {
                 after.push(self.restart_server(p));
             }

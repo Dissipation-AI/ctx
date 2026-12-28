@@ -101,6 +101,7 @@ probe=$(ctx update-probe)
 [[ $probe =~ \"helper\":[0-9] ]] || die "the old helper doesn't answer: $probe"
 [ "$(shell_pid)" = "$pid" ] || die "the tab's shell is another one"
 matches || die "the pieces don't match"
+if [ $app ]; then pgrep -x CTX > /dev/null || die "CTX.app didn't open again"; fi
 git -C "$work/ctx" revert --no-edit HEAD > /dev/null
 
 step "Another protocol: it says the server has to restart, and does so only when told"
