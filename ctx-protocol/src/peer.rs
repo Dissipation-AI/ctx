@@ -169,17 +169,16 @@ pub enum NoLink {
 /// Connect to an account's running server, for everything if the operating system allows it, else
 /// for looking.
 pub fn connect(a: &Account) -> Result<(UnixStream, Access), NoLink> {
-    let data = Paths::data_in(&a.home);
-    let mut worst = NoLink::NotRunning;
-    for (path, access) in [("drive/drive.sock", Access::Drive), ("view/view.sock", Access::View)] {
-        match connect_to(&data.join(path), a.uid) {
-            Ok(s) => return Ok((s, access)),
-            Err(e @ NoLink::Wrong(_)) => return Err(e),
-            Err(NoLink::Denied) => worst = NoLink::Denied,
-            Err(NoLink::NotRunning) => {}
-        }
+    connect_in(&Paths::data_in(&a.home), a.uid)
+}
+
+/// `view` is for those the OS keeps out of `drive`: whoever may drive isn't named on `view`, so
+/// being refused there says nothing about whether the server runs.
+fn connect_in(data: &Path, uid: u32) -> Result<(UnixStream, Access), NoLink> {
+    match connect_to(&data.join("drive/drive.sock"), uid) {
+        Err(NoLink::Denied) => connect_to(&data.join("view/view.sock"), uid).map(|s| (s, Access::View)),
+        r => r.map(|s| (s, Access::Drive)),
     }
-    Err(worst)
 }
 
 /// Connect to the socket at `path`, which must be served by the account `uid`.
@@ -459,6 +458,29 @@ mod tests {
         drop(l);
         assert_eq!(connect_to(&path, own_uid()).err(), Some(NoLink::NotRunning));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn being_kept_out_of_view_is_not_being_kept_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ctx-ways-{}", std::process::id()));
+        let shut = |name: &str, mode| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let said = || connect_in(&dir, own_uid()).err();
+        // Root is kept out of nothing.
+        if own_uid() != 0 {
+            shut("drive", 0o700);
+            shut("view", 0o000);
+            assert_eq!(said(), Some(NoLink::NotRunning));
+            shut("drive", 0o000);
+            assert_eq!(said(), Some(NoLink::Denied));
+            shut("view", 0o700);
+            assert_eq!(said(), Some(NoLink::NotRunning));
+            shut("drive", 0o700);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
