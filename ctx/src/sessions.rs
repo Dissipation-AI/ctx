@@ -2,10 +2,11 @@
 //! § Reviewing sessions blind).
 
 use crate::client;
-use crate::exec::Out;
+use crate::exec::{Out, structured};
 use ctx_cli::parse::Format;
 use ctx_cli::session_sentences::SessionCommand;
 use ctx_protocol::config::Config;
+use ctx_protocol::with_schema;
 use ctx_sessions::render::{self, Limits};
 use ctx_sessions::{Found, Roots, Session};
 use serde_json::{Value, json};
@@ -124,7 +125,7 @@ fn list(mut out: Out, harness: Option<String>, folder: Option<String>, limit: u3
                 })
             })
             .collect();
-        out.line(json!({ "sessions": list }).to_string());
+        out.line(structured(&with_schema(json!({ "sessions": list })), format));
         return out;
     }
     if rows.is_empty() {
@@ -333,7 +334,8 @@ fn review(mut out: Out, name: &str, model: Option<String>, format: Format) -> Ou
         }
     };
     if format != Format::Text {
-        out.line(json!({"session": found.id, "model": model, "review": verdict}).to_string());
+        let v = json!({ "session": found.id, "model": model, "review": verdict });
+        out.line(structured(&with_schema(v), format));
         return out;
     }
     out.line(format!("Blind review of session {} by {model}:", found.id));

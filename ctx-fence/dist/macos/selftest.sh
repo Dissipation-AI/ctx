@@ -53,25 +53,37 @@ if [ "${CI:-}" = true ]; then   # it edits macOS's privacy database, which only 
     # A folder of yours macOS protects: first the helper can't open it, then (given Full Disk
     # Access) it can, and shares it. The agent's server, started by that helper, has the file
     # permission and still can't read it.
-    p="$HOME/Library/Safari"
-    mkdir -p "$p"; echo private > "$p/ctx-selftest"
-    ctx-fence allow agent "$A" to read "$p" && fail "the helper opened $p without Full Disk Access: no way to tell"
-    sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access
-        (service, client, client_type, auth_value, auth_reason, auth_version,
-         indirect_object_identifier_type, indirect_object_identifier, flags)
-        VALUES ('kTCCServiceSystemPolicyAllFiles', '/Library/PrivilegedHelperTools/ctx-fence', 1, 2, 4, 1,
-                0, 'UNUSED', 0)"
-    sudo pkill -x tccd || true
-    sleep 2
-    ctx-fence allow agent "$A" to read "$p" || fail "the helper can't open $p with Full Disk Access"
-    # A new server, started now that the helper has it.
-    sudo ctx-fence lock agent "$A" because "a new server"; sudo ctx-fence unlock agent "$A"
-    tab=$(ctx switch to agent "$A" | sed -n 's/^Opened tab \([0-9]*\).*/\1/p')
-    sudo -u "$A" test -r "$p/ctx-selftest" || echo "(sudo can't read it as $A either)"
-    got=$(ctx run in tab "$tab" of agent "$A" "cat '$p/ctx-selftest' '/Library/Application Support/com.apple.TCC/TCC.db'" within 20 seconds 2>&1 || true)
-    echo "$got"
-    [ "$(echo "$got" | grep -c "Operation not permitted")" = 2 ] || fail "the agent's server has the helper's access: $got"
-    ctx-fence forbid agent "$A" to read "$p"
+    csrutil status || true
+    p=""
+    for d in Safari Mail Messages Suggestions HomeKit; do
+        q="$HOME/Library/$d"
+        mkdir -p "$q" 2>/dev/null && echo private > "$q/ctx-selftest" || continue
+        if ctx-fence allow agent "$A" to read "$q"; then
+            ctx-fence forbid agent "$A" to read "$q"
+        else
+            p="$q"; break
+        fi
+    done
+    if [ -z "$p" ]; then
+        # Nothing here tells a program with Full Disk Access from one without it.
+        echo "NOT CHECKED: this Mac let the helper open every protected folder without Full Disk Access"
+    else
+        sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access
+            (service, client, client_type, auth_value, auth_reason, auth_version,
+             indirect_object_identifier_type, indirect_object_identifier, flags)
+            VALUES ('kTCCServiceSystemPolicyAllFiles', '/Library/PrivilegedHelperTools/ctx-fence', 1, 2, 4, 1,
+                    0, 'UNUSED', 0)"
+        sudo pkill -x tccd || true
+        sleep 2
+        ctx-fence allow agent "$A" to read "$p" || fail "the helper can't open $p with Full Disk Access"
+        # A new server, started now that the helper has it.
+        sudo ctx-fence lock agent "$A" because "a new server"; sudo ctx-fence unlock agent "$A"
+        tab=$(ctx switch to agent "$A" | sed -n 's/^Opened tab \([0-9]*\).*/\1/p')
+        got=$(ctx run in tab "$tab" of agent "$A" "cat '$p/ctx-selftest' '/Library/Application Support/com.apple.TCC/TCC.db'" within 20 seconds 2>&1 || true)
+        echo "$got"
+        [ "$(echo "$got" | grep -c "Operation not permitted")" = 2 ] || fail "the agent's server has the helper's access: $got"
+        ctx-fence forbid agent "$A" to read "$p"
+    fi
 fi
 
 step lock

@@ -603,6 +603,9 @@ fn a_copy_keeps_folder_exported_variables_and_history() {
     assert_eq!(o, "kept-\n/usr\n");
     // Tabs an agent opens (the tests run as one) have no pager to wait on.
     assert_eq!(s.ctx(&["run", "in", "Src 2", "echo $PAGER $GIT_PAGER"]).ok().stdout, "cat cat\n");
+    // …and a comment is a comment, whatever is in it.
+    let noted = "# it isn't part of the command\necho noted";
+    assert_eq!(s.ctx(&["run", "in", "Src 2", noted, "within", "20", "seconds"]).ok().stdout, "noted\n");
     let o = s.ctx(&["run", "in", "Src 2", "fc -ln 1"]).ok().stdout.clone();
     assert!(o.contains("echo first-command") && o.contains("sleep 600"), "{o}");
     let screen = s.ctx(&["read", "Src 2"]).ok().stdout.clone();
@@ -1203,4 +1206,12 @@ fn piped_programs_run_under_the_accounts_one_server() {
     s.envs(&mut cmd);
     let out = cmd.output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("already running"), "{out:?}");
+}
+
+#[test]
+fn sessions_come_in_the_same_json_and_toon_as_everything_else() {
+    let s = Server::start("sessionsjson");
+    let v: serde_json::Value = serde_json::from_str(&s.ctx(&["list", "sessions", "as", "json"]).ok().stdout).unwrap();
+    assert_eq!(v, serde_json::json!({ "schema": 1, "sessions": [] }));
+    assert!(s.ctx(&["list", "sessions", "as", "toon"]).ok().stdout.starts_with("schema: 1\n"));
 }

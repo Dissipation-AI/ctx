@@ -127,7 +127,7 @@ fn format_in(args: &[String]) -> Format {
     Format::Text
 }
 
-fn structured(v: &serde_json::Value, format: Format) -> String {
+pub(crate) fn structured(v: &serde_json::Value, format: Format) -> String {
     if format == Format::Toon { toon::encode(v) } else { serde_json::to_string_pretty(v).unwrap_or_default() }
 }
 
