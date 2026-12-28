@@ -109,18 +109,17 @@ pub fn tab_safe(s: &str) -> String {
     mapped.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
 }
 
-/// Make sure a tab named `name` of the caller's exists (opened under `under`, in `folder`), and
+/// Make sure a tab named `name` exists (opened under `under`, in `folder`), and
 /// give its (name, folder, idle). `like` opens it as a copy of that tab instead.
 fn ensure_tab(
     conn: &mut Connection,
     tabs: &[&TabInfo],
-    mine: &dyn Fn(&&TabInfo) -> bool,
     name: &str,
     folder: Option<String>,
     under: Option<u64>,
     like: Option<&str>,
 ) -> Option<(String, String, bool, bool)> {
-    if let Some(t) = tabs.iter().copied().find(|t| t.name.as_deref() == Some(name) && mine(t)) {
+    if let Some(t) = tabs.iter().copied().find(|t| t.name.as_deref() == Some(name)) {
         return Some((name.to_string(), t.folder.clone(), t.state == "idle", false));
     }
     // The parent may have closed (a stale CTX_TAB): then the tab opens on its own.
@@ -138,7 +137,6 @@ fn ensure_tab(
                 window: None,
                 folder: if like.is_some() { None } else { folder.clone() },
                 name: Some(name.to_string()),
-                agent: None,
                 like: like.map(|l| TabRef::Name(l.to_string())),
                 under: under.map(TabRef::Number),
             },
@@ -154,8 +152,7 @@ fn ensure_tab(
                 else {
                     return None;
                 };
-                let t =
-                    now.windows.iter().flat_map(|w| &w.tabs).find(|t| t.name.as_deref() == Some(name) && mine(t))?;
+                let t = now.windows.iter().flat_map(|w| &w.tabs).find(|t| t.name.as_deref() == Some(name))?;
                 return Some((name.to_string(), t.folder.clone(), t.state == "idle", false));
             }
             _ => return None,
@@ -170,8 +167,6 @@ fn ensure_tab(
 /// command): those go to an idle copy of the session tab, or a new one under it, so the session tab
 /// never blocks the agent. A `CTX_SHELL` label names the copy instead. A subagent's calls use its
 /// own shell tab, under its session tab, under the parent session's tab.
-/// The tab is the agent's own: when a tab of that name belongs to someone else (the session started
-/// before the agent was configured, or was resumed), the agent's is named `<tab> <agent>`.
 pub fn session_tab_folder(
     tab: &str,
     folder: Option<String>,
@@ -185,27 +180,17 @@ pub fn session_tab_folder(
     };
     let tabs: Vec<&TabInfo> = list.windows.iter().flat_map(|w| &w.tabs).collect();
     let named = |name: &str| tabs.iter().filter(|t| t.name.as_deref() == Some(name)).copied().collect::<Vec<_>>();
-    // You may drive every tab; an agent its own.
-    let mine = |t: &&TabInfo| list.caller.is_none() || t.owner == list.caller;
-    // Tab names take letters, digits, spaces, - and _.
-    let who: String = list
-        .caller
-        .as_deref()
-        .unwrap_or(ctx_protocol::agents::YOU)
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '-' })
-        .collect();
-    let number_of = |name: &str| named(name).into_iter().find(mine).map(|t| t.number);
+    let number_of = |name: &str| named(name).first().map(|t| t.number);
     // A subagent's shell hangs under its session tab, which hangs under the parent session's tab.
     let (tab, under) = match &place.subagent {
         Some((sub_session, sub_shell)) => {
             let parent_n = if tab.is_empty() {
                 place.under
             } else {
-                let parent = ensure_tab(&mut conn, &tabs, &mine, tab, folder.clone(), place.under, None)?;
+                let parent = ensure_tab(&mut conn, &tabs, tab, folder.clone(), place.under, None)?;
                 number_of(&parent.0).or_else(|| session_number(&mut conn, &parent.0))
             };
-            let sub = ensure_tab(&mut conn, &tabs, &mine, sub_session, folder.clone(), parent_n, None)?;
+            let sub = ensure_tab(&mut conn, &tabs, sub_session, folder.clone(), parent_n, None)?;
             if sub.3
                 && let Some(session) = &place.follow
             {
@@ -217,10 +202,7 @@ pub fn session_tab_folder(
         None => (tab.to_string(), place.under),
     };
     let tab = tab.as_str();
-    let own = format!("{tab} {who}");
-    let session = [tab, own.as_str()].into_iter().find_map(|name| {
-        named(name).into_iter().find(mine).map(|t| (name.to_string(), t.folder.clone(), t.state == "idle", t))
-    });
+    let session = named(tab).first().map(|t| (tab.to_string(), t.folder.clone(), t.state == "idle", *t));
     // A command that just ended leaves the tab busy until the shell's next prompt arrives; a call
     // made in that moment waits for the prompt rather than going to a copy without the tab's state.
     let session = session.map(|(name, folder, idle, t)| {
@@ -243,8 +225,7 @@ pub fn session_tab_folder(
     let (session, session_folder, idle) = match session {
         Some(s) => s,
         None => {
-            let name = if named(tab).is_empty() { tab.to_string() } else { own };
-            let (n, f, idle, _) = ensure_tab(&mut conn, &tabs, &mine, &name, folder, under, None)?;
+            let (n, f, idle, _) = ensure_tab(&mut conn, &tabs, tab, folder, under, None)?;
             (n, f, idle)
         }
     };
@@ -252,7 +233,7 @@ pub fn session_tab_folder(
     // `CTX_SHELL=<label>`: that terminal, busy or not (a busy one refuses, as `run` does).
     if let Some(label) = &place.label {
         let name = format!("{session} - {label}");
-        return ensure_tab(&mut conn, &tabs, &mine, &name, None, session_n, Some(&session)).map(|(n, f, ..)| (n, f));
+        return ensure_tab(&mut conn, &tabs, &name, None, session_n, Some(&session)).map(|(n, f, ..)| (n, f));
     }
     if idle && background.is_none() {
         return Some((session, session_folder));
@@ -261,17 +242,17 @@ pub fn session_tab_folder(
         Some(command) => format!("{session} - {}", background_label(command)),
         None => session.clone(),
     };
-    // `<base>` (background calls only), then `<base> 2`, `<base> 3`…: the first that is ours and idle, or
+    // `<base>` (background calls only), then `<base> 2`, `<base> 3`…: the first that is idle, or
     // the first free name, opened as a copy of the session tab under it.
     let first = if background.is_some() { 1 } else { 2 };
     for k in first..first + 50 {
         let name = if k == 1 { base.clone() } else { format!("{base} {k}") };
         match named(&name).first() {
-            Some(t) if mine(t) && t.state == "idle" => return Some((name, t.folder.clone())),
+            Some(t) if t.state == "idle" => return Some((name, t.folder.clone())),
             Some(_) => continue,
             None => {}
         }
-        return ensure_tab(&mut conn, &tabs, &mine, &name, None, session_n, Some(&session)).map(|(n, f, ..)| (n, f));
+        return ensure_tab(&mut conn, &tabs, &name, None, session_n, Some(&session)).map(|(n, f, ..)| (n, f));
     }
     None
 }

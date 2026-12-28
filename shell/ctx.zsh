@@ -159,11 +159,12 @@ _ctx_deferred_init() {
         builtin fc -R "$CTX_REOPEN_HISTORY"
     fi
     builtin unset CTX_REOPEN_HISTORY
-    # A tab an agent opened: no pager waits for a person to press q, and no history expansion, so a
-    # command runs as it would in the agent's own shell (after .zshrc, which may set either).
+    # A tab an agent opened: no pager waits for a person to press q, no history expansion, and `#`
+    # starts a comment (else an apostrophe in one opens a quote and the shell waits for its end), so
+    # a command runs as it would in the agent's own shell (after .zshrc, which may set any of them).
     if [[ -n "$CTX_NO_PAGER" ]]; then
         builtin export PAGER=cat GIT_PAGER=cat MANPAGER=cat GH_PAGER=cat PSQL_PAGER=cat AWS_PAGER= SYSTEMD_PAGER=
-        builtin setopt no_bang_hist
+        builtin setopt no_bang_hist interactive_comments
     fi
     builtin unset CTX_NO_PAGER
     # A tab standing in for an agent's own shell: no job control, as in `bash -c` (no job notices).

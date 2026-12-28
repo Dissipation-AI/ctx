@@ -1,6 +1,5 @@
-//! Agents are operating-system accounts. This crate is the part of ctx that talks to the OS
-//! about them: access lists ([`acl`]) and accounts and the `ctx-agents` group ([`accounts`]).
+//! The part of ctx-fence that talks to the OS about accounts: access lists ([`acl`]), and whether an
+//! account is locked and what it runs ([`accounts`]).
 
 pub mod accounts;
 pub mod acl;
-pub mod shared;

@@ -135,7 +135,7 @@ pub enum Command {
     },
     RunServer,
     Mcp,
-    /// Agents' accounts: making, sharing, limiting, switching.
+    /// Agents' accounts: switching to one, setting one up.
     Agent(crate::agent_sentences::AgentCommand),
     /// Agent sessions: listing, showing, following, exporting, reviewing.
     Session(crate::session_sentences::SessionCommand),
@@ -154,6 +154,8 @@ pub struct Sentence {
     pub format: Format,
     /// The sentence in canonical order, as help and the activity log print it.
     pub canonical: String,
+    /// `of agent "b"`: the account whose tabs it's about; `None`: this one's own.
+    pub agent: Option<String>,
 }
 
 /// A sentence that didn't parse: what was wrong, and the closest valid sentence if there's one
@@ -176,6 +178,7 @@ struct Parts {
     verb: &'static Verb,
     phrases: BTreeMap<P, (Value, String)>,
     object: Option<(Value, String)>,
+    agent: Option<String>,
 }
 
 /// Parse `argv` (without the program name).
@@ -194,22 +197,108 @@ pub fn parse(args: &[String], ctx: &Context) -> Result<Sentence, ParseError> {
 }
 
 fn parse_tokens(tokens: &[Token], ctx: &Context) -> Result<Sentence, ParseError> {
-    let Some(first) = tokens.first() else {
-        return Ok(Sentence { command: Command::Help(None), format: Format::Text, canonical: "ctx help".into() });
+    let (tokens, agent) = take_agent(tokens)?;
+    let sentence = |command, format, canonical| Ok(Sentence { command, format, canonical, agent: None });
+    let elsewhere = || match &agent {
+        Some(a) => Err(of_agent_misplaced(a)),
+        None => Ok(()),
     };
-    if let Some(r) = crate::agent_sentences::parse(tokens, ctx) {
-        return r.map(|p| Sentence { command: Command::Agent(p.command), format: p.format, canonical: p.canonical });
+    let Some(first) = tokens.first() else {
+        elsewhere()?;
+        return sentence(Command::Help(None), Format::Text, "ctx help".into());
+    };
+    if let Some(r) = crate::agent_sentences::parse(&tokens) {
+        elsewhere()?;
+        return r.and_then(|p| sentence(Command::Agent(p.command), p.format, p.canonical));
     }
-    if let Some(r) = crate::session_sentences::parse(tokens, ctx) {
-        return r.map(|p| Sentence { command: Command::Session(p.command), format: p.format, canonical: p.canonical });
+    if let Some(r) = crate::session_sentences::parse(&tokens, ctx) {
+        elsewhere()?;
+        return r.and_then(|p| sentence(Command::Session(p.command), p.format, p.canonical));
     }
     let verb_word = first.lower();
     let Some(verb) = grammar::verb(&verb_word) else {
         return Err(ParseError::new(format!("\"{}\" isn't a ctx verb.", first.text)));
     };
     let words = drop_fillers(&tokens[1..]);
-    let parts = peel(verb, &words, ctx)?;
+    let mut parts = peel(verb, &words, ctx)?;
+    parts.agent = agent;
     build(parts, ctx)
+}
+
+/// Take `of agent "<name>"` out of a sentence, wherever it stands: it says whose tabs the sentence
+/// is about, not which phrase it belongs to.
+fn take_agent(tokens: &[Token]) -> Result<(Vec<Token>, Option<String>), ParseError> {
+    let mut rest = Vec::with_capacity(tokens.len());
+    let mut agent: Option<String> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        // The first word is the verb; `of agent` after it can't be a value, which would be quoted.
+        if i > 0 && tokens[i].is_word("of") && tokens.get(i + 1).is_some_and(|t| t.is_word("agent")) {
+            let Some(name) = tokens.get(i + 2) else {
+                return Err(ParseError::new("Which agent? `… of agent \"<name>\"`. `ctx list agents` shows them."));
+            };
+            if agent.as_ref().is_some_and(|a| *a != name.text) {
+                return Err(ParseError::new("One sentence is about one agent's tabs: name one agent."));
+            }
+            agent = Some(name.text.clone());
+            i += 3;
+            continue;
+        }
+        rest.push(tokens[i].clone());
+        i += 1;
+    }
+    Ok((rest, agent))
+}
+
+fn of_agent_misplaced(agent: &str) -> ParseError {
+    ParseError::new(format!(
+        "`of agent {}` says whose tab a sentence is about, and this one isn't about a tab. For example: ctx read tab 4 of agent {}",
+        quote(agent),
+        quote(agent)
+    ))
+}
+
+/// Whether a sentence can be about another account's tabs, and names one where it needs to.
+fn about_agent(command: &Command, agent: &str) -> Result<(), ParseError> {
+    use Request as R;
+    let tab = match command {
+        Command::Server(r) => match r {
+            // Windows are this account's arrangement, whoever's tabs are in them.
+            R::OpenWindow { .. } | R::CloseWindow { .. } | R::RenameWindow { .. } => {
+                return Err(of_agent_misplaced(agent));
+            }
+            R::OpenTab { window: Some(_), .. } => {
+                return Err(ParseError::new(format!(
+                    "An agent's tab opens beside this one (or in the Agents window). Open it, then move it: ctx move tab <number> of agent {} to window 2",
+                    quote(agent)
+                )));
+            }
+            R::ListCommands { tab, .. }
+            | R::Read { tab, .. }
+            | R::CloseTab { tab, .. }
+            | R::RenameTab { tab, .. }
+            | R::Move { tab, .. }
+            | R::Clear { tab }
+            | R::Run { tab, .. }
+            | R::Type { tab, .. }
+            | R::Press { tab, .. }
+            | R::Wait { tab, .. }
+            | R::Show { tab } => Some(tab),
+            R::OpenTab { like, under, .. } => like.as_ref().or(under.as_ref()),
+            R::Find { filter, .. } | R::ListActivity { filter, .. } => filter.tab.as_ref(),
+            _ => None,
+        },
+        Command::Attach { tab } | Command::Ask { about: AskAbout::Tab(tab), .. } => Some(tab),
+        Command::Ask { .. } | Command::Restart { .. } => None,
+        _ => return Err(of_agent_misplaced(agent)),
+    };
+    if tab == Some(&TabRef::This) {
+        return Err(ParseError::new(format!(
+            "Which tab of agent {}? Say its name in quotes, or tab and its number. `ctx list tabs` shows them.",
+            quote(agent)
+        )));
+    }
+    Ok(())
 }
 
 /// Drop `the`, `a` and `an` where they're English filler: before a word the grammar knows.
@@ -281,7 +370,7 @@ fn peel_spans(
         i += 1;
     }
     let object = parse_object(verb, &leftover, ctx, &phrases)?;
-    Ok((Parts { verb, phrases, object }, spans))
+    Ok((Parts { verb, phrases, object, agent: None }, spans))
 }
 
 /// A sentence cut into its verb, its object words and its phrases (each phrase's words kept
@@ -289,6 +378,7 @@ fn peel_spans(
 pub fn chunks(args: &[String], ctx: &Context) -> Option<(String, Vec<String>, Vec<Vec<String>>)> {
     let tokens: Vec<Token> =
         args.iter().map(|a| Token { text: a.trim().to_string() }).filter(|t| !t.text.is_empty()).collect();
+    let (tokens, agent) = take_agent(&tokens).ok()?;
     let verb = grammar::verb(&tokens.first()?.lower())?;
     let words = drop_fillers(&tokens[1..]);
     let (_, spans) = peel_spans(verb, &words, ctx).ok()?;
@@ -301,6 +391,7 @@ pub fn chunks(args: &[String], ctx: &Context) -> Option<(String, Vec<String>, Ve
         i = b;
     }
     object.extend(words[i..].iter().map(|t| t.text.clone()));
+    phrases.extend(agent.map(|a| vec!["of".into(), "agent".into(), a]));
     Some((tokens[0].text.clone(), object, phrases))
 }
 
@@ -777,26 +868,44 @@ fn build(parts: Parts, _ctx: &Context) -> Result<Sentence, ParseError> {
         _ => Format::Text,
     };
     let command = to_command(&parts)?;
-    Ok(Sentence { command, format, canonical })
+    if let Some(a) = &parts.agent {
+        about_agent(&command, a)?;
+    }
+    Ok(Sentence { command, format, canonical, agent: parts.agent })
 }
 
 /// Print the sentence in the verb's canonical order.
 fn canonical(parts: &Parts) -> String {
     let mut out = vec!["ctx".to_string(), parts.verb.name.to_string()];
+    // Whose tab it is goes after the first tab named; with none, after the object.
+    let mut whose = parts.agent.as_ref().map(|a| format!(" of agent {}", quote(a)));
+    let shown_with = |value: &Value, shown: &str, whose: &mut Option<String>| -> String {
+        match value {
+            Value::Tab(t) | Value::Condition(t, _) if whose.is_some() => {
+                let tab = show_tab(t);
+                let rest = shown.strip_prefix(tab.as_str());
+                rest.map(|rest| format!("{tab}{}{rest}", whose.take().unwrap_or_default()))
+                    .unwrap_or_else(|| shown.to_string())
+            }
+            _ => shown.to_string(),
+        }
+    };
+    let mut after_object = 2;
     for slot in parts.verb.order {
         match slot {
             Slot::Object => {
-                if let Some((_, shown)) = &parts.object
+                if let Some((value, shown)) = &parts.object
                     && !shown.is_empty()
                 {
-                    out.push(shown.clone());
+                    out.push(shown_with(value, shown, &mut whose));
+                    after_object = out.len();
                 }
             }
             Slot::Phrase(p) => {
-                if let Some((_, shown)) = parts.phrases.get(&p.id) {
+                if let Some((value, shown)) = parts.phrases.get(&p.id) {
                     out.push(p.words.join(" "));
                     if !shown.is_empty() {
-                        out.push(shown.clone());
+                        out.push(shown_with(value, shown, &mut whose));
                     }
                     if let Some(after) = p.after.first() {
                         out.push(after.to_string());
@@ -804,6 +913,9 @@ fn canonical(parts: &Parts) -> String {
                 }
             }
         }
+    }
+    if let Some(w) = whose {
+        out.insert(after_object, w.trim_start().to_string());
     }
     out.join(" ")
 }
@@ -984,7 +1096,7 @@ fn to_command(parts: &Parts) -> Result<Command, ParseError> {
                         Some((Value::Tab(t), _)) => Some(t.clone()),
                         _ => None,
                     };
-                    Command::Server(Request::OpenTab { window, folder, name, agent: None, like, under })
+                    Command::Server(Request::OpenTab { window, folder, name, like, under })
                 }
             }
         }
@@ -1497,7 +1609,6 @@ mod tests {
                 window: Some(WindowRef::Number(2)),
                 folder: Some("/Users/c/code/site".into()),
                 name: Some("Dev server".into()),
-                agent: None,
                 like: None,
                 under: None,
             }
@@ -1508,21 +1619,13 @@ mod tests {
                 window: None,
                 folder: None,
                 name: Some("Claude 4db0312f 2".into()),
-                agent: None,
                 like: Some(TabRef::Name("Claude 4db0312f".into())),
                 under: None,
             }
         );
         assert_eq!(
             req("open tab like tab 7"),
-            Request::OpenTab {
-                window: None,
-                folder: None,
-                name: None,
-                agent: None,
-                like: Some(TabRef::Number(7)),
-                under: None
-            }
+            Request::OpenTab { window: None, folder: None, name: None, like: Some(TabRef::Number(7)), under: None }
         );
         assert_eq!(
             req(r#"read last 3 commands in "Dev server""#),
@@ -1547,6 +1650,49 @@ mod tests {
         );
         assert_eq!(p("list tabs as json").format, Format::Json);
         assert_eq!(req("list tabs as toon"), Request::ListTabs);
+    }
+
+    #[test]
+    fn of_agent_says_whose_tab_wherever_it_stands() {
+        for (s, shown) in [
+            ("read tab 4 of agent b", "ctx read tab 4 of agent \"b\""),
+            ("read of agent b last 20 lines in tab 4", "ctx read last 20 lines in tab 4 of agent \"b\""),
+            (
+                "run in \"Dev server\" of agent b \"ls\" within 5 seconds",
+                "ctx run in \"Dev server\" of agent \"b\" \"ls\" within 5 seconds",
+            ),
+            ("wait until tab 4 of agent b is idle", "ctx wait until tab 4 of agent \"b\" is idle"),
+            ("move tab 4 of agent b to window 2", "ctx move tab 4 of agent \"b\" to window 2"),
+            ("list closed tabs of agent b", "ctx list closed tabs of agent \"b\""),
+            ("open tab of agent b", "ctx open tab of agent \"b\""),
+            ("attach to tab 4 of agent b", "ctx attach to tab 4 of agent \"b\""),
+            ("status of agent b", "ctx status of agent \"b\""),
+            ("show tab 4 of agent b", "ctx show tab 4 of agent \"b\""),
+            ("ask \"why?\" about all tabs of agent b", "ctx ask \"why?\" of agent \"b\" about all tabs"),
+        ] {
+            let a = p(s);
+            assert_eq!(a.agent.as_deref(), Some("b"), "{s}");
+            assert_eq!(a.canonical, shown, "{s}");
+            let b = parse(&words(a.canonical.strip_prefix("ctx ").unwrap()), &ctx()).unwrap();
+            assert_eq!(a, b, "{s}");
+        }
+        // The rest of the sentence means what it means without it.
+        assert_eq!(p("read tab 4 of agent b").command, p("read tab 4").command);
+        // A quoted text with those words in it is a text.
+        assert_eq!(p("find \"of agent b\"").agent, None);
+        for s in [
+            "read of agent b",
+            "run \"ls\" of agent b",
+            "read tab 4 of agent",
+            "read tab 4 of agent a of agent b",
+            "close window 2 of agent b",
+            "open tab in window 2 of agent b",
+            "list agents of agent b",
+            "install hooks of agent b",
+            "switch to agent b of agent c",
+        ] {
+            assert!(parse(&words(s), &ctx()).is_err(), "{s}");
+        }
     }
 
     #[test]

@@ -2,10 +2,11 @@
 //! § Reviewing sessions blind).
 
 use crate::client;
-use crate::exec::Out;
+use crate::exec::{Out, structured};
 use ctx_cli::parse::Format;
 use ctx_cli::session_sentences::SessionCommand;
 use ctx_protocol::config::Config;
+use ctx_protocol::with_schema;
 use ctx_sessions::render::{self, Limits};
 use ctx_sessions::{Found, Roots, Session};
 use serde_json::{Value, json};
@@ -91,6 +92,7 @@ fn list(mut out: Out, harness: Option<String>, folder: Option<String>, limit: u3
         _ => h,
     });
     let mut rows = Vec::new();
+    let folder = folder.as_deref().map(ctx_store::index::spellings);
     for f in ctx_sessions::find_all(&roots()) {
         if rows.len() >= limit as usize {
             break;
@@ -101,7 +103,7 @@ fn list(mut out: Out, harness: Option<String>, folder: Option<String>, limit: u3
         let s = ctx_sessions::peek(&f);
         if let Some(want) = &folder {
             let cwd = s.header.cwd.clone().unwrap_or_default();
-            if !(cwd == *want || cwd.starts_with(&format!("{}/", want.trim_end_matches('/')))) {
+            if !ctx_store::index::in_folder(&cwd, want) {
                 continue;
             }
         }
@@ -124,7 +126,7 @@ fn list(mut out: Out, harness: Option<String>, folder: Option<String>, limit: u3
                 })
             })
             .collect();
-        out.line(json!({ "sessions": list }).to_string());
+        out.line(structured(&with_schema(json!({ "sessions": list })), format));
         return out;
     }
     if rows.is_empty() {
@@ -333,7 +335,8 @@ fn review(mut out: Out, name: &str, model: Option<String>, format: Format) -> Ou
         }
     };
     if format != Format::Text {
-        out.line(json!({"session": found.id, "model": model, "review": verdict}).to_string());
+        let v = json!({ "session": found.id, "model": model, "review": verdict });
+        out.line(structured(&with_schema(v), format));
         return out;
     }
     out.line(format!("Blind review of session {} by {model}:", found.id));

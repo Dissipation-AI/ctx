@@ -191,6 +191,17 @@ fn out_of_resources(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM))
 }
 
+/// macOS's privacy settings keep even root out of some folders (EPERM, where permissions say
+/// EACCES), unless the program has Full Disk Access.
+fn kept_out(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EPERM)
+}
+
+/// Such a folder somewhere inside the one that's walked is left as it is.
+fn kept_out_is_empty(e: io::Error) -> io::Result<Vec<CString>> {
+    if kept_out(&e) { Ok(Vec::new()) } else { Err(e) }
+}
+
 fn set_errno(v: i32) {
     // SAFETY: this thread's errno.
     unsafe {
@@ -296,7 +307,7 @@ impl Node {
                 libc::openat(self.fd.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
             if d < 0 {
                 let e = io::Error::last_os_error();
-                return if out_of_resources(&e) { Err(e) } else { Ok(out) };
+                return if out_of_resources(&e) || kept_out(&e) { Err(e) } else { Ok(out) };
             }
             let dir = libc::fdopendir(d);
             if dir.is_null() {
@@ -322,13 +333,14 @@ impl Node {
 
     /// Each thing directly inside this folder, one at a time.
     pub fn each_child(&self, f: &mut dyn FnMut(Entry)) -> io::Result<()> {
-        for name in self.names()? {
+        for name in self.names().or_else(kept_out_is_empty)? {
             f(self.child(&name)?);
         }
         Ok(())
     }
 
-    /// Everything inside this folder (not the folder itself), depth first: `f` sees each entry,
+    /// Everything inside this folder (not the folder itself; an error if macOS keeps this program
+    /// out of it), depth first: `f` sees each entry,
     /// then the walk goes into it if it's a folder. Links are reported, never followed.
     pub fn walk(&self, f: &mut dyn FnMut(&Entry)) -> io::Result<()> {
         self.walk_where(&mut |e| {
@@ -353,7 +365,7 @@ impl Node {
                 && let Entry::Node(n) = e
                 && n.is_dir()
             {
-                let inside = n.names()?.into_iter();
+                let inside = n.names().or_else(kept_out_is_empty)?.into_iter();
                 levels.push((Some(n), inside));
             }
         }
@@ -377,6 +389,18 @@ impl Node {
     /// grant `who` has on it is kept as it is.
     pub fn pass_here(&self, who: Who) -> io::Result<()> {
         as_owner(&self.st, || imp::pass_here(self.fd.as_raw_fd(), &self.st, who))
+    }
+
+    /// Make this folder one whose sockets exactly `who` may connect to: they pass through it, and
+    /// what's made in it takes an entry that lets them write (which is what connecting to a
+    /// socket asks for) but not list, read or replace anything. Nobody else stays named on it.
+    pub fn let_connect(&self, who: &[Who]) -> io::Result<()> {
+        as_owner(&self.st, || imp::let_connect(self.fd.as_raw_fd(), &self.st, who))
+    }
+
+    /// Who may connect to sockets made in this folder, by its access list.
+    pub fn connectors(&self) -> io::Result<Vec<Who>> {
+        imp::connectors(self.fd.as_raw_fd())
     }
 
     /// `who`'s access as the access list states it (`None`: no entry for `who`).
@@ -446,7 +470,7 @@ pub fn apply_node(top: &Node, who: Who, access: Option<Access>, seen: &mut dyn F
     top.set(who, access, false)?;
     done.changed += 1;
     let mut n = 1;
-    top.walk(&mut |e| {
+    let walked = top.walk(&mut |e| {
         // A link has no access of its own: what it points to decides. Devices and pipes are
         // left as they are.
         let Entry::Node(node) = e else { return };
@@ -456,8 +480,21 @@ pub fn apply_node(top: &Node, who: Who, access: Option<Access>, seen: &mut dyn F
         }
         n += 1;
         seen(n);
-    })
-    .map_err(|e| {
+    });
+    if walked.as_ref().is_err_and(|e| kept_out(e) && n == 1) {
+        // Nothing inside was given, so there's nothing to take back.
+        if access.is_none() {
+            return Ok(done);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "macOS's privacy settings keep this program from what's inside {}, so none of it is shared (Full Disk Access would let it)",
+                top.path().display()
+            ),
+        ));
+    }
+    walked.map_err(|e| {
         io::Error::new(e.kind(), format!("stopped after {n} files and folders in {}: {e}", top.path().display()))
     })?;
     Ok(done)
@@ -847,7 +884,13 @@ mod imp {
         add(&mut acl, who, true, EXECUTE, false, false)?;
         add(&mut acl, who, false, READ | WRITE, true, false)?;
         // The deny is for what's made inside only.
-        // SAFETY: the entry just added is first; setting a flag on it.
+        only_inside(&acl);
+        write(fd, &acl)
+    }
+
+    /// Make the entry just added (the first) apply only to what's made in the folder.
+    fn only_inside(acl: &Acl) {
+        // SAFETY: setting a flag on the first entry of a live acl.
         unsafe {
             let mut e: EntryT = std::ptr::null_mut();
             if acl_get_entry(acl.0, ACL_FIRST_ENTRY, &mut e) == 0 {
@@ -857,7 +900,30 @@ mod imp {
                 acl_set_flagset_np(e, fs);
             }
         }
+    }
+
+    pub fn let_connect(fd: RawFd, _st: &libc::stat, who: &[Who]) -> io::Result<()> {
+        let mut acl = get(fd)?;
+        for w in named(&acl) {
+            strip(&acl, w);
+        }
+        for w in who {
+            add(&mut acl, *w, true, EXECUTE, false, false)?;
+            add(&mut acl, *w, true, WRITE_DATA, true, false)?;
+            only_inside(&acl);
+        }
         write(fd, &acl)
+    }
+
+    pub fn connectors(fd: RawFd) -> io::Result<Vec<Who>> {
+        let acl = get(fd)?;
+        let may = |es: &[(bool, u32)], bit: u32| {
+            es.iter().any(|(allow, p)| *allow && p & bit != 0) && !es.iter().any(|(allow, p)| !*allow && p & bit != 0)
+        };
+        Ok(named(&acl)
+            .into_iter()
+            .filter(|w| may(&entries_for(&acl, *w), EXECUTE) && may(&entries_inside(&acl, *w), WRITE_DATA))
+            .collect())
     }
 
     pub fn named_on(fd: RawFd) -> io::Result<Vec<Who>> {
@@ -867,6 +933,21 @@ mod imp {
     /// `(allow, perms)` of each entry for `who` that applies to the file itself (entries only
     /// passed on to new entries of a folder are left out).
     fn entries_for(acl: &Acl, who: Who) -> Vec<(bool, u32)> {
+        entries_where(acl, who, |fs| {
+            // SAFETY: a live entry's flags.
+            unsafe { acl_get_flag_np(fs, ENTRY_ONLY_INHERIT) != 1 }
+        })
+    }
+
+    /// The same for the entries for `who` that files made in the folder take.
+    fn entries_inside(acl: &Acl, who: Who) -> Vec<(bool, u32)> {
+        entries_where(acl, who, |fs| {
+            // SAFETY: as above.
+            unsafe { acl_get_flag_np(fs, ENTRY_FILE_INHERIT) == 1 }
+        })
+    }
+
+    fn entries_where(acl: &Acl, who: Who, wanted: impl Fn(FlagsetT) -> bool) -> Vec<(bool, u32)> {
         let mut out = Vec::new();
         // SAFETY: walking a live acl.
         unsafe {
@@ -879,7 +960,7 @@ mod imp {
                 }
                 let mut fs: FlagsetT = std::ptr::null_mut();
                 acl_get_flagset_np(entry, &mut fs);
-                if acl_get_flag_np(fs, ENTRY_ONLY_INHERIT) == 1 {
+                if !wanted(fs) {
                     continue;
                 }
                 let mut tag = 0;
@@ -1227,8 +1308,12 @@ mod imp {
     }
 
     pub fn allow_passing(fd: RawFd, st: &libc::stat, who: Who) -> io::Result<()> {
-        if access_of(fd, who)?.is_some() {
-            return Ok(());
+        let refused = read(fd, ACCESS)?.is_some_and(|es| es.iter().any(|e| is(e, who) && e.perm == 0));
+        match access_of(fd, who)? {
+            // Cut to nothing by the folder's mode (a chmod 700 after the grant), not refused.
+            Some(Access::Nothing) if !refused => {}
+            Some(_) => return Ok(()),
+            None => {}
         }
         let mut acc = read_effective(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
         acc.retain(|e| !is(e, who));
@@ -1251,6 +1336,31 @@ mod imp {
         // rather than passing with nothing to stop it at what's made here later.
         write(fd, DEFAULT, def)?;
         write(fd, ACCESS, acc)
+    }
+
+    pub fn let_connect(fd: RawFd, st: &libc::stat, who: &[Who]) -> io::Result<()> {
+        let mut acc = read_effective(fd, ACCESS)?.unwrap_or_else(|| from_mode(st.st_mode));
+        acc.retain(|e| !named_entry(e));
+        acc.extend(who.iter().map(|w| entry(*w, X)));
+        if who.is_empty() {
+            remove(fd, DEFAULT)?;
+        } else {
+            let mut def = from_mode(0o700);
+            def.extend(who.iter().map(|w| entry(*w, W)));
+            write(fd, DEFAULT, def)?;
+        }
+        write(fd, ACCESS, acc)
+    }
+
+    pub fn connectors(fd: RawFd) -> io::Result<Vec<Who>> {
+        let inside = read_effective(fd, DEFAULT)?.unwrap_or_default();
+        Ok(read_effective(fd, ACCESS)?
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.perm & X != 0)
+            .filter_map(who)
+            .filter(|w| inside.iter().any(|e| is(e, *w) && e.perm & W != 0))
+            .collect())
     }
 
     fn who(e: &Ent) -> Option<Who> {
@@ -1492,6 +1602,31 @@ mod tests {
         }
     }
 
+    /// The rule the servers' sockets rest on: a socket takes its folder's entries when it's made,
+    /// each time it's made, and the OS checks them when someone connects.
+    #[test]
+    fn sockets_take_who_may_connect_from_their_folder() {
+        use std::os::unix::net::UnixListener;
+        // A short path: sockets allow about 100 bytes.
+        let d = PathBuf::from(format!("/tmp/ctx-acl-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        let d = std::fs::canonicalize(d).unwrap();
+        let node = Node::open(&d).unwrap();
+        node.let_connect(&[nobody()]).unwrap();
+        assert_eq!(node.connectors().unwrap(), vec![nobody()]);
+        assert_eq!(node.access_of(nobody()).unwrap(), None, "it may pass, not list or read");
+        let _socket = UnixListener::bind(d.join("s")).unwrap();
+        if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("ls").arg("-le").arg(d.join("s")).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(text.contains("inherited allow write"), "{text}");
+        }
+        node.let_connect(&[]).unwrap();
+        assert!(node.connectors().unwrap().is_empty() && node.named().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn passing_toward_one_entry_closes_the_rest() {
         let d = tmp("pass");
@@ -1543,6 +1678,10 @@ mod tests {
             assert_eq!(access_of(&p, who).unwrap(), None);
         }
         // Passing through adds search only, and isn't a grant.
+        allow_passing(&d, who).unwrap();
+        assert_eq!(access_of(&d, who).unwrap(), None);
+        // Again after a chmod 700, which on Linux cuts every entry to nothing.
+        std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         allow_passing(&d, who).unwrap();
         assert_eq!(access_of(&d, who).unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);

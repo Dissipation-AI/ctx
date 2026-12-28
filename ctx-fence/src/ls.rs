@@ -22,14 +22,86 @@ fn kind(k: Kind) -> &'static str {
     }
 }
 
+/// Whether `me` may see account `a` in full: root and the machine's owner see every account, a PM
+/// its namespaces, others themselves.
+fn sees(d: &Desired, me: &str, a: &Account) -> bool {
+    sys::is_root()
+        || me == d.machine.owner
+        || a.name == me
+        || d.accounts.get(me).is_some_and(|m| m.manages_name(&a.name))
+}
+
+/// The access an account's grant asks for, and whether the OS still has it.
+fn grant_now(a: &Account, g: &config::Grant) -> (Option<Access>, bool) {
+    let want = if g.access == GrantAccess::Read { Access::Read } else { Access::Write };
+    let have = Machine.grant_of(&g.path, Who::User(a.uid));
+    (have, have == Some(want))
+}
+
+/// The accounts the caller may see in full, for programs (CTX.app's Agents panel).
+pub fn json() -> Res<i32> {
+    let d = Desired::load(&config::etc()).map_err(Fail::config)?;
+    let me = crate::caller::login_name();
+    let agents: Vec<_> = d
+        .accounts
+        .values()
+        .filter(|a| a.state != State::Fired && sees(&d, &me, a))
+        .map(|a| describe(&d, a, Machine.user(&a.name)))
+        .collect();
+    println!("{}", serde_json::json!({ "schema": 1, "agents": agents }));
+    Ok(0)
+}
+
+fn describe(d: &Desired, a: &Account, user: Option<sys::User>) -> serde_json::Value {
+    let l = a.limits.or(&d.machine.defaults.limits);
+    let mut warnings = Vec::new();
+    if user.is_none() {
+        warnings.push("The account is missing. Run: ctx-fence apply".to_string());
+    }
+    let grants: Vec<_> = a
+        .grants
+        .iter()
+        .map(|g| {
+            let holds = grant_now(a, g).1;
+            if !holds {
+                warnings.push(format!("It no longer has the access it was given to {}.", g.path.display()));
+            }
+            serde_json::json!({ "path": g.path, "write": g.access == GrantAccess::Write, "holds": holds })
+        })
+        .collect();
+    let observers: Vec<&str> = d
+        .accounts
+        .values()
+        .filter(|o| o.state == State::Active && o.name != a.name && o.observes_name(&a.name))
+        .map(|o| o.name.as_str())
+        .collect();
+    serde_json::json!({
+        "name": a.name,
+        "kind": a.kind,
+        "full_name": a.full_name,
+        "uid": a.uid,
+        "home": user.map_or_else(|| d.machine.home_root.join(&a.name), |u| u.home),
+        "state": state_of(a),
+        "colour": a.colour,
+        "limits": {
+            "memory": l.memory, "swap": l.swap, "disk": l.disk,
+            "processes": l.tasks, "cpu_weight": l.cpu_weight,
+        },
+        "grants": grants,
+        "spaces": a.spaces,
+        "projects": a.projects,
+        "manages": a.manages,
+        "observers": observers,
+        "warnings": warnings,
+    })
+}
+
 /// Every account, or one by name.
 pub fn ls(target: Option<&str>) -> Res<i32> {
     let d = Desired::load(&config::etc()).map_err(Fail::config)?;
     let me = crate::caller::login_name();
-    let root = sys::is_root();
     let mine = d.accounts.get(&me);
-    // What this caller may see in full: root everything; a PM its namespaces; others themselves.
-    let full = |a: &Account| root || a.name == me || mine.is_some_and(|m| m.manages_name(&a.name));
+    let full = |a: &Account| sees(&d, &me, a);
     let shares_space = |a: &Account| mine.is_some_and(|m| a.spaces.keys().any(|s| m.spaces.contains_key(s)));
     match target {
         None => {
@@ -150,13 +222,12 @@ pub fn detail(d: &Desired, a: &Account) -> Vec<String> {
         out.push(format!("  locked: {}", m.lines().collect::<Vec<_>>().join("; ")));
     }
     for g in &a.grants {
-        let want = if g.access == GrantAccess::Read { Access::Read } else { Access::Write };
-        let have = Machine.grant_of(&g.path, Who::User(a.uid));
+        let (have, holds) = grant_now(a, g);
         out.push(format!(
             "  grant {} {:?}: {}",
             g.path.display(),
             g.access,
-            if have == Some(want) { "holds".to_string() } else { format!("NO LONGER HOLDS (now {have:?})") }
+            if holds { "holds".to_string() } else { format!("NO LONGER HOLDS (now {have:?})") }
         ));
     }
     out.push(format!("  spaces and projects: {}", spaces_text(a)));

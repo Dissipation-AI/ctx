@@ -50,7 +50,7 @@ Rust 1.99 (see `rust-toolchain.toml`), plus what Ghostty's terminal library need
   at an extracted `libghostty-vt` source tarball.
 
 ```sh
-cargo build --release      # target/release/ctx, ctx-launch and ctx-helper
+cargo build --release      # target/release/ctx, ctx-launch and ctx-fence
 cargo test
 sudo scripts/install.sh "$USER"
 ```
@@ -62,7 +62,7 @@ sudo ctx update            # all together, or nothing changes; open tabs keep ru
 ctx status                 # what's installed, and whether it matches
 ```
 
-ctx installs for the whole computer, so agents' accounts run the same `ctx` you do: `ctx` and `ctx-launch` in `/usr/local/bin`, the ctx helper (a root daemon, see below) under launchd or systemd, and the skills where Claude Code and Codex read them for every account. On a Mac with Homebrew it also puts `/opt/homebrew/bin` on every account's PATH (`/etc/paths.d/ctx-homebrew`), so the agent programs are one shared copy you install and update with Homebrew, any of `brew install --cask claude-code antigravity-cli codex cursor-cli` and `brew install pi-coding-agent opencode`; each agent still signs in as itself. On a Mac, removing agents needs one more step, once: macOS refuses to delete an account or its home, even for root, unless the program has Full Disk Access, so give it to the helper in System Settings > Privacy & Security > Full Disk Access (press +, then Cmd-Shift-G, and enter `/Library/PrivilegedHelperTools/ctx-helper`). The install script signs the helper with a certificate it makes once on your Mac and keeps in `/Library/Application Support/ctx/signing`, so macOS knows the helper by that certificate and the grant lasts through updates. `sudo scripts/install.sh --remove` takes it all out again; agents' accounts, homes and spaces stay until you remove them with ctx.
+ctx installs for the whole computer, so agents' accounts run the same `ctx` you do: `ctx` and `ctx-launch` in `/usr/local/bin`, `ctx-fence` (which keeps the agents' accounts, see below) and its root helper under launchd or systemd, and the skills where Claude Code and Codex read them for every account. On a Mac with Homebrew it also puts `/opt/homebrew/bin` on every account's PATH (`/etc/paths.d/ctx-homebrew`), so the agent programs are one shared copy you install and update with Homebrew, any of `brew install --cask claude-code antigravity-cli codex cursor-cli` and `brew install pi-coding-agent opencode`; each agent still signs in as itself. On a Mac, removing agents needs one more step, once: macOS refuses to delete an account or its home, even for root, unless the program has Full Disk Access, so give it to the helper in System Settings > Privacy & Security > Full Disk Access (press +, then Cmd-Shift-G, and enter `/Library/PrivilegedHelperTools/ctx-fence`). The install script signs the helper with a certificate it makes once on your Mac and keeps in `/Library/Application Support/ctx/signing`, so macOS knows the helper by that certificate and the grant lasts through updates. `sudo scripts/install.sh --remove` takes it all out again; agents' accounts, homes and spaces stay until you remove them with `ctx-fence`.
 
 ## Trying it without touching your tabs
 
@@ -133,39 +133,45 @@ For an agent whose shell tool can't be hooked, `ctx mcp` is an MCP server (stdio
 
 ## Agents: who may reach what
 
-An agent is an account of its own on the computer, in the group `ctx-agents`. The operating system decides what it may reach, with the same users, groups and access lists that keep people apart, and ctx keeps those details out of sight:
+An agent is an account of its own on the computer, in the group `ctx-agents`. The operating system decides what it may reach, with the same users, groups and access lists that keep people apart. `ctx-fence`, installed with ctx, keeps those accounts; `ctx` is the terminal and never changes one:
 
 ```sh
-ctx make agent named "email-agent"         # an account, a private home, ~/Agents/email-agent links to it
+ctx-fence make agent "email-agent"         # an account with a private home
 ctx switch to agent "email-agent"          # a tab as that account, in its home; run claude, codex, … there
-ctx allow agent "email-agent" to read ~/Context/career
-ctx forbid agent "email-agent" to read ~/Context/career
-ctx allow agent "sys-admin" to write agent "email-agent"   # sys-admin administers email-agent
-ctx limit agent "email-agent" to 4 GB of memory
-ctx show agent "email-agent"
-ctx lock agent "email-agent"                               # stop it; nothing starts as it until unlocked
-ctx remove agent "email-agent" with its files              # its home goes to your Trash
+ctx-fence allow agent "email-agent" to read ~/Context/career
+ctx-fence forbid agent "email-agent" to read ~/Context/career
+ctx-fence allow agent "sys-admin" to observe agent "email-agent"   # sys-admin reads its tabs
+ctx-fence limit agent "email-agent" to 4G of memory
+ctx-fence show agent "email-agent"
+ctx-fence lock agent "email-agent"         # stop it; nothing starts as it until unlocked
+ctx-fence remove agent "email-agent"       # its home is archived
 ```
 
-**Homes are private.** Each agent's home is where every account's is (`/Users/<name>`, `/home/<name>` on Linux), readable only by the agent and you. It holds the agent's own logins (`claude`, `codex`, `pi` … each signed in as that account), its instructions (`CLAUDE.md`, `AGENTS.md`) and `ctx-agent.toml`, its colour and limits, which belong to you and its administrators, never to the agent.
+**Homes are private.** Each agent's home is where every account's is (`/Users/<name>`, `/home/<name>` on Linux), readable only by the agent and you. It holds the agent's own logins (`claude`, `codex`, `pi` … each signed in as that account) and its instructions (`CLAUDE.md`, `AGENTS.md`). Its colour, limits and grants are in ctx-fence's record, out of its reach.
 
-**Spaces are shared.** A space is a folder for the agents that work together on something, and a group the OS checks. Only its members (and you) can use it:
+**Spaces are shared.** A space is a folder for the agents that work together on something, holding projects, and groups the OS checks:
 
 ```sh
-ctx make space named "job-search"          # /Users/Shared/Spaces/job-search (/srv/spaces on Linux)
-ctx add agent "email-agent" to space "job-search"
-ctx take agent "email-agent" out of space "job-search"
-ctx list spaces
-ctx remove space "job-search" with its files
+ctx-fence make space "job-search"          # /Users/Shared/Spaces/job-search (/srv/spaces on Linux)
+ctx-fence allow agent "email-agent" to write space "job-search"
+ctx-fence forbid agent "email-agent" to read space "job-search"
+ctx-fence list spaces
 ```
 
-Every tab has the spaces folder in `CTX_SPACES`; `~/Agents/Spaces` links to it. A new member's tabs opened after it joined can use the space.
+Every tab has the spaces folder in `CTX_SPACES`. A new member's tabs opened after it joined can use the space.
 
 **Your files** stay closed to every agent until you share a folder or file, and only for as long as you do. Sharing opens only the path to it: whatever sits beside it on the way stays closed, including files made there later.
 
-**Tabs.** An agent's tabs belong to it and run as its account. It sees and drives only its own tabs, plus those of agents whose homes it may read (see) or write (drive). No agent ever sees or drives yours, restarts the server, or reopens your session's tabs; a copy you make of an agent's tab stays the agent's. Every activity log line names who did it (`email-agent: claude (pid 5512) …`).
+**Tabs.** Each account has its own ctx server, which holds only that account's tabs. You reach every agent's: `ctx list tabs`, `ctx find` and `ctx ask` cover them all and label each tab with its agent, and any sentence about a tab takes `of agent`:
 
-**The ctx helper** (`ctx-helper`) is the only part of ctx with root. It answers only the account in its root-owned rules (the one the ctx server runs as), makes and removes agents' accounts and spaces, and starts a tab only as an agent's account: one in `ctx-agents`, standard, never yours or an administrator's. An agent's shell reaches the server through a door of its own (`CTX_SOCKET`), and `open`, `pbcopy` and `pbpaste` there reach your session through ctx.
+```sh
+ctx read last 50 lines in tab 4 of agent "email-agent"
+ctx run in tab 4 of agent "email-agent" "git status"
+```
+
+An agent reaches its own tabs, those of agents it observes (reading only), and those of agents it administers. It never reaches yours: file permissions on the servers' sockets decide who connects, so the operating system refuses it before ctx is asked. Restarting your server leaves agents' tabs running. The boundary is the account: a program you run as yourself, an agent included, can type into your tabs.
+
+**ctx-fence's helper** is the only part with root. It asks the kernel who is calling, changes accounts only for the machine's owner (or an agent managing a namespace, inside it), and starts an account's ctx server when you switch to it. `open` and `pbcopy` in an agent's tabs reach your session through CTX.app or `ctx attach`, which open only links, documents and media.
 
 ## Licence
 

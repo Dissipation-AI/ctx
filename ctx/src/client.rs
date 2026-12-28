@@ -1,7 +1,8 @@
-//! Talking to the server: connect (starting it through launchd if needed), say hello, send one
-//! request, read the answer.
+//! Talking to a ctx server: connect (starting it if needed), say hello, send one request, read the
+//! answer. This account's own server, or another account's if the operating system lets this one in.
 
 use ctx_protocol::config::Paths;
+use ctx_protocol::peer::{self, Account, NoLink};
 use ctx_protocol::*;
 use std::io::{self, IsTerminal};
 use std::os::unix::net::UnixStream;
@@ -16,6 +17,9 @@ pub fn paths() -> Paths {
 
 pub struct Connection {
     pub stream: UnixStream,
+    /// The account whose server this is, when it isn't this one's own. What it says is that
+    /// account's word: see [`Connection::receive`].
+    pub of: Option<Account>,
 }
 
 /// Why connecting failed, in words for the person.
@@ -26,7 +30,7 @@ fn hello(kind: ClientKind) -> Hello {
         protocol: PROTOCOL_VERSION,
         client_version: VERSION.into(),
         kind,
-        folder: std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ctx_server::sys::home()),
+        folder: crate::exec::current_folder(),
         in_tab: std::env::var("CTX_TAB").ok().and_then(|t| t.parse().ok()),
         declared_name: std::env::var("CTX_AGENT_NAME").ok().filter(|s| !s.trim().is_empty()),
         interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
@@ -37,7 +41,7 @@ impl Connection {
     /// Connect, starting the server if it isn't running, and handle a version mismatch.
     pub fn open(kind: ClientKind) -> Result<Connection, NoServer> {
         let paths = paths();
-        let socket = paths.client_socket();
+        let socket = paths.socket();
         let mut restarted = false;
         loop {
             let stream = match UnixStream::connect(&socket) {
@@ -48,10 +52,6 @@ impl Connection {
                         "Can't reach the ctx server: connecting to {} was denied. If this runs in a sandbox, run it outside.",
                         socket.display()
                     )));
-                }
-                // An agent account's tab: the server is yours, and only you can start it.
-                Err(e) if std::env::var_os("CTX_SOCKET").is_some() => {
-                    return Err(NoServer(format!("Can't reach the ctx server at {}: {e}", socket.display())));
                 }
                 // A server holds the lock: it runs but didn't take us yet (its queue was full, or
                 // it is just starting). Wait for it rather than start a second one.
@@ -81,16 +81,12 @@ impl Connection {
             let welcome: Option<Welcome> =
                 read_message(&mut stream).map_err(|e| NoServer(format!("The ctx server didn't answer: {e}")))?;
             match welcome {
-                Some(Welcome::Accepted { .. }) => return Ok(Connection { stream }),
+                Some(Welcome::Accepted { .. }) => return Ok(Connection { stream, of: None }),
                 Some(Welcome::VersionMismatch { busy_tabs, server_protocol, .. }) => {
                     // Nothing is running and this ctx is the newer one: restart the server to pick
                     // up this version. (An older ctx restarting a newer server gets the same server.)
                     if busy_tabs.is_empty() && !restarted && server_protocol < PROTOCOL_VERSION {
-                        use std::io::Write;
-                        let mut frame = (ctx_server::server::RESTART_MAGIC.len() as u32).to_le_bytes().to_vec();
-                        frame.extend_from_slice(ctx_server::server::RESTART_MAGIC);
-                        let _ = stream.write_all(&frame);
-                        drop(stream);
+                        send_magic(stream, ctx_server::server::RESTART_MAGIC);
                         restarted = true;
                         wait_for_restart(&socket);
                         continue;
@@ -104,27 +100,198 @@ impl Connection {
 
     /// Connect only if a server is already running (never starts one).
     pub fn open_quiet() -> Result<Connection, NoServer> {
-        let mut stream = UnixStream::connect(paths().client_socket()).map_err(|e| NoServer(e.to_string()))?;
+        let mut stream = UnixStream::connect(paths().socket()).map_err(|e| NoServer(e.to_string()))?;
         write_message(&mut stream, &hello(ClientKind::Cli)).map_err(|e| NoServer(e.to_string()))?;
         match read_message::<Welcome>(&mut stream) {
-            Ok(Some(Welcome::Accepted { .. })) => Ok(Connection { stream }),
+            Ok(Some(Welcome::Accepted { .. })) => Ok(Connection { stream, of: None }),
             _ => Err(NoServer("no server".into())),
         }
+    }
+
+    /// Connect to the server of the account called `name`; this one's own if that's its name.
+    /// `start` starts it if it isn't running (ctx-fence's helper does, for an agent you may use).
+    pub fn open_of(name: &str, kind: ClientKind, start: bool) -> Result<Connection, NoServer> {
+        let account = peer::account_named(name)
+            .ok_or_else(|| NoServer(format!("There's no account \"{name}\". `ctx list agents` shows the agents.")))?;
+        if account.uid == peer::own_uid() {
+            return Connection::open(kind);
+        }
+        let mut stream = match peer::connect(&account) {
+            Ok((s, _)) => s,
+            Err(NoLink::NotRunning) if start => {
+                start_server_of(&account)?;
+                wait_for_account(&account)?
+            }
+            Err(e) => return Err(NoServer(no_link(&account, &e))),
+        };
+        // Its first answers come at once, or it isn't a working server.
+        let _ = stream.set_read_timeout(Some(peer::ANSWER_WITHIN));
+        match greet(&mut stream, kind, &account)? {
+            Greeting::Fine => {}
+            // It's older than this ctx and nothing runs in it: have it start again from its program,
+            // which is this version once ctx has been updated.
+            Greeting::Older { protocol, busy } if busy.is_empty() => {
+                send_magic(stream, ctx_server::server::RESTART_MAGIC);
+                std::thread::sleep(Duration::from_millis(300));
+                stream = wait_for_account(&account)?;
+                let _ = stream.set_read_timeout(Some(peer::ANSWER_WITHIN));
+                if !matches!(greet(&mut stream, kind, &account)?, Greeting::Fine) {
+                    return Err(NoServer(older_account(&account, protocol, &busy)));
+                }
+            }
+            Greeting::Older { protocol, busy } => return Err(NoServer(older_account(&account, protocol, &busy))),
+        }
+        let _ = stream.set_read_timeout(None);
+        Ok(Connection { stream, of: Some(account) })
     }
 
     pub fn send(&mut self, env: &Envelope) -> io::Result<()> {
         write_message(&mut self.stream, env)
     }
 
+    /// The next answer. Another account's is untrusted: nothing in it can act on a terminal, and it
+    /// is put in this account's words ([`crate::others::ours`]).
     pub fn receive(&mut self) -> io::Result<Response> {
-        read_message(&mut self.stream)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "The ctx server closed the connection."))
+        let r = read_message(&mut self.stream)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "The ctx server closed the connection."))?;
+        match &self.of {
+            Some(a) => crate::others::ours(&r, &a.name),
+            None => Ok(r),
+        }
     }
 
     pub fn request(&mut self, env: &Envelope) -> io::Result<Response> {
         self.send(env)?;
         self.receive()
     }
+}
+
+enum Greeting {
+    Fine,
+    Older { protocol: u32, busy: Vec<u64> },
+}
+
+/// Say hello to another account's server. This account's folder and tab mean nothing there.
+fn greet(stream: &mut UnixStream, kind: ClientKind, a: &Account) -> Result<Greeting, NoServer> {
+    let wrong = |e: String| NoServer(format!("The ctx server of \"{}\" didn't answer: {e}", a.name));
+    let hello = Hello { folder: a.home.display().to_string(), in_tab: None, ..hello(kind) };
+    write_message(stream, &hello).map_err(|e| wrong(e.to_string()))?;
+    match read_message::<Welcome>(stream).map_err(|e| wrong(e.to_string()))? {
+        Some(Welcome::Accepted { .. }) => Ok(Greeting::Fine),
+        Some(Welcome::VersionMismatch { server_protocol, .. }) if server_protocol > PROTOCOL_VERSION => {
+            Err(NoServer(older_than_server(server_protocol)))
+        }
+        Some(Welcome::VersionMismatch { server_protocol, busy_tabs, .. }) => {
+            Ok(Greeting::Older { protocol: server_protocol, busy: busy_tabs })
+        }
+        None => Err(wrong("it closed the connection".into())),
+    }
+}
+
+/// Why another account's server can't be reached, for the person.
+pub fn no_link(a: &Account, e: &NoLink) -> String {
+    let name = &a.name;
+    match e {
+        NoLink::NotRunning => format!(
+            "The ctx server of \"{name}\" isn't running, so it has no open tabs. `ctx switch to agent \"{name}\"` starts it."
+        ),
+        NoLink::Denied => format!(
+            "The operating system doesn't let this account ({}) use the tabs of \"{name}\": permission denied. Whoever administers \"{name}\" can allow it with ctx-fence.",
+            ctx_server::sys::username()
+        ),
+        NoLink::Wrong(why) => format!("The ctx server of \"{name}\" can't be used: {why}."),
+    }
+}
+
+fn older_account(a: &Account, protocol: u32, busy: &[u64]) -> String {
+    let name = &a.name;
+    let tabs = busy.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    format!(
+        "The ctx server of \"{name}\" is an older version (protocol {protocol}; this ctx speaks {PROTOCOL_VERSION}) and has busy tabs ({tabs}). Restarting it stops them: ctx restart server of agent \"{name}\" without asking"
+    )
+}
+
+/// Have ctx-fence's helper start an agent's server: only root can start a program as another
+/// account, and the helper does it only for those who may use that account.
+fn start_server_of(a: &Account) -> Result<(), NoServer> {
+    let no = |e: String| NoServer(format!("Couldn't start the ctx server of \"{}\": {e}", a.name));
+    if !ctx_server::fence::present() {
+        return Err(no("this machine has no ctx-fence, which keeps agents' accounts".into()));
+    }
+    ctx_fence::start::request(&ctx_fence::start::Start {
+        account: a.name.clone(),
+        ctx: shared_program().display().to_string(),
+        env: std::env::vars().filter(|(k, _)| ctx_fence::start::passed_on(k)).collect(),
+    })
+    .map(|_| ())
+    .map_err(no)
+}
+
+/// The ctx another account's server runs: the one installed for the computer, which every account
+/// can run (a build of yours may be in your home, or outside what an agent's fence lets it run).
+fn shared_program() -> PathBuf {
+    let installed = ["/usr/local/bin/ctx", "/usr/bin/ctx"].map(PathBuf::from).into_iter().find(|p| p.is_file());
+    installed.unwrap_or_else(|| std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_default())
+}
+
+/// A connection to an account's server that is starting.
+fn wait_for_account(a: &Account) -> Result<UnixStream, NoServer> {
+    let start = Instant::now();
+    loop {
+        match peer::connect(a) {
+            Ok((s, _)) => return Ok(s),
+            Err(NoLink::Denied) => return Err(NoServer(no_link(a, &NoLink::Denied))),
+            Err(e) if start.elapsed() > Duration::from_secs(10) => {
+                let log = Paths::data_in(&a.home).join("server.log");
+                return Err(NoServer(match e {
+                    NoLink::NotRunning => format!(
+                        "The ctx server of \"{}\" didn't start within 10 seconds. Its log is {}.",
+                        a.name,
+                        log.display()
+                    ),
+                    e => no_link(a, &e),
+                }));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// `ctx restart server of agent "b"`, when that server is an older version and can't take the
+/// request: as [`restart_mismatched`]. None when it's this version.
+pub fn restart_mismatched_of(name: &str, without_asking: bool) -> Option<Result<String, String>> {
+    let a = peer::account_named(name).filter(|a| a.uid != peer::own_uid())?;
+    let (mut stream, _) = peer::connect(&a).ok()?;
+    let _ = stream.set_read_timeout(Some(peer::ANSWER_WITHIN));
+    let Ok(Greeting::Older { protocol, busy }) = greet(&mut stream, ClientKind::Cli, &a) else { return None };
+    if !busy.is_empty() && !without_asking {
+        return Some(Err(older_account(&a, protocol, &busy)));
+    }
+    send_magic(stream, ctx_server::server::RESTART_ANYWAY_MAGIC);
+    std::thread::sleep(Duration::from_millis(300));
+    Some(match Connection::open_of(name, ClientKind::Cli, false) {
+        Ok(_) => Ok(format!("Restarted the server of \"{name}\" (protocol {protocol} → {PROTOCOL_VERSION}).")),
+        Err(NoServer(m)) => Err(m),
+    })
+}
+
+/// After `ctx restart server of agent "b"`: wait until it answers again.
+pub fn wait_for_server_of(name: &str) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(100));
+        if Connection::open_of(name, ClientKind::Cli, false).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Ask a server of another version to restart, in the one form every version takes.
+fn send_magic(mut stream: UnixStream, magic: &[u8]) {
+    use std::io::Write;
+    let mut frame = (magic.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(magic);
+    let _ = stream.write_all(&frame);
 }
 
 fn log_hint(paths: &Paths) -> String {
@@ -350,7 +517,7 @@ fn older_than_server(server_protocol: u32) -> String {
 /// None when it's this version (or none runs). Restarts it with the request every version since
 /// this one knows, else through launchd. Asks first (an error) when tabs are busy.
 pub fn restart_mismatched(without_asking: bool) -> Option<Result<String, String>> {
-    let socket = paths().client_socket();
+    let socket = paths().socket();
     let mut stream = UnixStream::connect(&socket).ok()?;
     write_message(&mut stream, &hello(ClientKind::Cli)).ok()?;
     let Ok(Some(Welcome::VersionMismatch { server_protocol, busy_tabs, .. })) = read_message::<Welcome>(&mut stream)
@@ -363,12 +530,7 @@ pub fn restart_mismatched(without_asking: bool) -> Option<Result<String, String>
     if !busy_tabs.is_empty() && !without_asking {
         return Some(Err(mismatch_message(server_protocol, &busy_tabs)));
     }
-    use std::io::Write;
-    let magic = ctx_server::server::RESTART_ANYWAY_MAGIC;
-    let mut frame = (magic.len() as u32).to_le_bytes().to_vec();
-    frame.extend_from_slice(magic);
-    let _ = stream.write_all(&frame);
-    drop(stream);
+    send_magic(stream, ctx_server::server::RESTART_ANYWAY_MAGIC);
     let restarted = || {
         UnixStream::connect(&socket).is_ok_and(|mut s| {
             write_message(&mut s, &hello(ClientKind::Cli)).is_ok()
@@ -413,7 +575,7 @@ pub struct Running {
 /// Say hello as protocol 0, which no server speaks: each answers with its own version and leaves
 /// the connection open for a restart request.
 fn hello_as_a_stranger() -> Option<(UnixStream, Running)> {
-    let mut stream = UnixStream::connect(paths().client_socket()).ok()?;
+    let mut stream = UnixStream::connect(paths().socket()).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     write_message(&mut stream, &Hello { protocol: 0, ..hello(ClientKind::Cli) }).ok()?;
     match read_message::<Welcome>(&mut stream) {
@@ -432,13 +594,8 @@ pub fn running() -> Option<Running> {
 /// Have the running server start again from its program file, whatever version is there now, and
 /// wait until one speaking `protocol` answers. It stops what runs in the tabs; they come back.
 pub fn restart_into(protocol: u32) -> Result<(), String> {
-    use std::io::Write;
-    let Some((mut stream, _)) = hello_as_a_stranger() else { return Err("no ctx server is running".into()) };
-    let magic = ctx_server::server::RESTART_ANYWAY_MAGIC;
-    let mut frame = (magic.len() as u32).to_le_bytes().to_vec();
-    frame.extend_from_slice(magic);
-    stream.write_all(&frame).map_err(|e| e.to_string())?;
-    drop(stream);
+    let Some((stream, _)) = hello_as_a_stranger() else { return Err("no ctx server is running".into()) };
+    send_magic(stream, ctx_server::server::RESTART_ANYWAY_MAGIC);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(20) {
         std::thread::sleep(Duration::from_millis(100));
@@ -451,7 +608,7 @@ pub fn restart_into(protocol: u32) -> Result<(), String> {
 
 /// After `ctx restart server`: wait until the new server answers.
 pub fn wait_for_new_server() {
-    let socket = paths().client_socket();
+    let socket = paths().socket();
     std::thread::sleep(Duration::from_millis(100));
     wait_for_restart(&socket);
 }

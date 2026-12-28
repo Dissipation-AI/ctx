@@ -6,8 +6,8 @@
 //! Why not sudo: the door sets no_new_privs (Landlock requires it), which stops every setuid
 //! program. A socket needs none.
 //!
-//! It also starts tabs as accounts for ctx (`crate::start`): a request that is a JSON object with
-//! a terminal attached, not an array of words.
+//! It also starts accounts' ctx servers (`crate::start`): a request that is a JSON object, not an
+//! array of words.
 //!
 //! Protocol: the client sends one line, a JSON array of strings (the words after `ctx-fence`).
 //! The helper answers with frames: a tag byte (`o` stdout, `e` stderr), a decimal length, `\n`,
@@ -27,6 +27,16 @@ pub fn socket() -> std::path::PathBuf {
         crate::config::run_path("helper.sock")
     }
 }
+/// What the helper takes and answers; raised when a request or an answer changes. ctx compares it
+/// with the one it was built with.
+pub const HELPER_VERSION: u32 = 5;
+
+/// The version of the helper that's installed; `None` when none answers.
+pub fn version() -> Option<u32> {
+    let a = request(&["version".to_string()]).ok().filter(|a| a.code == 0)?;
+    String::from_utf8(a.stdout).ok()?.trim().parse().ok()
+}
+
 /// Set only by the helper, for the ctx-fence it starts: the uid the kernel reported.
 pub const CALLER_ENV: &str = "CTX_FENCE_CALLER_UID";
 
@@ -113,14 +123,16 @@ pub fn serve() -> Res<i32> {
     let sock = unsafe { UnixStream::from_raw_fd(0) };
     let uid = peer_uid(sock.as_raw_fd()).ok_or_else(|| Fail::failed("couldn't tell who connected"))?;
     sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let (first, tty) = crate::start::receive(sock.as_raw_fd()).ok_or_else(|| Fail::failed("no request"))?;
-    // A tab to start (with its terminal attached): this process holds its session until it ends.
+    let mut first = Vec::new();
+    BufReader::new((&sock).take(1 << 20))
+        .read_until(b'\n', &mut first)
+        .map_err(|e| Fail::failed(format!("no request: {e}")))?;
+    // A server to start: this process holds its session until it ends.
     if let Some(s) = crate::start::parse(&first) {
         sock.set_read_timeout(None).ok();
-        crate::start::serve(&sock, uid, s, tty);
+        crate::start::serve(&sock, uid, s);
         return Ok(0);
     }
-    drop(tty);
     let line = String::from_utf8_lossy(&first).into_owned();
     let mut out = &sock;
     let mut frame = |tag: u8, body: &[u8]| {
@@ -136,6 +148,11 @@ pub fn serve() -> Res<i32> {
             return Ok(0);
         }
     };
+    if args == ["version"] {
+        frame(b'o', format!("{HELPER_VERSION}\n").as_bytes());
+        let _ = out.write_all(b"x0\n");
+        return Ok(0);
+    }
     if !forwards(&args) {
         frame(
             b'e',

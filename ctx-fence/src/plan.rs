@@ -20,6 +20,10 @@ pub fn opening() -> PathBuf {
 }
 /// Where ctx keeps an account's tabs and recordings, inside its home (ctx-protocol's `Paths`).
 pub const CTX_DATA: &str = "Library/Application Support/ctx";
+/// The folders in it that a server makes its sockets for other accounts in (ctx-protocol's
+/// `Paths::drive_socket` and `view_socket`).
+pub const DRIVE: &str = "drive";
+pub const VIEW: &str = "view";
 
 pub fn slice_path(uid: u32) -> PathBuf {
     Path::new(SLICES).join(format!("user-{uid}.slice.d/95-ctx-fence.conf"))
@@ -49,6 +53,10 @@ pub enum Step {
     /// Let `who` read `owner`'s ctx tabs and recordings: the folder (made as `owner` if
     /// missing), with passing through the folders above it in the home.
     Observe { owner: u32, home: PathBuf, who: Who },
+    /// Exactly who may connect to `owner`'s ctx server: `drive` for everything, `view` for
+    /// looking. Entries on the two folders its sockets are made in (made as `owner` if missing),
+    /// with passing through the folders above.
+    Connect { owner: u32, home: PathBuf, drive: Vec<Who>, view: Vec<Who> },
     /// Something `apply` won't fix; the run fails.
     Problem(String),
     /// Something not in the desired state; reported, never removed.
@@ -107,6 +115,9 @@ impl fmt::Display for Step {
                 None => write!(f, "remove {}", path.display()),
             },
             Step::Observe { home, who, .. } => write!(f, "let {who:?} read {}", home.join(CTX_DATA).display()),
+            Step::Connect { home, drive, view, .. } => {
+                write!(f, "let {drive:?} drive and {view:?} view the ctx server of {}", home.display())
+            }
             Step::Problem(m) => write!(f, "problem: {m}"),
             Step::Drift(m) => write!(f, "drift: {m}"),
         }
@@ -754,10 +765,24 @@ fn account_steps(
     match os.stat(&home) {
         None => steps.push(Step::Mkdir { path: home.clone(), uid: a.uid, gid: a.uid, mode: 0o700, skel: true }),
         Some(st) if st.link || !st.dir => steps.push(Step::Problem(format!("{} isn't a folder", home.display()))),
-        Some(st) if managed_home && (st.uid != a.uid || st.gid != a.uid || st.mode & 0o7777 != 0o700) => {
+        // On Linux an entry that lets an account pass (its observer's, say) shows as 0710: the
+        // group bits are then the list's mask, and a chmod would take the entry away again.
+        Some(st)
+            if managed_home && (st.uid != a.uid || st.gid != a.uid || !matches!(st.mode & 0o7777, 0o700 | 0o710)) =>
+        {
             steps.push(Step::Fix { path: home.clone(), uid: a.uid, gid: a.uid, mode: 0o700 })
         }
         _ => {}
+    }
+    // On a Mac you may read and clean up whatever your agents write. (Not on CTXOS: a program of
+    // yours working in a home someone else writes can be led astray by links planted there.)
+    if mac
+        && managed_home
+        && a.kind != Kind::Human
+        && let Some(owner) = os.user(&d.machine.owner).map(|u| Who::User(u.uid))
+        && os.grant_of(&home, owner) != Some(Access::Write)
+    {
+        steps.push(Step::Grant { path: home.clone(), who: owner, access: Some(Access::Write) });
     }
     if managed_home && let Some(root) = &d.machine.scratch_root {
         let scratch = root.join(name);
@@ -844,32 +869,87 @@ fn account_steps(
     }
 }
 
-/// Observers and maintainers: each reads the ctx folder of the accounts it observes, and nobody
-/// else is named on that folder (it is ctx-fence's alone, as a space's folders are).
+/// Where an account is, or will be once the steps before have made it.
+fn uid_and_home(d: &Desired, os: &dyn Observe, a: &Account) -> Option<(u32, PathBuf)> {
+    match os.user(&a.name) {
+        Some(u) => Some((u.uid, u.home)),
+        None if a.kind != Kind::Human => Some((a.uid, d.machine.home_root.join(&a.name))),
+        None => None,
+    }
+}
+
+/// Who reaches an account's ctx tabs. Its observers read its ctx folder and connect to its
+/// server's `view` socket. Its `drive` socket is for whoever may work as it anyway: the machine's
+/// owner, who may start it (its manager, its maintainer), and who may write its home. Nobody else
+/// is named on that folder (it is ctx-fence's alone, as a space's folders are).
 fn observers(d: &Desired, os: &dyn Observe, only: Option<&[String]>, steps: &mut Vec<Step>) {
     let active: Vec<&Account> = d.accounts.values().filter(|a| a.state == State::Active).collect();
+    let who = |a: &Account| uid_and_home(d, os, a).map(|(uid, _)| Who::User(uid));
     for b in &active {
-        let Some(user) = os.user(&b.name) else { continue };
-        let watchers: Vec<&&Account> = active.iter().filter(|a| a.name != b.name && a.observes_name(&b.name)).collect();
+        let Some((uid, home)) = uid_and_home(d, os, b) else { continue };
+        let others = || active.iter().filter(|a| a.name != b.name);
+        let granted = |a: &Account, want: GrantAccess| {
+            a.grants.iter().any(|g| home.starts_with(&g.path) && (g.access == want || g.access == GrantAccess::Write))
+        };
+        let person = b.kind == Kind::Human;
+        let drivers: Vec<&&Account> = others()
+            .filter(|a| {
+                !person
+                    && a.name != d.machine.owner
+                    && (crate::start::may_ask(d, &a.name, false, b).is_ok() || granted(a, GrantAccess::Write))
+            })
+            .collect();
+        let readers: Vec<&&Account> = others().filter(|a| a.observes_name(&b.name)).collect();
+        let viewers: Vec<&&Account> = others()
+            .filter(|a| a.name != d.machine.owner && !drivers.iter().any(|x| x.name == a.name))
+            .filter(|a| a.observes_name(&b.name) || granted(a, GrantAccess::Read))
+            .collect();
         let touched = |n: &str| only.is_none_or(|o| o.iter().any(|x| x == n));
-        if !touched(&b.name) && !watchers.iter().any(|a| touched(&a.name)) {
+        if !touched(&b.name) && !drivers.iter().chain(&readers).chain(&viewers).any(|a| touched(&a.name)) {
             continue;
         }
-        let data = user.home.join(CTX_DATA);
-        let wanted: Vec<Who> = watchers.iter().filter_map(|a| os.user(&a.name)).map(|u| Who::User(u.uid)).collect();
-        for who in &wanted {
-            if os.grant_of(&data, *who) != Some(Access::Read) {
-                steps.push(Step::Observe { owner: user.uid, home: user.home.clone(), who: *who });
+        let data = home.join(CTX_DATA);
+        let readers: Vec<Who> = readers.iter().filter_map(|a| who(a)).collect();
+        for w in &readers {
+            if os.grant_of(&data, *w) != Some(Access::Read) {
+                steps.push(Step::Observe { owner: uid, home: home.clone(), who: *w });
             }
         }
+        let mut drive: Vec<Who> = Vec::new();
+        if !person {
+            drive.extend(os.user(&d.machine.owner).map(|u| Who::User(u.uid)));
+        }
+        drive.extend(drivers.iter().filter_map(|a| who(a)));
+        let view: Vec<Who> = viewers.iter().filter_map(|a| who(a)).collect();
         if os.stat(&data).is_some() {
-            for who in os.named(&data) {
-                if !wanted.contains(&who) {
-                    steps.push(Step::Grant { path: data.clone(), who, access: None });
+            for w in os.named(&data) {
+                if !readers.contains(&w) && !drive.contains(&w) && !view.contains(&w) {
+                    steps.push(Step::Grant { path: data.clone(), who: w, access: None });
                 }
             }
         }
+        let same = |folder: &str, want: &[Who]| {
+            let have = os.connectors(&data.join(folder));
+            have.len() == want.len() && want.iter().all(|w| have.contains(w))
+        };
+        let passes = drive.iter().chain(&view).all(|w| {
+            ways_in(&home).iter().all(|p| os.passes(p, *w) || os.grant_of(p, *w).is_some_and(|a| a != Access::Nothing))
+        });
+        if !same(DRIVE, &drive) || !same(VIEW, &view) || !passes {
+            steps.push(Step::Connect { owner: uid, home: home.clone(), drive, view });
+        }
     }
+}
+
+/// The folders from an account's home to its ctx folder, both included.
+pub fn ways_in(home: &Path) -> Vec<PathBuf> {
+    let mut at = home.to_path_buf();
+    let mut out = vec![at.clone()];
+    for c in Path::new(CTX_DATA).components() {
+        at.push(c);
+        out.push(at.clone());
+    }
+    out
 }
 
 /// What's on the machine that no file accounts for.
@@ -1478,6 +1558,15 @@ manages = ["nng"]
                 shell: "/bin/bash".into(),
             },
         );
+        let person = &d.machine.owner;
+        f.users.entry(person.clone()).or_insert_with(|| User {
+            name: person.clone(),
+            uid: 1000,
+            gid: 1000,
+            gecos: String::new(),
+            home: format!("/home/{person}").into(),
+            shell: "/bin/bash".into(),
+        });
         let data = PathBuf::from("/home/nng-alpha").join(CTX_DATA);
         let steps = plan(&d, &f, Some(&["nng-alpha".into()]), &none);
         assert!(
@@ -1489,7 +1578,28 @@ manages = ["nng"]
         f.grants.push((data.clone(), Who::User(20001), Access::Read));
         f.grants.push((data.clone(), Who::User(20099), Access::Read));
         let steps = plan(&d, &f, Some(&["nng-alpha".into()]), &none);
-        assert_eq!(steps, vec![Step::Grant { path: data, who: Who::User(20099), access: None }], "{steps:#?}");
+        // It may look at the tabs, and the machine's owner may do anything with them.
+        let owner = f.users[&d.machine.owner].uid;
+        let off = Step::Grant { path: data.clone(), who: Who::User(20099), access: None };
+        let connect = Step::Connect {
+            owner: 20017,
+            home: "/home/nng-alpha".into(),
+            drive: vec![Who::User(owner)],
+            view: vec![Who::User(20001)],
+        };
+        assert_eq!(steps, vec![off, connect], "{steps:#?}");
+        // In place already: nothing to do. Someone else let in by hand: put right.
+        f.grants.pop();
+        f.connectors.push((data.join(DRIVE), Who::User(owner)));
+        f.connectors.push((data.join(VIEW), Who::User(20001)));
+        for p in ways_in(Path::new("/home/nng-alpha")) {
+            f.passes.push((p.clone(), Who::User(owner)));
+            f.passes.push((p, Who::User(20001)));
+        }
+        assert_eq!(plan(&d, &f, Some(&["nng-alpha".into()]), &none), vec![]);
+        f.connectors.push((data.join(DRIVE), Who::User(20099)));
+        let steps = plan(&d, &f, Some(&["nng-alpha".into()]), &none);
+        assert!(matches!(&steps[..], [Step::Connect { .. }]), "{steps:#?}");
         // An account outside the namespace isn't observed.
         assert!(!d.accounts["nng-pm"].observes_name("other-a"));
     }

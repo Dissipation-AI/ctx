@@ -13,8 +13,10 @@ pub struct Paths {
     /// `<user temp>/ctx-<uid>`: the socket and the shell-integration shim.
     pub runtime: PathBuf,
     pub config: PathBuf,
-    door: PathBuf,
 }
+
+/// The longest path a Unix socket can have (macOS allows 104 bytes, its end included).
+pub const SOCKET_PATH_BYTES: usize = 100;
 
 /// A short, stable name for a path (FNV-1a).
 fn path_hash(p: &std::path::Path) -> u64 {
@@ -23,17 +25,6 @@ fn path_hash(p: &std::path::Path) -> u64 {
         h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
     }
     h
-}
-
-/// Where doors go on Linux when ctx-fence is installed (its tmpfiles make it, sticky like /tmp).
-pub const SHARED_DOORS: &str = "/run/ctx-doors";
-
-fn short_socket(dir: &std::path::Path, prefix: &str) -> PathBuf {
-    let p = dir.join("server.sock");
-    if p.as_os_str().len() < 100 {
-        return p;
-    }
-    PathBuf::from(format!("/tmp/{prefix}-{:016x}", path_hash(dir))).join("server.sock")
 }
 
 impl Paths {
@@ -46,24 +37,25 @@ impl Paths {
     /// The server's socket. Unix socket paths are limited to about 100 bytes, so a long runtime
     /// folder (a deep `CTX_HOME`) gets a short stand-in under `/tmp` named after it.
     pub fn socket(&self) -> PathBuf {
-        short_socket(&self.runtime, "ctx")
+        let p = self.runtime.join("server.sock");
+        if p.as_os_str().len() < SOCKET_PATH_BYTES {
+            return p;
+        }
+        PathBuf::from(format!("/tmp/ctx-{:016x}", path_hash(&self.runtime))).join("server.sock")
     }
 
-    /// The socket a client connects to: `CTX_SOCKET` (set in an agent account's tabs, which can't
-    /// reach yours), else the server's own.
-    pub fn client_socket(&self) -> PathBuf {
-        std::env::var_os("CTX_SOCKET").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| self.socket())
+    /// The socket other accounts may do everything through. It's in a folder of its own, so the
+    /// access-list entries on the folder pass to the socket each time a server makes it; those
+    /// entries are the whole rule about who may connect.
+    pub fn drive_socket(&self) -> PathBuf {
+        self.data.join("drive/drive.sock")
     }
 
-    /// The folder agent accounts reach the server through: its socket and a copy of the shell
-    /// integration, in a folder others may pass through but not list.
-    pub fn door(&self) -> PathBuf {
-        self.door.clone()
+    /// The socket other accounts may only look through (list, read, find, watch).
+    pub fn view_socket(&self) -> PathBuf {
+        self.data.join("view/view.sock")
     }
 
-    pub fn door_socket(&self) -> PathBuf {
-        short_socket(&self.door, "ctx-door")
-    }
     pub fn tabs(&self) -> PathBuf {
         self.data.join("tabs")
     }
@@ -106,31 +98,25 @@ impl Paths {
         std::env::var_os("CTX_HOME").is_some_and(|h| !h.is_empty())
     }
 
+    /// The ctx folder in an account's home: its saved tabs, index, activity log, and the sockets
+    /// other accounts may use.
+    pub fn data_in(home: &std::path::Path) -> PathBuf {
+        home.join("Library/Application Support/ctx")
+    }
+
     /// Resolve paths given the per-user temporary folder and home folder.
     pub fn resolve(user_temp: PathBuf, uid: u32, home: &str) -> Paths {
         if let Some(h) = std::env::var_os("CTX_HOME").filter(|h| !h.is_empty()) {
             let h = PathBuf::from(h);
-            // The door is outside your folders, as it is without CTX_HOME: agents may be shut
-            // out of those (sharing one of your files closes the folders beside its path).
-            let door = PathBuf::from(format!("/tmp/ctx-agents-{uid}-{:016x}", path_hash(&h)));
-            return Paths { data: h.join("data"), runtime: h.join("run"), config: h.join("config.toml"), door };
+            return Paths { data: h.join("data"), runtime: h.join("run"), config: h.join("config.toml") };
         }
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(home).join(".config"));
         Paths {
-            data: PathBuf::from(home).join("Library/Application Support/ctx"),
+            data: Paths::data_in(std::path::Path::new(home)),
             runtime: user_temp.join(format!("ctx-{uid}")),
             config: config_home.join("ctx/config.toml"),
-            door: if cfg!(target_os = "macos") {
-                PathBuf::from(format!("/private/tmp/ctx-agents-{uid}"))
-            } else if std::path::Path::new(SHARED_DOORS).is_dir() {
-                // ctx-fence gives every account a private /tmp, so agents' tabs couldn't see a
-                // door there; its package makes this folder, which its fences let them read.
-                PathBuf::from(SHARED_DOORS).join(uid.to_string())
-            } else {
-                PathBuf::from(format!("/tmp/ctx-agents-{uid}"))
-            },
         }
     }
 }

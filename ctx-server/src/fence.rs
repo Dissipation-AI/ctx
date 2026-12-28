@@ -1,9 +1,19 @@
-//! ctx-fence, the accounts tool, where a machine has it: then it, not ctx's own helper, starts
-//! tabs as other accounts (see SPEC "Terminal, accounts, machine: three tools").
+//! ctx-fence, the accounts tool, where a machine has it: it says which accounts are agents and
+//! starts their servers (see SPEC "Terminal, accounts, machine: three tools").
 
 /// Whether this machine's accounts are kept by ctx-fence (its record names the machine's owner).
 pub fn present() -> bool {
     ctx_fence::config::etc().join("machine.toml").is_file()
+}
+
+/// Where the machine's spaces are, if it has any. Read once.
+pub fn spaces_root() -> Option<&'static std::path::Path> {
+    static IT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    IT.get_or_init(|| {
+        let d = ctx_fence::config::Desired::load(&ctx_fence::config::etc()).ok()?;
+        Some(d.machine.spaces_root)
+    })
+    .as_deref()
 }
 
 /// Whether this server's account is a fenced agent or service, not a person: its tabs are
@@ -20,9 +30,19 @@ pub fn not_a_person() -> bool {
     })
 }
 
+/// Whether an account of this machine is a person's, not an agent's or a service's.
+pub fn is_person(name: &str) -> bool {
+    if ctx_protocol::peer::account_named(name).is_none() {
+        return false;
+    }
+    !present()
+        || ctx_fence::config::Desired::load(&ctx_fence::config::etc())
+            .is_ok_and(|d| d.accounts.get(name).is_none_or(|a| a.kind == ctx_fence::config::Kind::Human))
+}
+
 /// On Linux, a server whose account is a fenced agent or service puts itself inside that
-/// account's fences before it runs anything, as the door would (SPEC, "The ctx server on
-/// Linux"). Started through the door it is fenced already and this adds the same rules again;
+/// account's fences before it runs anything, as the helper would (SPEC, "The ctx server on
+/// Linux"). Started by the helper it is fenced already and this adds the same rules again;
 /// started any other way (`su` to the account, say) it would otherwise run the account's
 /// programs unfenced. A locked or inactive agent gets no server.
 #[cfg(target_os = "linux")]

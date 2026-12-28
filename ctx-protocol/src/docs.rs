@@ -55,8 +55,8 @@ pub fn examples() -> Vec<(&'static str, &'static str, Output)> {
             "ctx list tabs",
             "Open windows and their tabs.",
             Output::Tabs(TabList {
-                windows: vec![WindowInfo { number: 2, name: Some("Work".into()), tabs: vec![tab()] }],
-                caller: None,
+                windows: vec![WindowInfo { number: 2, name: Some("Work".into()), tabs: vec![tab()], places: vec![4] }],
+                unanswered: vec![],
             }),
         ),
         (
@@ -162,6 +162,7 @@ pub fn examples() -> Vec<(&'static str, &'static str, Output)> {
             Output::Found(FindResults {
                 text: "deploy".into(),
                 hits: vec![FindHit {
+                    owner: None,
                     tab: 212,
                     tab_name: Some("Claude - release".into()),
                     found_in: "output".into(),
@@ -176,6 +177,7 @@ pub fn examples() -> Vec<(&'static str, &'static str, Output)> {
                 }],
                 total: 1,
                 note: None,
+                unanswered: vec![],
             }),
         ),
         (

@@ -214,9 +214,9 @@ dependencies = [
 name = "ctx"
 version = "0.1.0"
 dependencies = [
- "ctx-accounts",
  "ctx-ask",
  "ctx-cli",
+ "ctx-fence",
  "ctx-mcp",
  "ctx-protocol",
  "ctx-server",
@@ -269,16 +269,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctx-helper"
-version = "0.1.0"
-dependencies = [
- "ctx-accounts",
- "ctx-protocol",
- "libc",
- "serde_json",
-]
-
-[[package]]
 name = "ctx-launch"
 version = "0.1.0"
 dependencies = [
@@ -298,6 +288,7 @@ name = "ctx-protocol"
 version = "0.1.0"
 dependencies = [
  "insta",
+ "libc",
  "postcard",
  "serde",
  "serde_json",
@@ -308,7 +299,6 @@ dependencies = [
 name = "ctx-server"
 version = "0.1.0"
 dependencies = [
- "ctx-accounts",
  "ctx-cli",
  "ctx-fence",
  "ctx-protocol",

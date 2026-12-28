@@ -133,6 +133,39 @@ const COMMAND_COLUMNS: &str = "c.tab, c.number, c.text, c.folder, c.location, c.
 type Result<T> = rusqlite::Result<T>;
 
 /// `LIKE` pattern with `%`, `_` and `\` escaped.
+/// The ways a record may have written `folder`: as named, and with its links resolved (macOS's
+/// `/tmp` is `/private/tmp`; which one a shell reports depends on how it got there).
+pub fn spellings(folder: &str) -> Vec<String> {
+    let mut v = vec![folder.to_string()];
+    v.extend(std::fs::canonicalize(folder).ok().and_then(|p| p.into_os_string().into_string().ok()));
+    v.dedup();
+    v
+}
+
+/// Whether `recorded` is the folder with these `spellings`, or inside it.
+pub fn in_folder(recorded: &str, spellings: &[String]) -> bool {
+    spellings.iter().any(|f| is_or_under(recorded, f))
+}
+
+fn is_or_under(recorded: &str, folder: &str) -> bool {
+    recorded == folder || recorded.strip_prefix(folder.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// SQL for `column` being `folder` or inside it; its values go on the end of `args`.
+fn folder_sql(columns: &[&str], folder: &str, args: &mut Vec<Box<dyn rusqlite::ToSql>>) -> Vec<String> {
+    let mut any = vec![Vec::new(); columns.len()];
+    for f in spellings(folder) {
+        let i = args.len() + 1;
+        for (c, any) in columns.iter().zip(&mut any) {
+            any.push(format!("{c} = ?{i} OR {c} LIKE ?{} ESCAPE '\\'", i + 1));
+        }
+        let under = format!("{}/%", like_escape(f.trim_end_matches('/')));
+        args.push(Box::new(f));
+        args.push(Box::new(under));
+    }
+    any.into_iter().map(|a| format!("({})", a.join(" OR "))).collect()
+}
+
 fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
@@ -140,6 +173,20 @@ fn like_escape(s: &str) -> String {
 /// Turn `by me` into the `ran_by` text it matches.
 pub fn by_pattern(by: &str) -> String {
     if by.eq_ignore_ascii_case("me") { "you".into() } else { by.to_lowercase() }
+}
+
+/// Whether `by` is one of the names in a `ran_by` (`you and claude (pid 12)`, `dev (codex, pid 7)`):
+/// a whole name, so the account "c" isn't found in "claude".
+pub fn by_matches(ran_by: &str, by: &str) -> bool {
+    let spaced = |s: &str| format!(" {} ", s.to_lowercase().replace(['(', ')', ','], " "));
+    spaced(ran_by).contains(&format!(" {} ", by_pattern(by)))
+}
+
+/// [`by_matches`] in SQL, for the pattern [`by_like`] makes.
+const RAN_BY_SPACED: &str = "' ' || replace(replace(replace(lower(c.ran_by), '(', ' '), ')', ' '), ',', ' ') || ' '";
+
+fn by_like(by: &str) -> String {
+    format!("% {} %", like_escape(&by_pattern(by)))
 }
 
 impl Index {
@@ -340,18 +387,15 @@ impl Index {
             args.push(Box::new(since));
         }
         if let Some(folder) = &n.folder {
-            let i = args.len() + 1;
+            let is = folder_sql(&["t.folder", "c.folder"], folder, &mut args);
             sql.push_str(&format!(
-                " AND (t.folder = ?{i} OR t.folder LIKE ?{} ESCAPE '\\' OR EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND (c.folder = ?{i} OR c.folder LIKE ?{} ESCAPE '\\')))",
-                i + 1,
-                i + 1
+                " AND ({} OR EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND {}))",
+                is[0], is[1]
             ));
-            args.push(Box::new(folder.clone()));
-            args.push(Box::new(format!("{}/%", like_escape(folder.trim_end_matches('/')))));
         }
         if let Some(by) = &n.by {
-            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND lower(c.ran_by) LIKE ?{} ESCAPE '\\')", args.len() + 1));
-            args.push(Box::new(format!("%{}%", like_escape(&by_pattern(by)))));
+            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM commands c WHERE c.tab = t.number AND {RAN_BY_SPACED} LIKE ?{} ESCAPE '\\')", args.len() + 1));
+            args.push(Box::new(by_like(by)));
         }
         sql.push_str(" ORDER BY t.last_active_ms DESC");
         let mut st = self.conn.prepare(&sql)?;
@@ -380,14 +424,12 @@ impl Index {
             args.push(Box::new(since));
         }
         if let Some(folder) = &n.folder {
-            let i = args.len() + 1;
-            sql.push_str(&format!(" AND (c.folder = ?{i} OR c.folder LIKE ?{} ESCAPE '\\')", i + 1));
-            args.push(Box::new(folder.clone()));
-            args.push(Box::new(format!("{}/%", like_escape(folder.trim_end_matches('/')))));
+            let is = folder_sql(&["c.folder"], folder, &mut args);
+            sql.push_str(&format!(" AND {}", is[0]));
         }
         if let Some(by) = &n.by {
-            sql.push_str(&format!(" AND lower(c.ran_by) LIKE ?{} ESCAPE '\\'", args.len() + 1));
-            args.push(Box::new(format!("%{}%", like_escape(&by_pattern(by)))));
+            sql.push_str(&format!(" AND {RAN_BY_SPACED} LIKE ?{} ESCAPE '\\'", args.len() + 1));
+            args.push(Box::new(by_like(by)));
         }
         sql.push_str(&format!(" ORDER BY c.started_ms DESC LIMIT ?{}", args.len() + 1));
         args.push(Box::new(limit as i64));
@@ -522,6 +564,31 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_found_by_its_link_and_by_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("ctx-ix-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/in")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let real = std::fs::canonicalize(dir.join("real")).unwrap().to_str().unwrap().to_string();
+        let link = dir.join("link").to_str().unwrap().to_string();
+        let ix = Index::in_memory().unwrap();
+        for (n, folder) in [(1, format!("{real}/in")), (2, link.clone()), (3, format!("{real}ly"))] {
+            ix.upsert_tab(&TabRow { folder: "/".into(), ..tab(n, None) }).unwrap();
+            ix.add_command(&CommandRow { folder, ..cmd(n, 1, "make all", "you", n as i64) }).unwrap();
+        }
+        let hits = |f: &str| {
+            let n = Narrow { folder: Some(f.into()), ..Default::default() };
+            let tabs = ix.candidate_tabs(&n).unwrap().len();
+            assert_eq!(tabs, ix.search_commands("make", &n, 10).unwrap().len());
+            tabs
+        };
+        assert_eq!((hits(&link), hits(&real), hits("/")), (2, 1, 3));
+        let both = spellings(&link);
+        assert!(in_folder(&format!("{real}/in"), &both) && !in_folder(&format!("{real}ly"), &both));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn search_and_narrow() {
         let ix = Index::in_memory().unwrap();
         ix.upsert_tab(&tab(1, Some(100))).unwrap();
@@ -540,6 +607,11 @@ mod tests {
         assert_eq!(ix.search_commands("deploy", &at, 10).unwrap().len(), 1);
         let elsewhere = Narrow { folder: Some("/code/sit".into()), ..Default::default() };
         assert_eq!(ix.search_commands("deploy", &elsewhere, 10).unwrap().len(), 0);
+        ix.add_command(&cmd(2, 3, "deploy again", "you and c", 25)).unwrap();
+        let by_c = Narrow { by: Some("c".into()), ..Default::default() };
+        assert_eq!(ix.search_commands("deploy", &by_c, 10).unwrap().len(), 1, "c isn't claude");
+        assert!(by_matches("dev (codex, pid 7)", "codex") && by_matches("dev (codex, pid 7)", "Dev"));
+        assert!(by_matches("you and c", "me") && !by_matches("claude (pid 5)", "c"));
         let since = Narrow { since_ms: Some(15), ..Default::default() };
         assert_eq!(ix.search_commands("cargo", &since, 10).unwrap().len(), 0);
         assert_eq!(ix.candidate_tabs(&by_claude).unwrap().iter().map(|t| t.number).collect::<Vec<_>>(), vec![2]);

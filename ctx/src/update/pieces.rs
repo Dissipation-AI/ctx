@@ -1,8 +1,8 @@
 //! The installed pieces of ctx, the build each one is, and whether they work together.
 
 use crate::client;
+use ctx_fence::helper::HELPER_VERSION;
 use ctx_protocol::config::Paths;
-use ctx_protocol::helper::{HELPER_VERSION, HelperReply, HelperRequest};
 use ctx_protocol::{COMMIT, PROTOCOL_VERSION, VERSION};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -13,15 +13,14 @@ use std::time::{Duration, Instant};
 pub struct Places {
     pub ctx: PathBuf,
     pub launch: PathBuf,
-    pub helper: PathBuf,
-    pub helper_service: PathBuf,
-    pub helper_rules: PathBuf,
     pub claude_skills: PathBuf,
     pub codex_skills: PathBuf,
     pub brew_path: PathBuf,
-    /// ctx-fence, the accounts tool, on a Mac that has it: the command and its root helper.
+    /// ctx-fence, the accounts tool, on a Mac: the command, its root helper, and what has launchd
+    /// start that. (On Linux it's a package, which updates it.)
     pub fence: PathBuf,
-    pub fence_helper: PathBuf,
+    pub helper: PathBuf,
+    pub helper_service: PathBuf,
     /// Root's notes about the installed set: the receipt, the journal, the log, the lock.
     pub state: PathBuf,
     root: Option<PathBuf>,
@@ -42,13 +41,6 @@ impl Places {
         Places {
             ctx: at("/usr/local/bin/ctx"),
             launch: at("/usr/local/bin/ctx-launch"),
-            helper: at(if mac { "/Library/PrivilegedHelperTools/ctx-helper" } else { "/usr/local/libexec/ctx-helper" }),
-            helper_service: at(if mac {
-                "/Library/LaunchDaemons/com.ctx.helper.plist"
-            } else {
-                "/etc/systemd/system/com.ctx.helper.service"
-            }),
-            helper_rules: at(ctx_protocol::helper::CONFIG),
             claude_skills: at(if mac {
                 "/Library/Application Support/ClaudeCode/.claude/skills"
             } else {
@@ -57,7 +49,8 @@ impl Places {
             codex_skills: at("/etc/codex/skills"),
             brew_path: at("/etc/paths.d/ctx-homebrew"),
             fence: at("/usr/local/bin/ctx-fence"),
-            fence_helper: at("/Library/PrivilegedHelperTools/ctx-fence"),
+            helper: at("/Library/PrivilegedHelperTools/ctx-fence"),
+            helper_service: at("/Library/LaunchDaemons/com.ctx-fence.helper.plist"),
             state: at(if mac { "/Library/Application Support/ctx" } else { "/var/lib/ctx" }),
             root,
         }
@@ -178,15 +171,7 @@ pub fn running() -> Running {
         server_version: s.as_ref().map(|s| s.version.clone()),
         server_protocol: s.as_ref().map(|s| s.protocol),
         busy: s.map(|s| s.busy).unwrap_or_default(),
-        helper: helper_version(),
-    }
-}
-
-/// The running helper's version; None when there's none, or it isn't this account's to ask.
-fn helper_version() -> Option<u32> {
-    match ctx_protocol::helper::ask(&HelperRequest::Version) {
-        Ok(HelperReply::Version { version }) => Some(version),
-        _ => None,
+        helper: ctx_fence::helper::version(),
     }
 }
 
@@ -246,7 +231,7 @@ pub fn installed(places: &Places, home: &Path) -> Installed {
     }
     if places.helper.is_file() {
         pieces.push(Piece {
-            piece: "ctx-helper",
+            piece: "ctx-fence",
             version: run.helper.map(|v| format!("helper {v}")),
             protocol: None,
             path: Some(places.helper.display().to_string()),
@@ -361,14 +346,14 @@ mod tests {
     use super::*;
 
     fn b(ctx: &str, protocol: u32) -> Option<Build> {
-        Some(Build { version: format!("0.1.0+{ctx}"), ctx: ctx.into(), protocol, helper: Some(4) })
+        Some(Build { version: format!("0.1.0+{ctx}"), ctx: ctx.into(), protocol, helper: Some(HELPER_VERSION) })
     }
     fn server(ctx: &str, protocol: u32) -> Running {
         Running {
             server_version: Some(format!("0.1.0+{ctx}")),
             server_protocol: Some(protocol),
             busy: vec![],
-            helper: Some(4),
+            helper: Some(HELPER_VERSION),
         }
     }
 

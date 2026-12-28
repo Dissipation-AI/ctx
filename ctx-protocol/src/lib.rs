@@ -12,10 +12,11 @@
 pub mod agents;
 pub mod config;
 pub mod docs;
-pub mod helper;
+pub mod peer;
 pub mod sgr;
 pub mod time;
 pub mod toon;
+pub mod viewer;
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -25,7 +26,7 @@ use std::io::{self, Read, Write};
 /// Bump it also when the running server and a newly installed `ctx-launch` or `ctx piped-runner`
 /// wouldn't understand each other: after an update a server of the same protocol keeps running and
 /// starts the new ones.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 /// The commit this was built from (12 digits; `unknown` outside a git checkout).
 pub const COMMIT: &str = env!("CTX_COMMIT");
 /// The version and the commit: `0.1.0+7797c961665c`.
@@ -263,8 +264,6 @@ pub enum Request {
         window: Option<WindowRef>,
         folder: Option<String>,
         name: Option<String>,
-        /// The agent the tab is for (`None`: the asker's own). Only you, or that agent, may ask.
-        agent: Option<String>,
         /// A tab to copy: its folder, exported variables and command history, not what it's running.
         like: Option<TabRef>,
         /// The tab this one is a child of (`open tab under`): it goes in that tab's window, after
@@ -420,21 +419,34 @@ pub enum Request {
     /// `ctx reopen tabs from last session`: every tab that was open when the server last stopped
     /// (reboot, crash or restart) and isn't open now, back in its window.
     ReopenLastSession,
-    /// `open`, `xdg-open` and `pbcopy` in an agent's tab: hand something to your session, which
-    /// the agent's account can't reach.
+    /// Give other accounts' tabs a place in your windows (`tabs` and `gone` are place ids, see
+    /// [`peer::place`]): each of `tabs` that has none yet goes after the tab `after` (or in that
+    /// tab's place if it isn't in a window: the Agents window), and the places of `gone` are
+    /// dropped. With `show`, CTX.app (if it's running) brings the first of `tabs` to the front.
+    /// Only your own programs may ask.
+    Place {
+        tabs: Vec<u64>,
+        after: Option<u64>,
+        gone: Vec<u64>,
+        show: bool,
+    },
+    /// `open`, `xdg-open` and `pbcopy` in an agent's tab: hand something to a viewer another
+    /// account has connected to this server (the agent's account has no session of its own). A
+    /// file comes with the request as an open descriptor.
     Hand {
         what: Handed,
     },
 }
 
-/// What an agent hands to your session.
+/// What an agent hands to your session. The viewer decides what it does with it
+/// ([`viewer::take`]); nothing in between is trusted.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Handed {
     /// A web or mail link, opened in your browser or mail program.
     Link(String),
-    /// A file the agent could read, sent as its contents (so no path can be swapped under the
-    /// server), opened from a copy that can't run.
-    File { name: String, bytes: Vec<u8> },
+    /// A file the agent could read, sent as an open descriptor (so there's no path to swap), and
+    /// opened from a copy that can't run.
+    File { name: String },
     /// Text for your clipboard.
     Clipboard(String),
 }
@@ -560,8 +572,10 @@ pub struct StarterInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TabList {
     pub windows: Vec<WindowInfo>,
-    /// The agent asking (`None`: you), so it can tell its own tabs from ones it only sees.
-    pub caller: Option<String>,
+    /// Accounts whose servers should have been listed but didn't answer, each as a sentence. The
+    /// asker fills it in.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -569,6 +583,9 @@ pub struct WindowInfo {
     pub number: u64,
     pub name: Option<String>,
     pub tabs: Vec<TabInfo>,
+    /// Every place in the window in order: this server's tabs by number, and other accounts' by
+    /// place id ([`peer::place`]). For viewers that merge several servers; not in the JSON.
+    pub places: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -579,7 +596,8 @@ pub struct TabInfo {
     pub window: u64,
     /// `you`, or an agent such as `claude (pid 5512)`.
     pub opened_by: String,
-    /// The agent the tab belongs to (its account runs the shell); `None`: it's yours.
+    /// The account whose server the tab is in; `None`: your own. The asker fills it in, from the
+    /// account it connected to; a server never says.
     pub owner: Option<String>,
     /// The title a program set (OSC 0/2), shown second to the name.
     pub title: Option<String>,
@@ -742,10 +760,15 @@ pub struct FindResults {
     /// Hits found before the cap.
     pub total: u64,
     pub note: Option<String>,
+    /// As in [`TabList`]: servers that weren't searched.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct FindHit {
+    /// The account whose tab it is; `None`: your own. Filled in by the asker, as in [`TabInfo`].
+    pub owner: Option<String>,
     pub tab: u64,
     pub tab_name: Option<String>,
     /// `name`, `command` or `output`.
@@ -871,6 +894,11 @@ pub enum StreamIn {
     },
     /// After `Request::RunPiped`: pass this signal to the program.
     Signal(i32),
+    /// What came of the `StreamOut::Hand` with this id: a message, or why it wasn't done.
+    Handed {
+        id: u64,
+        result: Result<String, String>,
+    },
     /// CTX.app sends further requests on the same connection. The reply carries the same `id`
     /// (some replies come later than others: opening a tab answers once its shell is ready).
     Request {
@@ -906,6 +934,9 @@ pub enum StreamOut {
     Clipboard { tab: u64, text: String },
     /// Another client (not CTX.app) typed into or read a tab.
     Activity(ActivityEntry),
+    /// A program in the server's account hands something to this viewer's session. A file's
+    /// descriptor comes with the message. Answer with `StreamIn::Handed`.
+    Hand { id: u64, what: Handed },
 }
 
 /// One coalesced frame of changes to a tab's screen.
@@ -1094,7 +1125,7 @@ impl Output {
     /// The JSON value for `as json`, with `"schema": 1` first.
     pub fn to_json(&self) -> serde_json::Value {
         let inner = match self {
-            Output::Tabs(v) => serde_json::to_value(v),
+            Output::Tabs(v) => serde_json::to_value(v).map(without_places),
             Output::ClosedTabs(v) => serde_json::to_value(v),
             Output::Commands(v) => serde_json::to_value(v),
             Output::Activity(v) => serde_json::to_value(v),
@@ -1118,6 +1149,18 @@ impl Output {
         .expect("output types always serialise");
         with_schema(expand_events(inner))
     }
+}
+
+/// A tab list without the windows' `places`, which only viewers use.
+fn without_places(mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(windows) = v.get_mut("windows").and_then(|w| w.as_array_mut()) {
+        for w in windows {
+            if let Some(m) = w.as_object_mut() {
+                m.remove("places");
+            }
+        }
+    }
+    v
 }
 
 /// Turn every `{"line": n, "event": "<json text>"}` into one object with the event's fields.
@@ -1217,7 +1260,6 @@ mod tests {
                 window: Some(WindowRef::Name("Work".into())),
                 folder: None,
                 name: Some("x".into()),
-                agent: None,
                 like: Some(TabRef::Name("Dev server".into())),
                 under: Some(TabRef::Number(4)),
             },

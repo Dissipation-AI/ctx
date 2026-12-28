@@ -26,9 +26,10 @@ pub struct Identity {
     pub client_pid: i32,
     /// The scoped launcher it runs under (`ctx make launcher`), if any.
     pub launcher: Option<String>,
-    /// The agent it is: the agent account it runs as.
-    /// `None`: no agent rule applies, so it has your access.
+    /// The account it runs as, when that isn't this server's.
     pub principal: Option<String>,
+    /// That account is a person's.
+    pub person: bool,
     /// It's an agent integration's hook running a tool call.
     pub via_hook: bool,
 }
@@ -60,6 +61,7 @@ impl Identity {
     /// `dev (claude, pid 5512)` (or `claude (pid 5512)` for an agent program no rule names).
     pub fn ran_by(&self) -> String {
         let mut s = match &self.principal {
+            Some(p) if self.person && !self.is_agent => p.clone(),
             Some(p) if p != &self.program => format!("{p} ({}, pid {})", self.program, self.pid),
             Some(p) => format!("{p} (pid {})", self.pid),
             None if self.is_agent => format!("{} (pid {})", self.program, self.pid),
@@ -83,6 +85,7 @@ impl Identity {
             client_pid: 0,
             launcher: None,
             principal: None,
+            person: false,
             via_hook: false,
         }
     }
@@ -179,6 +182,7 @@ pub fn identify(
             client_pid,
             launcher,
             principal: None,
+            person: false,
             via_hook: false,
         },
         None => {
@@ -200,6 +204,7 @@ pub fn identify(
                 client_pid,
                 launcher,
                 principal: None,
+                person: false,
                 via_hook: false,
             }
         }
@@ -216,7 +221,7 @@ pub struct LogLine {
     pub start_us: u64,
     pub declared_name: Option<String>,
     pub ran_by: String,
-    /// The agent that asked (`None`: you).
+    /// The account that asked, when it isn't this server's.
     #[serde(default)]
     pub principal: Option<String>,
     pub sentence: String,

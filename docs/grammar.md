@@ -18,12 +18,12 @@ List open tabs, closed tabs, a tab's commands, the activity log, launchers or ag
 ctx list tabs|closed tabs|commands|activity|launchers|agents [in "<tab>"] [by me|<agent>] [since <number> minutes|hours|days ago] [up to <number>] [as json|toon]
 ```
 
-- `ctx list tabs`: Every open window and its tabs: number, name, folder, what's running, idle or busy, unread output.
+- `ctx list tabs`: Every open window and its tabs: number, name, folder, what's running, idle or busy, unread output. Tabs of the agents you may see are listed with their account.
 - `ctx list closed tabs`: Saved tabs that aren't running any more. Newest 20; `up to 100` for more.
 - `ctx list commands in "Dev server"`: Commands run in that tab: where, exit status, start time, duration. No output.
 - `ctx list activity by claude since 1 hour ago`: The activity log: who did what to which tab, newest first.
 - `ctx list launchers`: Scoped launchers ctx made, and which tabs are running them now.
-- `ctx list agents`: The agents (accounts in ctx-agents): administrators, grants, spaces, limits and tabs.
+- `ctx list agents`: The agents, as ctx-fence's record has them: grants, spaces, limits and who sees their tabs.
 
 ### `read`
 
@@ -39,6 +39,7 @@ ctx read ["<tab>" | everything | last <number> lines | last command | last <numb
 - `ctx read last command in "Dev server"`: Only the most recent command and its output.
 - `ctx read last 3 commands in "Dev server"`: The last 3 commands with their outputs, exit statuses and times.
 - `ctx read command 14 in tab 212`: One specific command and its output. Cite a line as `tab 212, command 14, line 3`.
+- `ctx read tab 4 of agent "email-agent"`: A tab in another account's own ctx server. Every sentence that names a tab takes `of agent`, if the OS lets you reach that account.
 
 ### `find`
 
@@ -86,6 +87,7 @@ ctx open window|tab [in window <number or name>] [at <folder>] [named "<name>"] 
 - `ctx open window`: A new window with one tab in your home folder.
 - `ctx open window at ~/code/site`: …starting in that folder.
 - `ctx open tab`: A new tab in the current window (the Agents window for agents).
+- `ctx open tab of agent "email-agent"`: A tab as that agent, in its own server, beside this one.
 - `ctx open tab in window 2 at ~/code/site named "Dev server"`: Any combination of window, folder and name. Prints the new tab's number.
 - `ctx open tab like "Dev server"`: A copy beside it: same folder, exported variables and history, without what it's running.
 - `ctx open tab under "Dev server" named "Dev server logs"`: A child of that tab, shown under it in the tab tree and kept beside it in its window.
@@ -326,27 +328,9 @@ ctx help ["<text>"]
 
 ## Agents: each is its own account; the OS's file permissions decide what it reaches
 
-- `ctx make agent named "email-agent"`: A new agent: its own account and private home (/Users/email-agent; ~/Agents/email-agent links to it), with ctx's hooks and skills for its agent programs.
-- `ctx switch to agent "email-agent"`: Open a tab as the agent, in its home (like su). Run claude, codex, pi… there.
-- `ctx switch tab 5 to agent "email-agent"`: Tab 5 becomes the agent's: its tab opens in that place, and tab 5 closes if nothing is running in it.
-- `ctx allow agent "email-agent" to read ~/Context/career`: Let it read that folder (an access-list entry).
-- `ctx allow agent "foreman" to write agent "email-agent"`: Make foreman an administrator of email-agent.
-- `ctx allow every agent to read ~/Context/style-guide.md`: Every agent may read it.
-- `ctx forbid agent "email-agent" to write ~/Context/career`: Take write back; reading stays.
-- `ctx forbid agent "email-agent" to read ~/Context/career`: Take all access back.
-- `ctx show agent "email-agent"`: Its account, administrators, grants, limits and tabs.
-- `ctx limit agent "email-agent" to 8 GB of memory`: Also: 200 processes, low priority, normal priority, nothing.
-- `ctx rename agent "email-agent" to "Email"`: The full name shown beside the account name.
-- `ctx lock agent "email-agent"`: Stop everything it runs, and let nothing start as it (no tab, login or scheduled job) until it's unlocked. Its files stay.
-- `ctx unlock agent "email-agent"`: It may start again; nothing it ran is restarted.
-- `ctx reset agent "email-agent"`: Rewrite its ctx-agent.toml as yours, with the defaults (after it replaced the file).
-- `ctx set up agent "email-agent"`: Install ctx's hooks and skills for each agent program it can run (done when it's made; again after you add or update one).
-- `ctx remove agent "email-agent"`: Delete the account; its home stays. Add `with its files` to trash it too.
-- `ctx make space named "research"`: A folder agents work in together: only the agents you add, and you, may use it.
-- `ctx add agent "email-agent" to space "research"`: It may read and write the space (its new tabs).
-- `ctx take agent "email-agent" out of space "research"`: It may no longer use the space.
-- `ctx list spaces`: Every space, its folder and the agents in it.
-- `ctx remove space "research"`: Delete the space's group; its folder stays. Add `with its files` to trash it.
+- `ctx switch to agent "email-agent"`: A tab as the agent, in its own ctx server and its home (like su). In a ctx tab it opens beside this one; in any other terminal, this terminal becomes it.
+- `ctx switch tab 5 to agent "email-agent"`: The agent's tab opens in tab 5's place, and tab 5 closes if nothing is running in it.
+- `ctx set up agent "email-agent"`: Install ctx's hooks and skills for each agent program it can run (again after you add or update one).
 
 ## Sessions: every harness's sessions in one format, to read, follow and review blind
 
@@ -375,7 +359,7 @@ Keys: enter, escape, tab, backspace, delete, space, up, down, left, right, home,
 
 Tab and window names must contain a letter and can't be exactly one of these words:
 
-`a`, `about`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `ask`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `update`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
+`a`, `about`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `ask`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `of`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `update`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
 
 ## Exit status
 

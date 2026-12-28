@@ -36,6 +36,9 @@ pub struct TabRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Evidence {
     pub tab: u64,
+    /// The account whose tab it is, when it isn't the asker's own (see [`say_whose`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub command: u64,
     /// Output line within the command, from 1; `None` cites the command line itself.
     pub line: Option<u64>,
@@ -351,7 +354,7 @@ pub fn ask(question: &str, tabs: &[TabRecord], model: &dyn Model, s: &Settings) 
                 },
             );
         match found {
-            Some(text) => evidence.push(Evidence { tab, command: cmd, line, text: redact(&text) }),
+            Some(text) => evidence.push(Evidence { tab, agent: None, command: cmd, line, text: redact(&text) }),
             None => removed += 1,
         }
     }
@@ -388,8 +391,33 @@ fn thousands(n: u64) -> String {
     out
 }
 
+fn tab_words(e: &Evidence) -> String {
+    let whose = e.agent.as_ref().map(|a| format!(" of agent \"{a}\"")).unwrap_or_default();
+    format!("tab {}{whose}", e.tab)
+}
+
+/// Where tabs of several accounts were read together, each had an id of its own (two accounts may
+/// both have a tab 4): put back whose tab each is. `ids`: (id, account, its tab number).
+pub fn say_whose(a: &mut Answer, ids: &[(u64, String, u64)]) {
+    for e in &mut a.evidence {
+        if let Some((_, who, n)) = ids.iter().find(|(id, ..)| *id == e.tab) {
+            e.agent = Some(who.clone());
+            e.tab = *n;
+        }
+    }
+    // The model's own words: whole numbers after "tab", from the end so positions hold.
+    for (at, _) in a.answer.to_ascii_lowercase().rmatch_indices("tab ") {
+        let start = at + 4;
+        let digits = a.answer[start..].bytes().take_while(u8::is_ascii_digit).count();
+        let id = a.answer[start..start + digits].parse::<u64>();
+        if let Some((_, who, n)) = ids.iter().find(|(id2, ..)| Ok(*id2) == id) {
+            a.answer.replace_range(start..start + digits, &format!("{n} of agent \"{who}\""));
+        }
+    }
+}
+
 /// The plain-text report.
-pub fn render(a: &Answer, multi: bool) -> String {
+pub fn render(a: &Answer) -> String {
     let mut out = String::from("Answer (written by a language model):\n");
     for line in a.answer.lines() {
         out.push_str(&format!("  {line}\n"));
@@ -403,10 +431,10 @@ pub fn render(a: &Answer, multi: bool) -> String {
             .evidence
             .iter()
             .map(|e| {
-                let t = if multi || true { format!("tab {}, ", e.tab) } else { String::new() };
+                let t = tab_words(e);
                 match e.line {
-                    Some(l) => format!("{t}command {}, line {l}:", e.command),
-                    None => format!("{t}command {}:", e.command),
+                    Some(l) => format!("{t}, command {}, line {l}:", e.command),
+                    None => format!("{t}, command {}:", e.command),
                 }
             })
             .collect();
@@ -447,7 +475,7 @@ pub fn render(a: &Answer, multi: bool) -> String {
         if a.cached { " (cached answer)" } else { "" }
     ));
     if let Some(e) = a.evidence.first() {
-        out.push_str(&format!("To see more: ctx read command {} in tab {}\n", e.command, e.tab));
+        out.push_str(&format!("To see more: ctx read command {} in {}\n", e.command, tab_words(e)));
     }
     out
 }
@@ -538,7 +566,7 @@ mod tests {
         assert_eq!(a.removed_citations, 2);
         assert!(!a.unsupported);
         assert_eq!(a.coverage.commands_read, 2);
-        let text = render(&a, false);
+        let text = render(&a);
         assert!(text.contains("tab 212, command 14, line 1:"), "{text}");
         assert!(text.contains("2 citations could not be verified and were removed"));
         assert!(text.contains("Coverage: read all 2 commands (5 lines). Confidence: high."));
@@ -569,7 +597,7 @@ mod tests {
         };
         let a = ask("anything?", &[tab()], &fake, &settings()).unwrap();
         assert!(a.unsupported);
-        assert!(render(&a, false).contains("unsupported"));
+        assert!(render(&a).contains("unsupported"));
     }
 
     #[test]
@@ -588,7 +616,7 @@ mod tests {
             assert!(tokens(p) + tokens(MAP_PROMPT) <= 4000 + 200, "prompt of {} tokens", tokens(p));
         }
         assert!(a.coverage.lines_read < a.coverage.lines_total);
-        assert!(render(&a, false).contains("the rest were skipped"));
+        assert!(render(&a).contains("the rest were skipped"));
     }
 
     #[test]
@@ -596,5 +624,30 @@ mod tests {
         assert_eq!(parse_address("C14L2", false, 5), Some((5, 14, Some(2))));
         assert_eq!(parse_address("T3C14", true, 5), Some((3, 14, None)));
         assert_eq!(parse_address("garbage", false, 5), None);
+    }
+
+    #[test]
+    fn evidence_says_whose_tab_it_is() {
+        let mut a = Answer {
+            question: "?".into(),
+            answer: "Fixed in tab 1003, as Tab 3 shows (tab 10030 is no tab).".into(),
+            confidence: "high".into(),
+            evidence: vec![
+                Evidence { tab: 3, agent: None, command: 1, line: None, text: "x".into() },
+                Evidence { tab: 1003, agent: None, command: 2, line: Some(4), text: "y".into() },
+            ],
+            removed_citations: 0,
+            unsupported: false,
+            coverage: Coverage { commands_read: 2, commands_total: 2, lines_read: 1, lines_total: 1, stopped: None },
+            model_calls: 1,
+            cached: false,
+        };
+        say_whose(&mut a, &[(1003, "b".into(), 3)]);
+        assert_eq!(a.answer, "Fixed in tab 3 of agent \"b\", as Tab 3 shows (tab 10030 is no tab).");
+        let text = render(&a);
+        assert!(
+            text.contains("tab 3, command 1:") && text.contains("tab 3 of agent \"b\", command 2, line 4:"),
+            "{text}"
+        );
     }
 }

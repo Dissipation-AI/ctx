@@ -22,7 +22,7 @@ const USAGE: &str = r##"ctx-fence: accounts for agents, services and people, and
   limit agent "a" to 8G of memory | 4G of swap | 50G of disk | 200 processes | cpu weight 100 | nothing
   rename agent "a" to "Full name"
   colour agent "a" "#3366ff"
-  show agent "a"        list agents        list spaces
+  show agent "a"        list agents [as json]        list spaces
   apply [only "a" …] [as json]        check        apply dry run
   door | helper | pam-session        (started by sshd, systemd and PAM)"##;
 
@@ -252,6 +252,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
         }
         "list" => match rest {
             [w] if w == "agents" || w == "accounts" => ls::ls(None),
+            [w, r#as, json] if w == "agents" && r#as == "as" && json == "json" => ls::json(),
             [w] if w == "spaces" => ls::spaces(),
             _ => Err(usage()),
         },

@@ -1,15 +1,15 @@
 //! Putting a built set of ctx in place, as root: every piece, or none.
 //!
 //! The new pieces are copied beside the old ones first, and signed and checked there. Then each is
-//! renamed into place with the old one kept beside it, the helper (and, when the protocol changed,
-//! the server) starts again, and both must answer as the new version. If anything fails, the old
+//! renamed into place with the old one kept beside it, the server starts again when the protocol
+//! changed, and it and the root helper must answer as the new version. If anything fails, the old
 //! pieces are renamed back. A journal lets the next run undo a swap the computer died in.
 //!
 //! The work runs in a process of its own, in its own session and deaf to hangups: restarting the
 //! server ends the tab that `sudo ctx update` may have been typed in.
 
 use super::pieces::{self, Commits, Places, Running, app_program, build_of, test_root};
-use ctx_protocol::helper::HELPER_VERSION;
+use ctx_fence::helper::HELPER_VERSION;
 use ctx_protocol::{COMMIT, PROTOCOL_VERSION, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const SIGN: &str = include_str!("../../../scripts/sign-helper.sh");
-const MAC_SERVICE: &str = include_str!("../../../ctx-helper/com.ctx.helper.plist");
-const LABEL: &str = "com.ctx.helper";
+const MAC_SERVICE: &str = include_str!("../../../ctx-fence/dist/macos/com.ctx-fence.helper.plist");
+const LABEL: &str = "com.ctx-fence.helper";
 const SKILLS: &[&str] = &["using-ctx", "interactive-programs"];
 
 /// The account the ctx server runs as.
@@ -35,21 +35,18 @@ pub struct Owner {
 
 impl Owner {
     pub fn named(name: &str) -> Result<Owner, String> {
-        let (uid, home) = ctx_server::sys::account(name).ok_or(format!("there's no account \"{name}\""))?;
-        Ok(Owner { name: name.into(), uid, home })
+        let a = ctx_protocol::peer::account_named(name).ok_or(format!("there's no account \"{name}\""))?;
+        Ok(Owner { name: a.name, uid: a.uid, home: a.home })
     }
 
-    /// Whose ctx this is: the helper's rules say, else whoever typed `sudo`.
-    pub fn find(places: &Places) -> Result<Owner, String> {
+    /// Whose ctx this is: ctx-fence's record says, else whoever typed `sudo`.
+    pub fn find() -> Result<Owner, String> {
         if test_root().is_some() {
             let home = PathBuf::from(ctx_server::sys::home());
             return Ok(Owner { name: ctx_server::sys::username(), uid: ctx_server::sys::uid(), home });
         }
-        let ruled = std::fs::read_to_string(&places.helper_rules)
-            .ok()
-            .and_then(|t| ctx_protocol::helper::HelperConfig::parse(&t).ok())
-            .map(|c| c.owner);
-        let name = ruled
+        let recorded = ctx_fence::config::Desired::load(&ctx_fence::config::etc()).ok().map(|d| d.machine.owner);
+        let name = recorded
             .or_else(|| std::env::var("SUDO_USER").ok())
             .filter(|n| n != "root")
             .ok_or("can't tell whose ctx this is; run it with sudo from your own account")?;
@@ -172,6 +169,12 @@ impl Install {
         test_root().is_none()
     }
 
+    /// Whether launchd has to be told about the helper. Otherwise it's left alone: it starts the
+    /// helper from its file for each request, and the ones running watch over agents' servers.
+    fn new_service(&self) -> bool {
+        std::fs::read_to_string(&self.places.helper_service).ok().as_deref() != Some(MAC_SERVICE)
+    }
+
     fn items(&self) -> Result<Vec<Item>, String> {
         let p = &self.places;
         let bin = |n: &str| Source::File(self.set.join("bin").join(n));
@@ -183,33 +186,23 @@ impl Install {
             v.push(Item::new(bin("ctx"), &p.ctx, 0o755));
             v.push(Item::new(bin("ctx-launch"), &p.launch, 0o755));
         }
-        if self.first || p.helper.exists() {
-            v.push(Item { sign: mac.then_some("com.ctx.helper"), ..Item::new(bin("ctx-helper"), &p.helper, 0o755) });
-            let service = if mac {
-                MAC_SERVICE.to_string()
-            } else {
-                format!(
-                    "[Unit]\nDescription=ctx helper (starts agents' tabs as their own accounts)\n\n[Service]\nExecStart={}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n",
-                    p.helper.display()
-                )
-            };
-            v.push(Item::new(Source::Text(service), &p.helper_service, 0o644));
+        if self.first || p.claude_skills.join(SKILLS[0]).exists() {
             for skills in [&p.claude_skills, &p.codex_skills] {
                 for s in SKILLS {
                     v.push(Item::new(Source::Folder(self.set.join("skills").join(s)), &skills.join(s), 0o755));
                 }
             }
         }
-        if self.first {
-            v.push(Item::new(Source::Text(format!("owner = \"{}\"\n", self.owner.name)), &p.helper_rules, 0o644));
-            // Login shells (agents' tabs among them) add the lines of /etc/paths.d to PATH.
-            if mac && Path::new("/opt/homebrew/bin").is_dir() {
-                v.push(Item::new(Source::Text("/opt/homebrew/bin\n".into()), &p.brew_path, 0o644));
-            }
+        // Login shells (agents' tabs among them) add the lines of /etc/paths.d to PATH.
+        if self.first && mac && Path::new("/opt/homebrew/bin").is_dir() {
+            v.push(Item::new(Source::Text("/opt/homebrew/bin\n".into()), &p.brew_path, 0o644));
         }
-        if !self.first && mac && p.fence.exists() && p.fence_helper.exists() {
+        if mac && (self.first || p.helper.exists()) {
             v.push(Item::new(bin("ctx-fence"), &p.fence, 0o755));
-            v.push(Item { sign: Some("com.ctx-fence.helper"), ..Item::new(bin("ctx-fence"), &p.fence_helper, 0o755) });
+            v.push(Item { sign: Some(LABEL), ..Item::new(bin("ctx-fence"), &p.helper, 0o755) });
+            if self.new_service() {
+                v.push(Item::new(Source::Text(MAC_SERVICE.into()), &p.helper_service, 0o644));
+            }
         }
         if let Some(app) = &self.app {
             v.push(Item { owners: true, ..Item::new(Source::Folder(self.set.join("CTX.app")), app, 0o755) });
@@ -305,13 +298,8 @@ impl Install {
     }
 
     fn restart_helper(&self) -> Result<(), String> {
-        if !self.real() || !self.places.helper.exists() {
+        if !self.real() || !self.places.helper_service.exists() {
             return Ok(());
-        }
-        if !cfg!(target_os = "macos") {
-            run(Command::new("systemctl").arg("daemon-reload"))?;
-            run(Command::new("systemctl").args(["enable", LABEL]))?;
-            return run(Command::new("systemctl").args(["restart", LABEL])).map(|_| ());
         }
         let _ = Command::new("/bin/launchctl").args(["bootout", &format!("system/{LABEL}")]).output();
         // launchd may still be taking the old one down, and refuses the new one meanwhile.
@@ -325,7 +313,7 @@ impl Install {
         }
     }
 
-    /// What answers now, asked by the set's own ctx as the owner (the helper answers only them).
+    /// What answers now, asked by the set's own ctx as the owner.
     fn probe(&self) -> Result<Running, String> {
         let out = run(self.owner.command(&self.set.join("bin/ctx")).arg("update-probe"))?;
         serde_json::from_str(&out).map_err(|e| format!("couldn't tell what's running: {e}"))
@@ -437,6 +425,7 @@ impl Install {
             self.undo(&swaps)?;
         }
         let items = self.items()?;
+        let new_service = self.new_service();
         let old_server = self.probe()?.server_protocol;
         println!("Copying the new pieces beside the old ones...");
         let copied = items.iter().try_for_each(|i| self.copy(i)).and_then(|()| fail_here("copy"));
@@ -448,7 +437,9 @@ impl Install {
         let swaps = self.swap(&items)?;
         let (mut server_restarted, mut app_was_open) = (false, false);
         let done = (|| {
-            self.restart_helper()?;
+            if new_service {
+                self.restart_helper()?;
+            }
             self.check()?;
             // Before the server restarts: the old app would take the new server for a stale one.
             app_was_open = self.quit_app();
@@ -462,8 +453,8 @@ impl Install {
         if let Err(e) = done {
             println!("That failed ({e}). Putting the old pieces back...");
             self.undo(&swaps).map_err(|u| format!("{e}; and putting the old pieces back failed: {u}"))?;
-            let mut after = vec![self.restart_helper()];
-            // It may not have been closed yet: the helper is checked first.
+            let mut after = if new_service { vec![self.restart_helper()] } else { vec![] };
+            // It may not have been closed yet: the pieces are checked first.
             app_was_open |= self.quit_app();
             if let Some(p) = old_server.filter(|_| server_restarted) {
                 after.push(self.restart_server(p));
@@ -522,7 +513,7 @@ fn start(args: &[String]) -> Result<i32, String> {
     let first = args.iter().position(|a| a == "--first").and_then(|i| args.get(i + 1));
     let owner = match first {
         Some(n) => Owner::named(n)?,
-        None => Owner::find(&places)?,
+        None => Owner::find()?,
     };
     let app = places.app(&owner.home).filter(|_| first.is_none() && set.join("CTX.app").is_dir());
     let mut install =

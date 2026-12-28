@@ -51,6 +51,17 @@ fn a_line_bash_refuses_ends_the_run() {
 }
 
 #[test]
+fn a_prompt_drawn_again_around_a_typed_line_is_not_a_refusal() {
+    // A line editor may draw its prompt again, marks and all, while a line is being put in (bash
+    // does for long ones). Only a prompt further down says the shell is done with the line.
+    let s = Server::start("redraw");
+    s.ctx(&["open", "tab", "named", "R", "at", "/tmp"]).ok();
+    let widget = "again() { zle .bracketed-paste; zle reset-prompt; zle -R; sleep 0.3; }; zle -N bracketed-paste again";
+    s.ctx(&["run", "in", "R", widget]).ok();
+    assert_eq!(s.ctx(&["run", "in", "R", "echo once"]).ok().stdout, "once\n");
+}
+
+#[test]
 fn refusals_say_what_to_do_instead() {
     let s = Server::start("refuse");
     s.ctx(&["open", "tab", "named", "Busy", "at", "/tmp"]).ok();
@@ -469,6 +480,19 @@ fn ctx_app_subscription_gets_screens_and_sends_input() {
         Response::Ok(Output::History(h)) => assert!(h.end >= h.first && h.lines.len() as u64 == h.end - h.from),
         other => panic!("{other:?}"),
     }
+    // An agent's tab the app saw first is with the agents' tabs; a place asked for beside a tab wins,
+    // and the app seeing it again changes nothing.
+    let (a, b) = (peer::place(616, 1).unwrap(), peer::place(616, 2).unwrap());
+    let steps =
+        [(a, None, vec![1, a]), (b, None, vec![1, a, b]), (b, Some(1), vec![1, b, a]), (b, None, vec![1, b, a])];
+    for (i, (tab, after, want)) in steps.into_iter().enumerate() {
+        let r = ask(&mut c, 10 + 2 * i as u64, Request::Place { tabs: vec![tab], after, gone: vec![], show: false });
+        assert!(matches!(r, Response::Ok(_)), "{r:?}");
+        let Response::Ok(Output::Tabs(l)) = ask(&mut c, 11 + 2 * i as u64, Request::ListTabs) else {
+            panic!("no list")
+        };
+        assert_eq!(l.windows[0].places, want, "{l:?}");
+    }
     let o = s.ctx(&["list", "commands", "in", "Shown", "as", "json"]).ok().stdout.clone();
     assert!(o.contains("\"ran_by\": \"you\""), "keys from the app are the person's: {o}");
 }
@@ -579,6 +603,9 @@ fn a_copy_keeps_folder_exported_variables_and_history() {
     assert_eq!(o, "kept-\n/usr\n");
     // Tabs an agent opens (the tests run as one) have no pager to wait on.
     assert_eq!(s.ctx(&["run", "in", "Src 2", "echo $PAGER $GIT_PAGER"]).ok().stdout, "cat cat\n");
+    // …and a comment is a comment, whatever is in it.
+    let noted = "# it isn't part of the command\necho noted";
+    assert_eq!(s.ctx(&["run", "in", "Src 2", noted, "within", "20", "seconds"]).ok().stdout, "noted\n");
     let o = s.ctx(&["run", "in", "Src 2", "fc -ln 1"]).ok().stdout.clone();
     assert!(o.contains("echo first-command") && o.contains("sleep 600"), "{o}");
     let screen = s.ctx(&["read", "Src 2"]).ok().stdout.clone();
@@ -1179,4 +1206,28 @@ fn piped_programs_run_under_the_accounts_one_server() {
     s.envs(&mut cmd);
     let out = cmd.output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("already running"), "{out:?}");
+}
+
+#[test]
+fn sessions_come_in_the_same_json_and_toon_as_everything_else() {
+    let s = Server::start("sessionsjson");
+    let v: serde_json::Value = serde_json::from_str(&s.ctx(&["list", "sessions", "as", "json"]).ok().stdout).unwrap();
+    assert_eq!(v, serde_json::json!({ "schema": 1, "sessions": [] }));
+    assert!(s.ctx(&["list", "sessions", "as", "toon"]).ok().stdout.starts_with("schema: 1\n"));
+}
+
+#[test]
+fn a_folder_named_by_a_link_finds_what_ran_in_it() {
+    let s = Server::start("linkfolder");
+    std::fs::create_dir_all(s.home.join("real")).unwrap();
+    std::os::unix::fs::symlink(s.home.join("real"), s.home.join("link")).unwrap();
+    let (real, link) = (s.home.join("real"), s.home.join("link"));
+    let (real, link) = (real.to_str().unwrap(), link.to_str().unwrap());
+    s.ctx(&["open", "tab", "named", "L", "at", real]).ok();
+    s.ctx(&["run", "in", "L", "echo needle"]).ok();
+    for folder in [real, link] {
+        let found = s.ctx(&["find", "needle", "at", folder]).ok().stdout.clone();
+        assert!(found.contains("  > needle"), "at {folder}: {found}");
+    }
+    assert!(!s.ctx(&["find", "needle", "at", "/usr"]).stdout.contains("  > needle"));
 }
