@@ -48,9 +48,7 @@ struct Envelope {
 
 /// The asker's side: send `s`; the pid of the started server.
 pub fn request(s: &Start) -> Result<i32, String> {
-    let path = crate::helper::socket();
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|e| format!("ctx-fence's helper isn't running ({}: {e}); is ctx-fence installed?", path.display()))?;
+    let mut stream = crate::helper::connect()?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let mut line = serde_json::to_vec(&Envelope { start: s.clone() }).map_err(|e| e.to_string())?;
     line.push(b'\n');

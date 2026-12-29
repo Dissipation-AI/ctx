@@ -62,18 +62,22 @@ pub fn request(args: &[String]) -> Res<Answer> {
     request_with(args, None)
 }
 
+/// The helper's socket, or why this process can't use it.
+pub fn connect() -> Result<UnixStream, String> {
+    let path = socket();
+    UnixStream::connect(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => format!(
+            "{}: {e}. Only accounts in the group {} may ask; if you were just put in it, log in again",
+            path.display(),
+            crate::config::HIRE
+        ),
+        _ => format!("ctx-fence's helper isn't running ({}: {e}); is ctx-fence installed?", path.display()),
+    })
+}
+
 /// [`request`], with a template's folder read here, as whoever asks.
 pub fn request_with(args: &[String], template: Option<&std::path::Path>) -> Res<Answer> {
-    let mut s = UnixStream::connect(socket()).map_err(|e| {
-        Fail::failed(match e.kind() {
-            std::io::ErrorKind::PermissionDenied => format!(
-                "{}: {e}. Only accounts in the group {} may ask; if you were just put in it, log in again",
-                socket().display(),
-                crate::config::HIRE
-            ),
-            _ => format!("{}: {e} (is ctx-fence's helper running?)", socket().display()),
-        })
-    })?;
+    let mut s = connect().map_err(Fail::failed)?;
     let line = serde_json::to_string(args).map_err(|e| Fail::failed(e.to_string()))?;
     s.write_all(line.as_bytes()).and_then(|_| s.write_all(b"\n")).map_err(|e| Fail::failed(e.to_string()))?;
     let sent = template.map(|t| crate::template::send(t, &s)).unwrap_or(Ok(()));
