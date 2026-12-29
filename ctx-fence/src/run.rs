@@ -7,18 +7,20 @@
 //! outlives a run belongs.
 
 use crate::sys::{self, Fail, Observe, Res};
-use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Every process of a run has this in its environment, with the run's own value.
 const MARK: &str = "CTX_FENCE_RUN";
 
-static COMMAND: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn stop(_: libc::c_int) {
-    let pid = COMMAND.load(Ordering::Relaxed);
-    if pid > 0 {
-        // SAFETY: kill is async-signal-safe.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+/// The signals that stop a run, as a set.
+fn stops() -> libc::sigset_t {
+    // SAFETY: fills in a set of our own.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        set
     }
 }
 
@@ -37,22 +39,35 @@ pub fn run(name: &str, command: &str, given: Vec<(String, String)>) -> Res<i32> 
     let mut env = crate::start::environment(&d, &a, &user, session.as_ref(), &path);
     env.extend(given);
     let mark = format!("{}-{}", std::process::id(), sys::run(&["date", "+%s%N"]).unwrap_or_default().trim());
+    // Held from before the fork, so a stop that comes early isn't missed.
+    let stops = stops();
     // SAFETY: fork in a single-threaded process; the child leaves by exec or _exit.
-    let pid = unsafe { libc::fork() };
+    let pid = unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &stops, std::ptr::null_mut());
+        libc::fork()
+    };
     if pid < 0 {
         return Err(Fail::failed("couldn't fork"));
     }
     if pid == 0 {
+        // SAFETY: the command gets signals as usual.
+        unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &stops, std::ptr::null_mut()) };
         let why = child(&d, &a, &user, command, &env, &mark);
         eprintln!("ctx-fence: {why}");
         // SAFETY: leave without running the parent's destructors (the PAM session).
         unsafe { libc::_exit(126) };
     }
-    COMMAND.store(pid, Ordering::Relaxed);
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        // SAFETY: a handler that only calls kill.
-        unsafe { libc::signal(sig, stop as *const () as libc::sighandler_t) };
-    }
+    // A stop ends all of the run, not only the command: a child of the command's that lives on keeps
+    // its output open, and the command's tab, which is what is waited for, stays for that.
+    let (uid, marked) = (a.uid, mark.clone());
+    std::thread::spawn(move || {
+        let mut sig = 0;
+        // SAFETY: waits for signals this process holds; then signals our own child.
+        while unsafe { libc::sigwait(&stops, &mut sig) } == 0 {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            end_marked(uid, &marked);
+        }
+    });
     sys::log(&format!("run in {name}: started"));
     let code = crate::start::wait_for(pid);
     let left = end_marked(a.uid, &mark);
