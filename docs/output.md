@@ -23,7 +23,7 @@ Errors have the same shape everywhere:
 
 Open windows and their tabs.
 
-Fields: `schema` (number), `windows` (list), `windows[].number` (number), `windows[].name` (text), `windows[].tabs` (list), `windows[].tabs[].number` (number), `windows[].tabs[].name` (text), `windows[].tabs[].folder` (text), `windows[].tabs[].window` (number), `windows[].tabs[].opened_by` (text), `windows[].tabs[].owner` (text), `windows[].tabs[].title` (nullable), `windows[].tabs[].state` (text), `windows[].tabs[].running` (text), `windows[].tabs[].pid` (number), `windows[].tabs[].started` (text), `windows[].tabs[].unread_lines` (number), `windows[].tabs[].columns` (number), `windows[].tabs[].rows` (number), `windows[].tabs[].shell_integration` (boolean), `windows[].tabs[].permissions_of` (nullable), `windows[].tabs[].remote_host` (nullable), `windows[].tabs[].remote_command` (nullable), `windows[].tabs[].remote_name` (nullable), `windows[].tabs[].parent` (nullable), `unanswered` (list).
+Fields: `schema` (number), `windows` (list), `windows[].number` (number), `windows[].name` (text), `windows[].tabs` (list), `windows[].tabs[].number` (number), `windows[].tabs[].name` (text), `windows[].tabs[].folder` (text), `windows[].tabs[].window` (number), `windows[].tabs[].opened_by` (text), `windows[].tabs[].owner` (text), `windows[].tabs[].title` (nullable), `windows[].tabs[].state` (text), `windows[].tabs[].running` (text), `windows[].tabs[].pid` (number), `windows[].tabs[].started` (text), `windows[].tabs[].unread_lines` (number), `windows[].tabs[].columns` (number), `windows[].tabs[].rows` (number), `windows[].tabs[].shell_integration` (boolean), `windows[].tabs[].permissions_of` (nullable), `windows[].tabs[].remote_host` (nullable), `windows[].tabs[].remote_command` (nullable), `windows[].tabs[].remote_name` (nullable), `windows[].tabs[].parent` (nullable).
 
 ```json
 {
@@ -57,8 +57,7 @@ Fields: `schema` (number), `windows` (list), `windows[].number` (number), `windo
         }
       ]
     }
-  ],
-  "unanswered": []
+  ]
 }
 ```
 
@@ -69,7 +68,6 @@ windows[1]:
     name: Work
     tabs[1]{number,name,folder,window,opened_by,owner,title,state,running,pid,started,unread_lines,columns,rows,shell_integration,permissions_of,remote_host,remote_command,remote_name,parent}:
       43,Dev server,/Users/c/code/site,2,"dev (claude, pid 5512)",dev,null,busy,npm run dev,81234,"2026-10-10T17:52:01Z",12,120,40,true,null,null,null,null,null
-unanswered[0]:
 ```
 
 ## `ctx list closed tabs`
@@ -342,7 +340,7 @@ waited_seconds: 1.8
 
 Matches in names, commands and output, newest first, with two lines of context.
 
-Fields: `schema` (number), `text` (text), `hits` (list), `hits[].owner` (nullable), `hits[].tab` (number), `hits[].tab_name` (text), `hits[].found_in` (text), `hits[].command` (number), `hits[].command_text` (text), `hits[].line` (number), `hits[].ran_by` (text), `hits[].at` (text), `hits[].text` (text), `hits[].before` (list), `hits[].after` (list), `total` (number), `note` (nullable), `unanswered` (list).
+Fields: `schema` (number), `text` (text), `hits` (list), `hits[].owner` (nullable), `hits[].tab` (number), `hits[].tab_name` (text), `hits[].found_in` (text), `hits[].command` (number), `hits[].command_text` (text), `hits[].line` (number), `hits[].ran_by` (text), `hits[].at` (text), `hits[].text` (text), `hits[].before` (list), `hits[].after` (list), `total` (number), `note` (nullable).
 
 ```json
 {
@@ -368,8 +366,7 @@ Fields: `schema` (number), `text` (text), `hits` (list), `hits[].owner` (nullabl
     }
   ],
   "total": 1,
-  "note": null,
-  "unanswered": []
+  "note": null
 }
 ```
 
@@ -391,7 +388,6 @@ hits[1]:
     after[0]:
 total: 1
 note: null
-unanswered[0]:
 ```
 
 ## `ctx list activity by claude since 1 hour ago`

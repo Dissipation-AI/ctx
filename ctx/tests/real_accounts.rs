@@ -72,13 +72,12 @@ impl Drop for Agents {
 
 /// A tab of an agent's, for running commands as it.
 struct Tab<'a> {
-    s: &'a Server,
     agent: &'a str,
     number: String,
 }
 
 impl Tab<'_> {
-    fn open<'a>(s: &'a Server, agent: &'a str) -> Tab<'a> {
+    fn open<'a>(s: &Server, agent: &'a str) -> Tab<'a> {
         let o = s.ctx(&["switch", "to", "agent", agent]);
         if o.code != 0 {
             let look = format!(
@@ -91,13 +90,21 @@ impl Tab<'_> {
         }
         let o = o.ok().stdout.clone();
         assert!(o.contains(&format!("of agent \"{agent}\"")), "{o}");
-        Tab { s, agent, number: o.split_whitespace().nth(2).unwrap().to_string() }
+        Tab { agent, number: o.split_whitespace().nth(2).unwrap().to_string() }
     }
 
-    /// What `command` prints, typed into this tab by you.
+    /// ctx run as the agent's account, which is the way into its tabs from a command line.
+    fn own_ctx(&self, args: &[&str]) -> String {
+        run("sudo", &[&["-n", "-Hu", self.agent, CTX], args].concat()).0
+    }
+
+    /// What `command` prints in this tab.
     fn run(&self, command: &str) -> String {
-        let o = self.s.ctx(&["run", "in", "tab", &self.number, "of", "agent", self.agent, command]);
-        o.stdout + &o.stderr
+        self.own_ctx(&["run", "in", "tab", &self.number, command])
+    }
+
+    fn read(&self) -> String {
+        self.own_ctx(&["read", "tab", &self.number])
     }
 
     /// A ctx sentence said by the agent.
@@ -157,16 +164,13 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     tb.run("echo marker-of-b");
     let list = s.ctx(&["list", "tabs"]).ok().stdout.clone();
     assert!(list.contains("\"Mine\""), "{list}");
-    for n in [a, b] {
-        assert!(list.contains(&format!("of agent \"{n}\"")), "{list}");
-    }
-    let read = |t: &Tab| s.ctx(&["read", "tab", &t.number, "of", "agent", t.agent]).ok().stdout.clone();
-    assert!(read(&ta).contains("marker-of-a") && !read(&ta).contains("marker-of-b"));
-    assert!(read(&tb).contains("marker-of-b") && !read(&tb).contains("marker-of-a"));
+    assert!(!list.contains("of agent"), "a sentence is about your own tabs: {list}");
+    assert!(ta.read().contains("marker-of-a") && !ta.read().contains("marker-of-b"));
+    assert!(tb.read().contains("marker-of-b") && !tb.read().contains("marker-of-a"));
     let mine = s.ctx(&["run", "in", "Mine", "id -un"]).ok().stdout.clone();
     assert_eq!(mine.trim(), me());
     let found = s.ctx(&["find", "marker-of-"]).ok().stdout.clone();
-    assert!(found.contains(&format!("of agent \"{a}\"")) && found.contains(&format!("of agent \"{b}\"")), "{found}");
+    assert!(!found.contains("marker-of-a") && !found.contains("marker-of-b"), "{found}");
 
     // An agent against you: every socket of your servers, this one and the real one, refuses it with
     // the OS's own error.
@@ -187,17 +191,11 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     let o = ta.run(&format!("CTX_HOME='{}' {CTX} list tabs; echo \"exit $?\"", s.dir.display()));
     eprintln!("{a} using your CTX_HOME: {o}");
     assert!(!o.contains("Mine") && !o.contains("exit 0"), "{o}");
+    // Nor can it have the helper start another account's server, yours or an agent's.
     let you = me();
-    for theirs in [
-        format!("read tab 1 of agent {you}"),
-        format!("run in tab 1 of agent {you} 'id -un'"),
-        format!("type 'touch /tmp/typed' into tab 1 of agent {you} then press enter"),
-        format!("press ctrl-c in tab 1 of agent {you}"),
-        format!("close tab 1 of agent {you} without asking"),
-        format!("open tab of agent {you}"),
-    ] {
-        let o = ta.refused(&theirs);
-        eprintln!("{a}: ctx {theirs}: {}", o.lines().next().unwrap_or_default());
+    for who in [you.as_str(), b] {
+        let o = ta.refused(&format!("switch to agent {who}"));
+        eprintln!("{a}: ctx switch to agent {who}: {}", o.lines().next().unwrap_or_default());
     }
     let o = ta.ctx("list tabs");
     assert!(!o.contains("Mine") && !o.contains(b), "{o}");
@@ -210,45 +208,36 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     let theirs = [data.join("drive/drive.sock"), data.join("view/view.sock")];
     let o = connect(&ta, &theirs);
     assert_eq!(o.matches("EACCES").count(), 2, "{o}");
-    let on_b = |what: &str| format!("{what} tab {} of agent {b}", tb.number);
-    ta.refused(&on_b("read"));
 
-    // Observing: it reads, and can't type.
+    // Observing: the server's read-only socket, and still not the one that types.
     // (A change to what an account reaches ends what it was running, so its tab is opened again.)
     fence(&["allow", "agent", a, "to", "observe", "agent", b]);
     let ta = Tab::open(&s, a);
-    assert!(wait_for(|| ta.ctx(&on_b("read")).contains("marker-of-b")), "{}", ta.ctx(&on_b("read")));
-    assert!(ta.ctx("list tabs").contains(&format!("of agent \"{b}\"")), "{}", ta.ctx("list tabs"));
-    let o = connect(&ta, &theirs);
-    assert!(o.contains("EACCES") && o.contains("CONNECTED") && o.find("EACCES") < o.find("CONNECTED"), "{o}");
-    let typing = format!("run in tab {} of agent {b} 'touch /tmp/typed-by-a'", tb.number);
-    let o = ta.refused(&typing);
-    eprintln!("an observer typing: {}", o.lines().next().unwrap_or_default());
-    ta.refused(&format!("{} without asking", on_b("close")));
-    ta.refused(&format!("open tab of agent {b}"));
-    // One way only.
-    tb.refused(&format!("read tab {} of agent {a}", ta.number));
+    let only_view = |o: &str| {
+        let line = |p: &str| o.lines().find(|l| l.ends_with(p)).unwrap_or_default().to_string();
+        line("drive.sock").starts_with("EACCES") && line("view.sock").starts_with("CONNECTED")
+    };
+    assert!(wait_for(|| only_view(&connect(&ta, &theirs))), "{}", connect(&ta, &theirs));
+    ta.refused(&format!("switch to agent {b}"));
 
-    // Administering: both.
+    // Whatever files it's given, it never acts in another agent's tabs.
     fence(&["allow", "agent", a, "to", "write", home(b).to_str().unwrap()]);
     let ta = Tab::open(&s, a);
-    let typing = format!("run in tab {} of agent {b} 'id -un'", tb.number);
-    assert!(wait_for(|| ta.ctx(&typing).lines().any(|l| l == b)), "{}", ta.ctx(&typing));
-    assert!(ta.ctx(&on_b("read")).contains("marker-of-b"));
+    assert!(wait_for(|| only_view(&connect(&ta, &theirs))), "{}", connect(&ta, &theirs));
+    ta.refused(&format!("switch to agent {b}"));
 
     // Taken back, both ways, for a connection too.
     fence(&["forbid", "agent", a, "to", "read", home(b).to_str().unwrap()]);
     fence(&["forbid", "agent", a, "to", "observe", "agent", b]);
     let ta = Tab::open(&s, a);
     assert!(wait_for(|| connect(&ta, &theirs).matches("EACCES").count() == 2), "{}", connect(&ta, &theirs));
-    ta.refused(&on_b("read"));
 
     // Your server stops and starts again; the agents' tabs run on.
     let shell = ta.run("echo $$");
     let number = ta.number.clone();
     s.stop();
     s.spawn();
-    let ta = Tab { s: &s, agent: a, number };
+    let ta = Tab { agent: a, number };
     assert_eq!(ta.run("echo $$"), shell, "the agent's shell is another one");
 
     // What a server costs, idle, and whose permissions it runs with.

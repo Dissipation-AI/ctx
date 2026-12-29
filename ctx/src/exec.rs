@@ -2,7 +2,7 @@
 //! `ctx mcp` returns it to the agent.
 
 use crate::client::{self, Connection};
-use crate::{ask, instructions, integrations, launchers, others, update};
+use crate::{ask, instructions, integrations, launchers, update};
 use ctx_cli::parse::{self, Command, Format, Sentence};
 use ctx_cli::render::{self, Style};
 use ctx_cli::{grammar, help};
@@ -60,7 +60,7 @@ pub fn context() -> parse::Context {
 }
 
 pub fn style() -> Style {
-    Style { tz: ctx_server::sys::tz_offset(), home: ctx_server::sys::home(), of: None }
+    Style { tz: ctx_server::sys::tz_offset(), home: ctx_server::sys::home() }
 }
 
 /// Run a sentence given as words (argv without the program name).
@@ -219,12 +219,12 @@ fn open_tab_names() -> Vec<String> {
 }
 
 /// Print an answer; `of` is the account whose server gave it, when it isn't this one's own.
-pub fn print_output(out: &mut Out, o: &Output, format: Format, of: Option<&str>) {
+pub fn print_output(out: &mut Out, o: &Output, format: Format) {
     match format {
         Format::Json => out.line(render::render_json(o)),
         Format::Toon => out.line(render::render_toon(o)),
         Format::Text => {
-            let p = render::render(o, &Style { of: of.map(str::to_string), ..style() });
+            let p = render::render(o, &style());
             out.stdout.push_str(&p.out);
             for n in p.notes {
                 out.err(format!("({n})"));
@@ -291,34 +291,27 @@ fn execute(s: Sentence, caller: Caller) -> Out {
             }
         },
         Command::Server(Request::Status) => {
-            let status = server_request(s.canonical, Request::Status, format, caller, s.agent.as_deref());
-            // What's installed is this computer's, whoever's server was asked.
-            if s.agent.is_some() { status } else { update::add_to_status(status, format) }
+            update::add_to_status(server_request(s.canonical, Request::Status, format, caller), format)
         }
         Command::Update { without_asking } => update::run(without_asking, format, caller),
-        Command::Server(req) => server_request(s.canonical, req, format, caller, s.agent.as_deref()),
+        Command::Server(req) => server_request(s.canonical, req, format, caller),
         Command::Attach { tab } => {
             if caller == Caller::Mcp {
                 out.err("attach connects a terminal to a tab; agents use run, type, press and read instead.");
                 return out.code(1);
             }
-            match connect(s.agent.as_deref(), ClientKind::Cli, false) {
+            match Connection::open(ClientKind::Cli) {
                 Ok(c) => out.code(crate::attach::attach(c, s.canonical, tab)),
                 Err(client::NoServer(m)) => no_server(&m, format),
             }
         }
-        Command::Restart { without_asking } => match match &s.agent {
-            Some(a) => client::restart_mismatched_of(a, without_asking),
-            None => client::restart_mismatched(without_asking),
-        } {
+        Command::Restart { without_asking } => match client::restart_mismatched(without_asking) {
             Some(Ok(m)) => {
                 out.line(m);
                 out.code(0)
             }
             Some(Err(m)) => no_server(&m, format),
-            None => {
-                server_request(s.canonical, Request::Restart { without_asking }, format, caller, s.agent.as_deref())
-            }
+            None => server_request(s.canonical, Request::Restart { without_asking }, format, caller),
         },
         Command::InstallInstructions { agent, folder } => instructions::install(&agent, folder.as_deref(), format),
         Command::RemoveInstructions { agent, folder } => instructions::remove(&agent, folder.as_deref(), format),
@@ -335,9 +328,7 @@ fn execute(s: Sentence, caller: Caller) -> Out {
         Command::ListAgents => crate::accounts::list(format),
         Command::Agent(c) => crate::accounts::run(c, s.canonical, caller == Caller::Cli),
         Command::Session(c) => crate::sessions::run(c, format),
-        Command::Ask { question, about, within_ms } => {
-            ask::run(&question, about, within_ms, format, s.agent.as_deref())
-        }
+        Command::Ask { question, about, within_ms } => ask::run(&question, about, within_ms, format),
         Command::Mcp => {
             if caller == Caller::Mcp {
                 out.err("Already serving MCP.");
@@ -353,15 +344,7 @@ fn execute(s: Sentence, caller: Caller) -> Out {
     }
 }
 
-/// The server a sentence goes to: this account's own, or that of the account it names.
-pub fn connect(agent: Option<&str>, kind: ClientKind, start: bool) -> Result<Connection, client::NoServer> {
-    match agent {
-        Some(a) => Connection::open_of(a, kind, start),
-        None => Connection::open(kind),
-    }
-}
-
-fn server_request(sentence: String, mut req: Request, format: Format, caller: Caller, agent: Option<&str>) -> Out {
+fn server_request(sentence: String, mut req: Request, format: Format, caller: Caller) -> Out {
     let mut out = Out::default();
     // `ctx run` with no command reads it from standard input (a heredoc).
     if let Request::Run { command, .. } = &mut req
@@ -380,49 +363,9 @@ fn server_request(sentence: String, mut req: Request, format: Format, caller: Ca
     }
     let is_restart = matches!(req, Request::Restart { .. });
     let kind = if caller == Caller::Mcp { ClientKind::Mcp } else { ClientKind::Cli };
-    // Its own name is just this account.
-    let agent = agent.filter(|a| *a != ctx_server::sys::username());
-    if let (Some(a), Request::Find { filter, .. } | Request::ListActivity { filter, .. }) = (agent, &mut req) {
-        *filter = others::filter_for(filter, a);
-    }
-    // Opening something there is worth starting the server for; there's nothing to see in one that
-    // isn't running.
-    let start = matches!(req, Request::OpenTab { .. } | Request::Reopen { .. } | Request::ReopenLastSession);
-    let mut conn = match connect(agent, kind, start) {
+    let mut conn = match Connection::open(kind) {
         Ok(c) => c,
         Err(client::NoServer(m)) => return no_server(&m, format),
-    };
-    // Where a tab is shown is this account's arrangement, whoever's tab it is.
-    if conn.of.is_some()
-        && let Request::Show { tab } | Request::Move { tab, .. } = &mut req
-    {
-        match place_of(&mut conn, tab) {
-            Ok(place) => *tab = TabRef::Number(place),
-            Err(e) => {
-                let code = print_error(&mut out, &e, format);
-                return out.code(code);
-            }
-        }
-        conn = match Connection::open(kind) {
-            Ok(c) => c,
-            Err(client::NoServer(m)) => return no_server(&m, format),
-        };
-    }
-    let theirs = match &req {
-        Request::CloseWindow { window, without_asking } => match in_window(&mut conn, window, *without_asking) {
-            Ok(v) => v,
-            Err(m) if ask_first(caller, format) && yes(&m) => {
-                req = confirm(req);
-                let Request::CloseWindow { window, .. } = &req else { unreachable!() };
-                in_window(&mut conn, window, true).unwrap_or_default()
-            }
-            Err(m) => {
-                let m = format!("{m} To close it anyway: `{sentence} without asking`");
-                let code = print_error(&mut out, &ErrorReply::new(ErrorKind::NeedsConfirmation, m), format);
-                return out.code(code);
-            }
-        },
-        _ => Vec::new(),
     };
     let mut env = Envelope { sentence, request: req };
     loop {
@@ -432,29 +375,9 @@ fn server_request(sentence: String, mut req: Request, format: Format, caller: Ca
         };
         match reply {
             Response::Ok(o) => {
-                let o = match (o, &env.request) {
-                    // These cover every server this account can reach.
-                    (Output::Tabs(l), Request::ListTabs) if agent.is_none() => Output::Tabs(others::add_tabs(l)),
-                    (Output::Found(f), Request::Find { filter, limit, .. })
-                        if agent.is_none() && filter.tab.is_none() =>
-                    {
-                        Output::Found(others::add_hits(f, &env.sentence, filter, *limit))
-                    }
-                    (o, _) => o,
-                };
-                // A tab opened in another account's server gets a place in this one's windows.
-                if let (Some(a), Output::Opened(Opened { tab: Some(n), .. })) = (&conn.of, &o) {
-                    others::place(a, *n, None, false);
-                }
-                for (account, tab) in &theirs {
-                    close_theirs(&mut out, &env.sentence, account, *tab);
-                }
-                print_output(&mut out, &o, format, conn.of.as_ref().map(|a| a.name.as_str()));
+                print_output(&mut out, &o, format);
                 if is_restart {
-                    match agent {
-                        Some(a) => client::wait_for_server_of(a),
-                        None => client::wait_for_new_server(),
-                    }
+                    client::wait_for_new_server();
                 }
                 let code = exit_code(&o, &env.request);
                 return out.code(code);
@@ -466,7 +389,7 @@ fn server_request(sentence: String, mut req: Request, format: Format, caller: Ca
                 }
                 env.request = confirm(env.request);
                 env.sentence.push_str(" without asking");
-                conn = match connect(agent, kind, false) {
+                conn = match Connection::open(kind) {
                     Ok(c) => c,
                     Err(client::NoServer(m)) => return no_server(&m, format),
                 };
@@ -490,75 +413,6 @@ fn yes(question: &str) -> bool {
     let mut answer = String::new();
     let _ = std::io::stdin().read_line(&mut answer);
     matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
-}
-
-/// The place id of an open tab of another account's server, which gets a place if it has none.
-fn place_of(conn: &mut Connection, tab: &TabRef) -> Result<u64, ErrorReply> {
-    let failed = |m: String| ErrorReply::new(ErrorKind::Failed, m);
-    let Some(a) = conn.of.clone() else { return Err(failed("That's this account's own server.".into())) };
-    let list = match conn.request(&Envelope { sentence: "ctx list tabs".into(), request: Request::ListTabs }) {
-        Ok(Response::Ok(Output::Tabs(l))) => l,
-        Ok(Response::Error(e)) => return Err(e),
-        Ok(_) => return Err(failed(format!("The ctx server of \"{}\" didn't list its tabs.", a.name))),
-        Err(e) => return Err(failed(format!("The ctx server of \"{}\" didn't answer: {e}", a.name))),
-    };
-    let found = list.windows.iter().flat_map(|w| &w.tabs).find(|t| match tab {
-        TabRef::Number(n) => t.number == *n,
-        TabRef::Name(n) => t.name.as_ref().is_some_and(|x| x.eq_ignore_ascii_case(n)),
-        TabRef::This => false,
-    });
-    let place = found.and_then(|t| peer::place(a.uid, t.number)).ok_or_else(|| {
-        ErrorReply::new(
-            ErrorKind::NoSuchTab,
-            format!("There's no open {} of agent \"{}\". `ctx list tabs` shows them.", parse::show_tab(tab), a.name),
-        )
-    })?;
-    others::place(&a, peer::split(place).1, None, false);
-    Ok(place)
-}
-
-/// The tabs of other accounts in one of this account's windows: closing the window closes them, at
-/// their own servers. An error (a question) if one is busy and that hasn't been agreed to.
-fn in_window(conn: &mut Connection, window: &WindowRef, anyway: bool) -> Result<Vec<(String, u64)>, String> {
-    let request = Request::ListTabs;
-    let Ok(Response::Ok(Output::Tabs(list))) = conn.request(&Envelope { sentence: "ctx list tabs".into(), request })
-    else {
-        return Ok(Vec::new());
-    };
-    let is_it = |w: &WindowInfo| match window {
-        WindowRef::Number(n) => w.number == *n,
-        WindowRef::Name(n) => w.name.as_ref().is_some_and(|x| x.eq_ignore_ascii_case(n)),
-        WindowRef::New => false,
-    };
-    // Only a window that holds places of others' is worth asking them about.
-    if !list.windows.iter().any(|w| is_it(w) && w.places.iter().any(|p| peer::split(*p).0.is_some())) {
-        return Ok(Vec::new());
-    }
-    let list = others::add_tabs(list);
-    let tabs: Vec<&TabInfo> =
-        list.windows.iter().filter(|w| is_it(w)).flat_map(|w| &w.tabs).filter(|t| t.owner.is_some()).collect();
-    let busy: Vec<String> = (tabs.iter().filter(|t| t.state == "busy"))
-        .map(|t| {
-            let running = t.running.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
-            format!("tab {} of agent \"{}\"{running}", t.number, t.owner.as_deref().unwrap_or_default())
-        })
-        .collect();
-    if !busy.is_empty() && !anyway {
-        return Err(format!("This window has running programs in {}. Close it anyway?", busy.join(", ")));
-    }
-    Ok(tabs.iter().filter_map(|t| Some((t.owner.clone()?, t.number))).collect())
-}
-
-fn close_theirs(out: &mut Out, sentence: &str, account: &str, tab: u64) {
-    let request = Request::CloseTab { tab: TabRef::Number(tab), without_asking: true };
-    let closed = Connection::open_of(account, ClientKind::Cli, false)
-        .map_err(|client::NoServer(m)| m)
-        .and_then(|mut c| c.request(&Envelope { sentence: sentence.into(), request }).map_err(|e| e.to_string()));
-    match closed {
-        Ok(Response::Error(e)) => out.err(format!("Tab {tab} of agent \"{account}\" is still open: {}", e.message)),
-        Err(e) => out.err(format!("Tab {tab} of agent \"{account}\" is still open: {e}")),
-        Ok(_) => {}
-    }
 }
 
 /// The same request, confirmed.

@@ -150,12 +150,12 @@ impl Connection {
     }
 
     /// The next answer. Another account's is untrusted: nothing in it can act on a terminal, and it
-    /// is put in this account's words ([`crate::others::ours`]).
+    /// stays that account's words.
     pub fn receive(&mut self) -> io::Result<Response> {
         let r = read_message(&mut self.stream)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "The ctx server closed the connection."))?;
         match &self.of {
-            Some(a) => crate::others::ours(&r, &a.name),
+            Some(_) => peer::cleaned(&r),
             None => Ok(r),
         }
     }
@@ -207,7 +207,7 @@ fn older_account(a: &Account, protocol: u32, busy: &[u64]) -> String {
     let name = &a.name;
     let tabs = busy.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
     format!(
-        "The ctx server of \"{name}\" is an older version (protocol {protocol}; this ctx speaks {PROTOCOL_VERSION}) and has busy tabs ({tabs}). Restarting it stops them: ctx restart server of agent \"{name}\" without asking"
+        "The ctx server of \"{name}\" is an older version (protocol {protocol}; this ctx speaks {PROTOCOL_VERSION}) and has busy tabs ({tabs}). Restarting it stops them: sudo -Hu {name} ctx restart server without asking"
     )
 }
 
@@ -253,35 +253,6 @@ fn wait_for_account(a: &Account) -> Result<UnixStream, NoServer> {
                 }));
             }
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-}
-
-/// `ctx restart server of agent "b"`, when that server is an older version and can't take the
-/// request: as [`restart_mismatched`]. None when it's this version.
-pub fn restart_mismatched_of(name: &str, without_asking: bool) -> Option<Result<String, String>> {
-    let a = peer::account_named(name).filter(|a| a.uid != peer::own_uid())?;
-    let (mut stream, _) = peer::connect(&a).ok()?;
-    let _ = stream.set_read_timeout(Some(peer::ANSWER_WITHIN));
-    let Ok(Greeting::Older { protocol, busy }) = greet(&mut stream, ClientKind::Cli, &a) else { return None };
-    if !busy.is_empty() && !without_asking {
-        return Some(Err(older_account(&a, protocol, &busy)));
-    }
-    send_magic(stream, ctx_server::server::RESTART_ANYWAY_MAGIC);
-    std::thread::sleep(Duration::from_millis(300));
-    Some(match Connection::open_of(name, ClientKind::Cli, false) {
-        Ok(_) => Ok(format!("Restarted the server of \"{name}\" (protocol {protocol} → {PROTOCOL_VERSION}).")),
-        Err(NoServer(m)) => Err(m),
-    })
-}
-
-/// After `ctx restart server of agent "b"`: wait until it answers again.
-pub fn wait_for_server_of(name: &str) {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(100));
-        if Connection::open_of(name, ClientKind::Cli, false).is_ok() {
-            return;
         }
     }
 }

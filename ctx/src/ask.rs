@@ -3,7 +3,6 @@
 
 use crate::client::{self, Connection};
 use crate::exec::{Out, message};
-use crate::others;
 use ctx_ask::model::Endpoint;
 use ctx_ask::{Answer, Settings, TabRecord};
 use ctx_cli::parse::{self, AskAbout, Format};
@@ -39,14 +38,14 @@ pub(crate) fn time_limit(s: &str) -> Option<u64> {
     )
 }
 
-/// The commands of a tab. `id` stands for it where several servers' tabs are read together.
-fn records(conn: &mut Connection, tab: TabRef, id: Option<u64>) -> Result<TabRecord, String> {
+/// The commands of a tab.
+fn records(conn: &mut Connection, tab: TabRef) -> Result<TabRecord, String> {
     match conn.request(&Envelope {
         sentence: format!("ctx ask about {}", parse::show_tab(&tab)),
         request: Request::Records { tab },
     }) {
         Ok(Response::Ok(Output::Records(c))) => Ok(TabRecord {
-            tab: id.unwrap_or(c.tab),
+            tab: c.tab,
             name: c.tab_name,
             commands: c
                 .commands
@@ -66,7 +65,7 @@ fn records(conn: &mut Connection, tab: TabRef, id: Option<u64>) -> Result<TabRec
     }
 }
 
-pub fn run(question: &str, about: AskAbout, within_ms: Option<u64>, format: Format, agent: Option<&str>) -> Out {
+pub fn run(question: &str, about: AskAbout, within_ms: Option<u64>, format: Format) -> Out {
     let mut out = Out::default();
     let cfg = config();
     let ask = &cfg.ask;
@@ -99,9 +98,7 @@ pub fn run(question: &str, about: AskAbout, within_ms: Option<u64>, format: Form
             let _ = std::fs::write(&flag, "");
         }
     }
-    // The tabs of other accounts by the ids they have while they're read together.
-    let mut others: Vec<(u64, String, u64)> = Vec::new();
-    let mut conn = match crate::exec::connect(agent, ClientKind::Cli, false) {
+    let mut conn = match Connection::open(ClientKind::Cli) {
         Ok(c) => c,
         Err(client::NoServer(m)) => {
             out.err(m);
@@ -110,24 +107,17 @@ pub fn run(question: &str, about: AskAbout, within_ms: Option<u64>, format: Form
         }
     };
     let tabs: Vec<TabRecord> = match about {
-        AskAbout::Tab(t) => match records(&mut conn, t, None) {
-            Ok(r) => {
-                others.extend(conn.of.as_ref().map(|a| (r.tab, a.name.clone(), r.tab)));
-                vec![r]
-            }
+        AskAbout::Tab(t) => match records(&mut conn, t) {
+            Ok(r) => vec![r],
             Err(e) => {
                 let code = failed(&mut out, &e);
                 return out.code(code);
             }
         },
         AskAbout::AllTabs(filter) => {
-            let own = match &conn.of {
-                Some(a) => others::filter_for(&filter, &a.name),
-                None => filter.clone(),
-            };
             let numbers = match conn.request(&Envelope {
                 sentence: "ctx ask about all tabs".into(),
-                request: Request::MatchingTabs { filter: own, limit: 20 },
+                request: Request::MatchingTabs { filter, limit: 20 },
             }) {
                 Ok(Response::Ok(Output::TabNumbers(n))) => n,
                 Ok(Response::Error(e)) => {
@@ -136,41 +126,7 @@ pub fn run(question: &str, about: AskAbout, within_ms: Option<u64>, format: Form
                 }
                 _ => Vec::new(),
             };
-            let mut v = Vec::new();
-            for n in numbers {
-                if let Ok(r) = records(&mut conn, TabRef::Number(n), None) {
-                    others.extend(conn.of.as_ref().map(|a| (r.tab, a.name.clone(), r.tab)));
-                    v.push(r);
-                }
-            }
-            if conn.of.is_none() {
-                // Every other server this account can reach, its tabs numbered on from its own.
-                let mut next = v.iter().map(|r| r.tab).max().unwrap_or(0) + 1000;
-                let asked = others::ask_all("ctx ask about all tabs", |a| Request::MatchingTabs {
-                    filter: others::filter_for(&filter, &a.name),
-                    limit: 20,
-                });
-                asked.unanswered.iter().for_each(|u| out.err(format!("({u})")));
-                for (a, o) in asked.answers {
-                    let Output::TabNumbers(numbers) = o else { continue };
-                    let Ok(mut theirs) = Connection::open_of(&a.name, ClientKind::Cli, false) else {
-                        out.err(format!(
-                            "(The ctx server of \"{}\" stopped answering; its tabs weren't read.)",
-                            a.name
-                        ));
-                        continue;
-                    };
-                    let _ = theirs.stream.set_read_timeout(Some(peer::ANSWER_WITHIN));
-                    for n in numbers {
-                        if let Ok(r) = records(&mut theirs, TabRef::Number(n), Some(next)) {
-                            others.push((next, a.name.clone(), n));
-                            next += 1;
-                            v.push(r);
-                        }
-                    }
-                }
-            }
-            v
+            numbers.into_iter().filter_map(|n| records(&mut conn, TabRef::Number(n)).ok()).collect()
         }
     };
     if tabs.iter().all(|t| t.commands.is_empty()) {
@@ -180,7 +136,7 @@ pub fn run(question: &str, about: AskAbout, within_ms: Option<u64>, format: Form
     let cache_dir = client::paths().ask_cache();
     let key = ctx_ask::cache_key(&tabs, question);
     let cached: Option<Answer> = std::fs::read(cache_dir.join(&key)).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let mut answer = match cached {
+    let answer = match cached {
         Some(mut a) => {
             a.cached = true;
             a
@@ -205,7 +161,6 @@ pub fn run(question: &str, about: AskAbout, within_ms: Option<u64>, format: Form
             }
         }
     };
-    ctx_ask::say_whose(&mut answer, &others);
     match format {
         Format::Text => out.stdout.push_str(&ctx_ask::render(&answer)),
         _ => {

@@ -140,7 +140,7 @@ ctx-fence make agent "email-agent"         # an account with a private home
 ctx switch to agent "email-agent"          # a tab as that account, in its home; run claude, codex, … there
 ctx-fence allow agent "email-agent" to read ~/Context/career
 ctx-fence forbid agent "email-agent" to read ~/Context/career
-ctx-fence allow agent "sys-admin" to observe agent "email-agent"   # sys-admin reads its tabs
+ctx-fence allow agent "sys-admin" to observe agent "email-agent"   # sys-admin reads its recordings
 ctx-fence limit agent "email-agent" to 4G of memory
 ctx-fence show agent "email-agent"
 ctx-fence lock agent "email-agent"         # stop it; nothing starts as it until unlocked
@@ -162,14 +162,9 @@ Every tab has the spaces folder in `CTX_SPACES`. A new member's tabs opened afte
 
 **Your files** stay closed to every agent until you share a folder or file, and only for as long as you do. Sharing opens only the path to it: whatever sits beside it on the way stays closed, including files made there later.
 
-**Tabs.** Each account has its own ctx server, which holds only that account's tabs. You reach every agent's: `ctx list tabs`, `ctx find` and `ctx ask` cover them all and label each tab with its agent, and any sentence about a tab takes `of agent`:
+**Tabs.** Each account has its own ctx server, which holds only that account's tabs, and `ctx` sentences are about your own. To use an agent's tabs, open them in CTX.app, which shows every agent's beside yours, or run `ctx switch to agent "email-agent"` for a new one. From a script, run ctx as that account: `sudo -Hu email-agent ctx list tabs`.
 
-```sh
-ctx read last 50 lines in tab 4 of agent "email-agent"
-ctx run in tab 4 of agent "email-agent" "git status"
-```
-
-An agent reaches its own tabs, those of agents it observes (reading only), and those of agents it administers. It never reaches yours: file permissions on the servers' sockets decide who connects, so the operating system refuses it before ctx is asked. Restarting your server leaves agents' tabs running. The boundary is the account: a program you run as yourself, an agent included, can type into your tabs.
+An agent uses only its own tabs, never another agent's or yours: file permissions on the servers' sockets decide who connects, so the operating system refuses it before ctx is asked. Restarting your server leaves agents' tabs running. The boundary is the account: a program you run as yourself, an agent included, can type into your tabs.
 
 **ctx-fence's helper** is the only part with root. It asks the kernel who is calling, changes accounts only for the machine's owner (or an agent managing a namespace, inside it), and starts an account's ctx server when you switch to it. `open` and `pbcopy` in an agent's tabs reach your session through CTX.app or `ctx attach`, which open only links, documents and media.
 

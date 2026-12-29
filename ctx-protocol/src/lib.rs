@@ -572,10 +572,6 @@ pub struct StarterInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TabList {
     pub windows: Vec<WindowInfo>,
-    /// Accounts whose servers should have been listed but didn't answer, each as a sentence. The
-    /// asker fills it in.
-    #[serde(default)]
-    pub unanswered: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -760,9 +756,6 @@ pub struct FindResults {
     /// Hits found before the cap.
     pub total: u64,
     pub note: Option<String>,
-    /// As in [`TabList`]: servers that weren't searched.
-    #[serde(default)]
-    pub unanswered: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

@@ -1644,7 +1644,6 @@ impl Server {
                     places: w.tabs.clone(),
                 })
                 .collect(),
-            unanswered: vec![],
         }
     }
 
@@ -3585,7 +3584,6 @@ impl Server {
             hits: hits.into_iter().take(limit).map(|(_, h)| h).collect(),
             total,
             note,
-            unanswered: vec![],
         }))
     }
 

@@ -39,7 +39,6 @@ ctx read ["<tab>" | everything | last <number> lines | last command | last <numb
 - `ctx read last command in "Dev server"`: Only the most recent command and its output.
 - `ctx read last 3 commands in "Dev server"`: The last 3 commands with their outputs, exit statuses and times.
 - `ctx read command 14 in tab 212`: One specific command and its output. Cite a line as `tab 212, command 14, line 3`.
-- `ctx read tab 4 of agent "email-agent"`: A tab in another account's own ctx server. Every sentence that names a tab takes `of agent`, if the OS lets you reach that account.
 
 ### `find`
 
@@ -87,7 +86,6 @@ ctx open window|tab [in window <number or name>] [at <folder>] [named "<name>"] 
 - `ctx open window`: A new window with one tab in your home folder.
 - `ctx open window at ~/code/site`: …starting in that folder.
 - `ctx open tab`: A new tab in the current window (the Agents window for agents).
-- `ctx open tab of agent "email-agent"`: A tab as that agent, in its own server, beside this one.
 - `ctx open tab in window 2 at ~/code/site named "Dev server"`: Any combination of window, folder and name. Prints the new tab's number.
 - `ctx open tab like "Dev server"`: A copy beside it: same folder, exported variables and history, without what it's running.
 - `ctx open tab under "Dev server" named "Dev server logs"`: A child of that tab, shown under it in the tab tree and kept beside it in its window.
@@ -359,7 +357,7 @@ Keys: enter, escape, tab, backspace, delete, space, up, down, left, right, home,
 
 Tab and window names must contain a letter and can't be exactly one of these words:
 
-`a`, `about`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `ask`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `of`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `update`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
+`a`, `about`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `ask`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `update`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
 
 ## Exit status
 

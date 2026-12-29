@@ -1,11 +1,11 @@
 # Agents and their accounts
 
-An agent is an OS account in the group `ctx-agents`. What it may read, write and drive is the OS's answer: file permissions and access lists. `ctx-fence` keeps the accounts; `ctx` is only the terminal.
+An agent is an OS account in the group `ctx-agents`. What it may read and write is the OS's answer: file permissions and access lists. `ctx-fence` keeps the accounts; `ctx` is only the terminal.
 
 ## Who you are
 
 - `id -un` says which account you run as. In an agent's tab it's the agent's name, and `$CTX_AGENT` is set.
-- Your home (`/Users/<you>` or `/home/<you>`) is private: your CLAUDE.md, AGENTS.md, your programs' settings and logins, your own work. Only you and the person (and agents that administer you) can get in.
+- Your home (`/Users/<you>` or `/home/<you>`) is private: your CLAUDE.md, AGENTS.md, your programs' settings and logins, your own work. Only you and the person can get in, unless the person shares it.
 - Logins are yours to make: the first time `claude`, `codex` or `pi` runs as you, it asks you to log in, like any new user on the machine.
 
 ## What you can reach
@@ -15,9 +15,8 @@ An agent is an OS account in the group `ctx-agents`. What it may read, write and
 
 ## Tabs
 
-- Every account has its own ctx server, which holds only its own tabs. `ctx read tab 4` is your tab 4; `ctx read tab 4 of agent "<name>"` is that agent's, and both can exist.
-- You reach another agent's tabs if you observe it (read only) or administer it (also run, type, open, close). `ctx list tabs` and `ctx find` show every tab you can reach, each with its agent. The person's tabs are never among them.
-- `ctx switch to agent "<name>"` opens a tab as an agent (the person, or an agent administering that one).
+- Every account has its own ctx server, which holds only its own tabs. Every `ctx` sentence is about your own: `ctx list tabs`, `ctx read tab 4` and `ctx find` never show another account's.
+- You can't open, read or type into another account's tabs, and you can't switch to one. If you need something from another agent, ask it for the work the way the person set up (a ticket, an issue), or ask the person. The person sees and can use your tabs.
 
 ## Handing things to the person
 
@@ -29,9 +28,7 @@ An agent is an OS account in the group `ctx-agents`. What it may read, write and
 ctx-fence show agent "<you>"                 what you may reach, and your limits
 ctx-fence list agents
 ctx-fence list spaces                        spaces and projects, and who's in them
-ctx list tabs                                yours, and those of agents you observe or administer
-ctx read last 50 lines in tab 4 of agent "<name>"
-ctx run in tab 4 of agent "<name>" "<command>"
+ctx list tabs                                yours
 ```
 
 Making, removing and limiting agents, sharing files and making spaces is the person's, or a managing agent's within its namespace: `ctx-fence help` lists the sentences.

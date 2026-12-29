@@ -56,7 +56,6 @@ pub fn examples() -> Vec<(&'static str, &'static str, Output)> {
             "Open windows and their tabs.",
             Output::Tabs(TabList {
                 windows: vec![WindowInfo { number: 2, name: Some("Work".into()), tabs: vec![tab()], places: vec![4] }],
-                unanswered: vec![],
             }),
         ),
         (
@@ -177,7 +176,6 @@ pub fn examples() -> Vec<(&'static str, &'static str, Output)> {
                 }],
                 total: 1,
                 note: None,
-                unanswered: vec![],
             }),
         ),
         (

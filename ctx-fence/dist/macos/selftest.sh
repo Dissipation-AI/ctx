@@ -10,6 +10,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "== $*"; }
 export PATH="/usr/local/bin:$PATH"
 
+# ctx run as the agent's account: the way into its tabs from a command line.
+as_agent() { sudo -Hu "$A" /usr/local/bin/ctx "$@"; }
+
 step install
 sudo "$here/scripts/install.sh" "$USER"
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -S /var/run/ctx-fence-helper.sock ] && break; sleep 1; done
@@ -33,18 +36,18 @@ out=$(ctx switch to agent "$A") || fail "switch: $out"
 echo "$out"
 tab=$(echo "$out" | sed -n 's/^Opened tab \([0-9]*\).*/\1/p')
 [ -n "$tab" ] || fail "no tab number"
-got=$(ctx run in tab "$tab" of agent "$A" "id -un; echo T=\$TMPDIR" within 20 seconds)
+got=$(as_agent run in tab "$tab" "id -un; echo T=\$TMPDIR" within 20 seconds)
 echo "$got" | grep -qx "$A" || fail "tab isn't $A: $got"
 echo "$got" | grep -q "T=/var/folders/" || fail "TMPDIR isn't the account's own: $got"
 
 step "memory limit: the largest command over it stops, and the tab says so"
 sudo ctx-fence limit agent "$A" to 300M of memory
 sleep 11   # the watcher reads the record every 10 seconds
-ctx run in tab "$tab" of agent "$A" "python3 -c 'import time; a = b\"x\" * (600 << 20); time.sleep(60)'; echo rc=\$?" within 40 seconds >/dev/null 2>&1 || true
-got=$(ctx read last 30 lines in tab "$tab" of agent "$A" 2>&1 || true)
+as_agent run in tab "$tab" "python3 -c 'import time; a = b\"x\" * (600 << 20); time.sleep(60)'; echo rc=\$?" within 40 seconds >/dev/null 2>&1 || true
+got=$(as_agent read last 30 lines in tab "$tab" 2>&1 || true)
 echo "$got" | grep -q "over its limit of 300 MB: stopped" || fail "memory over the limit not stopped: $got"
 echo "$got" | grep -q "rc=137" || fail "the command didn't end by SIGKILL: $got"
-got=$(ctx run in tab "$tab" of agent "$A" "echo still-here" within 20 seconds)
+got=$(as_agent run in tab "$tab" "echo still-here" within 20 seconds)
 echo "$got" | grep -qx still-here || fail "the tab's shell went with the command: $got"
 sudo ctx-fence limit agent "$A" to nothing
 
@@ -79,7 +82,7 @@ if [ "${CI:-}" = true ]; then   # it edits macOS's privacy database, which only 
         # A new server, started now that the helper has it.
         sudo ctx-fence lock agent "$A" because "a new server"; sudo ctx-fence unlock agent "$A"
         tab=$(ctx switch to agent "$A" | sed -n 's/^Opened tab \([0-9]*\).*/\1/p')
-        got=$(ctx run in tab "$tab" of agent "$A" "cat '$p/ctx-selftest' '/Library/Application Support/com.apple.TCC/TCC.db'" within 20 seconds 2>&1 || true)
+        got=$(as_agent run in tab "$tab" "cat '$p/ctx-selftest' '/Library/Application Support/com.apple.TCC/TCC.db'" within 20 seconds 2>&1 || true)
         echo "$got"
         [ "$(echo "$got" | grep -c "Operation not permitted")" = 2 ] || fail "the agent's server has the helper's access: $got"
         ctx-fence forbid agent "$A" to read "$p"
@@ -89,7 +92,7 @@ fi
 step lock
 sudo ctx-fence lock agent "$A" because "self-test"
 sleep 1
-ctx list tabs | grep -q "of agent \"$A\"" && fail "tab $tab still open after lock"
+[ -z "$(ps -U "$uid" -o pid=)" ] || fail "$A still runs something after lock: $(ps -U "$uid")"
 sudo dscl . -read "/Users/$A" AuthenticationAuthority 2>/dev/null | grep -q DisabledUser || fail "not disabled"
 ctx switch to agent "$A" 2>&1 | grep -q "locked" || fail "a locked agent's tab opened"
 sudo ctx-fence unlock agent "$A"
