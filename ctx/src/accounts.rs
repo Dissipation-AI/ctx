@@ -3,9 +3,9 @@
 
 use crate::client::{Connection, NoServer};
 use crate::exec::Out;
-use crate::others;
 use ctx_cli::agent_sentences::AgentCommand;
 use ctx_cli::parse::{Format, quote};
+use ctx_protocol::peer::{self, Account};
 use ctx_protocol::*;
 use std::io::IsTerminal;
 
@@ -55,6 +55,16 @@ fn server_of(name: &str) -> Result<Connection, Failure> {
     Ok(conn)
 }
 
+/// Give an agent's tab a place in this account's windows, beside `after` (else the tab this runs in,
+/// else in the Agents window), and bring it to the front in CTX.app.
+fn place(who: &Account, tab: u64, after: Option<u64>) {
+    let after = after.or_else(|| std::env::var("CTX_TAB").ok().and_then(|t| t.parse().ok()));
+    if let (Some(p), Ok(mut own)) = (peer::place(who.uid, tab), Connection::open_quiet()) {
+        let request = Request::Place { tabs: vec![p], after, gone: vec![], show: true };
+        let _ = own.request(&Envelope { sentence: "ctx (placing an agent's tab)".into(), request });
+    }
+}
+
 fn open_tab(conn: &mut Connection, sentence: &str) -> Result<Opened, Failure> {
     match ask(conn, sentence, Request::OpenTab { window: None, folder: None, name: None, like: None, under: None })? {
         Output::Opened(o) => Ok(o),
@@ -84,7 +94,7 @@ fn switch(name: &str, canonical: String, interactive: bool) -> Out {
         return out.code(crate::attach::attach(conn, canonical, TabRef::Number(n)));
     }
     if let Some(a) = &conn.of {
-        others::place(a, n, None, true);
+        place(a, n, None);
     }
     out.line(format!("Opened tab {n} of agent \"{name}\", in {}.", opened.folder));
     out
@@ -104,7 +114,7 @@ fn switch_tab(name: &str, n: u64, canonical: &str) -> Result<Vec<String>, Failur
     let o = open_tab(&mut conn, canonical)?;
     let new = o.tab.unwrap_or(0);
     if let Some(a) = &conn.of {
-        others::place(a, new, Some(n), true);
+        place(a, new, Some(n));
     }
     if old.state != "idle" {
         return Ok(vec![format!(

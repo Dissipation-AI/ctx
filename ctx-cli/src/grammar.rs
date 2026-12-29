@@ -251,10 +251,6 @@ pub const VERBS: &[Verb] = &[
                 "ctx read command 14 in tab 212",
                 "One specific command and its output. Cite a line as `tab 212, command 14, line 3`.",
             ),
-            (
-                "ctx read tab 4 of agent \"email-agent\"",
-                "A tab in another account's own ctx server. Every sentence that names a tab takes `of agent`, if the OS lets you reach that account.",
-            ),
         ],
         hidden: false,
     },
@@ -343,7 +339,6 @@ pub const VERBS: &[Verb] = &[
             ("ctx open window", "A new window with one tab in your home folder."),
             ("ctx open window at ~/code/site", "…starting in that folder."),
             ("ctx open tab", "A new tab in the current window (the Agents window for agents)."),
-            ("ctx open tab of agent \"email-agent\"", "A tab as that agent, in its own server, beside this one."),
             (
                 "ctx open tab in window 2 at ~/code/site named \"Dev server\"",
                 "Any combination of window, folder and name. Prints the new tab's number.",
@@ -769,7 +764,6 @@ pub const OTHER_WORDS: &[&str] = &[
     "json",
     "toon",
     "results",
-    "of",
     "agents",
     "antigravity",
     "cursor",

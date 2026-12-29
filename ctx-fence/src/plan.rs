@@ -879,33 +879,22 @@ fn uid_and_home(d: &Desired, os: &dyn Observe, a: &Account) -> Option<(u32, Path
 }
 
 /// Who reaches an account's ctx tabs. Its observers read its ctx folder and connect to its
-/// server's `view` socket. Its `drive` socket is for whoever may work as it anyway: the machine's
-/// owner, who may start it (its manager, its maintainer), and who may write its home. Nobody else
-/// is named on that folder (it is ctx-fence's alone, as a space's folders are).
+/// server's `view` socket. Its `drive` socket is for the machine's owner alone: no agent acts in
+/// another's tabs. Nobody else is named on that folder (it is ctx-fence's alone, as a space's
+/// folders are).
 fn observers(d: &Desired, os: &dyn Observe, only: Option<&[String]>, steps: &mut Vec<Step>) {
     let active: Vec<&Account> = d.accounts.values().filter(|a| a.state == State::Active).collect();
     let who = |a: &Account| uid_and_home(d, os, a).map(|(uid, _)| Who::User(uid));
     for b in &active {
         let Some((uid, home)) = uid_and_home(d, os, b) else { continue };
         let others = || active.iter().filter(|a| a.name != b.name);
-        let granted = |a: &Account, want: GrantAccess| {
-            a.grants.iter().any(|g| home.starts_with(&g.path) && (g.access == want || g.access == GrantAccess::Write))
-        };
+        let granted = |a: &Account| a.grants.iter().any(|g| home.starts_with(&g.path));
         let person = b.kind == Kind::Human;
-        let drivers: Vec<&&Account> = others()
-            .filter(|a| {
-                !person
-                    && a.name != d.machine.owner
-                    && (crate::start::may_ask(d, &a.name, false, b).is_ok() || granted(a, GrantAccess::Write))
-            })
-            .collect();
         let readers: Vec<&&Account> = others().filter(|a| a.observes_name(&b.name)).collect();
-        let viewers: Vec<&&Account> = others()
-            .filter(|a| a.name != d.machine.owner && !drivers.iter().any(|x| x.name == a.name))
-            .filter(|a| a.observes_name(&b.name) || granted(a, GrantAccess::Read))
-            .collect();
+        let viewers: Vec<&&Account> =
+            others().filter(|a| a.name != d.machine.owner).filter(|a| a.observes_name(&b.name) || granted(a)).collect();
         let touched = |n: &str| only.is_none_or(|o| o.iter().any(|x| x == n));
-        if !touched(&b.name) && !drivers.iter().chain(&readers).chain(&viewers).any(|a| touched(&a.name)) {
+        if !touched(&b.name) && !readers.iter().chain(&viewers).any(|a| touched(&a.name)) {
             continue;
         }
         let data = home.join(CTX_DATA);
@@ -919,7 +908,6 @@ fn observers(d: &Desired, os: &dyn Observe, only: Option<&[String]>, steps: &mut
         if !person {
             drive.extend(os.user(&d.machine.owner).map(|u| Who::User(u.uid)));
         }
-        drive.extend(drivers.iter().filter_map(|a| who(a)));
         let view: Vec<Who> = viewers.iter().filter_map(|a| who(a)).collect();
         if os.stat(&data).is_some() {
             for w in os.named(&data) {

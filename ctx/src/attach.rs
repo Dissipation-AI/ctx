@@ -58,6 +58,7 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
             return 2;
         }
     };
+    let from = conn.of.as_ref().map(|a| a.name.clone());
     let of = conn.of.as_ref().map(|a| format!(" of agent \"{}\"", a.name)).unwrap_or_default();
     let label = match name {
         Some(n) => format!("tab {number} \"{n}\"{of}"),
@@ -70,8 +71,7 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
     let mut out = std::io::stdout();
     let mut reader = peer::Reader::new(conn.stream.try_clone().expect("clone socket"));
     // What the tab's account hands to this session (`open`, `pbcopy`): only another account has to.
-    let hands =
-        Hands { from: conn.of.as_ref().map(|a| a.name.clone()), to: conn.stream.try_clone().expect("clone socket") };
+    let hands = Hands { from: from.clone(), to: conn.stream.try_clone().expect("clone socket") };
     let writer_stream = conn.stream.try_clone().expect("clone socket");
     // Output: server → this terminal.
     // Whether the tab's program has this terminal on the alternate screen, so leaving restores it
@@ -154,7 +154,10 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
     print!("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
     let _ = std::io::stdout().flush();
     if detached {
-        eprintln!("Detached from {label}; it keeps running. `ctx attach to tab {number}{of}` comes back.");
+        match &from {
+            Some(a) => eprintln!("Detached from {label}; it keeps running, and CTX.app shows it with {a}'s tabs."),
+            None => eprintln!("Detached from {label}; it keeps running. `ctx attach to tab {number}` comes back."),
+        }
     } else if let Ok(Some(msg)) = output.join() {
         eprintln!("{msg}");
     }

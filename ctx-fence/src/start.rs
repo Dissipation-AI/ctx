@@ -10,11 +10,11 @@
 //! Nothing of the asker's gets a hold in the account: it gives the path of the ctx to run and its
 //! language settings, never a terminal or its other variables.
 //!
-//! Who may start whom: the machine's owner any agent or service; an account that manages a
-//! namespace the agents in it (an executive services too); a maintainer its service. Never a
+//! Who may start whom: the machine's owner (and root) any agent or service. No agent starts another,
+//! whatever it manages: it changes another account through ctx-fence or asks it for work. Never a
 //! person, never a locked or removed account.
 
-use crate::config::{Account, Desired, Kind, State};
+use crate::config::{Account, Desired, Kind};
 use crate::sys::{self, Observe};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -80,19 +80,7 @@ pub fn may_ask(d: &Desired, who: &str, root: bool, target: &Account) -> Result<(
     if who == d.machine.owner || root {
         return Ok(());
     }
-    let a = d.accounts.get(who).ok_or_else(|| format!("{who} isn't in the record"))?;
-    if a.state != State::Active || crate::plan::lock_path(&a.name).exists() {
-        return Err(format!("{} is locked or removed", a.name));
-    }
-    let manages = a.manages_name(&target.name)
-        && !a.manages.contains(&target.name)
-        && (target.kind == Kind::Agent || a.is_executive());
-    let maintains = target.kind == Kind::Service && a.maintains.contains(&target.name);
-    if manages || maintains {
-        Ok(())
-    } else {
-        Err(format!("{who} may not start {}: it neither manages nor maintains it", target.name))
-    }
+    Err(format!("{who} may not start {}: only {} starts other accounts", target.name, d.machine.owner))
 }
 
 /// The helper's side, in its own process for this connection (root). Answers on `sock`.
@@ -382,18 +370,20 @@ mod tests {
         assert!(may_ask(&d, "chuck", false, &t("nng-a")).is_ok());
         assert!(may_ask(&d, "chuck", false, &t("bridge")).is_ok());
         assert!(may_ask(&d, "chuck", false, &t("pat")).is_err());
-        // A PM: agents in its namespace, not services, not itself.
-        assert!(may_ask(&d, "nng-pm", false, &t("nng-a")).is_ok());
-        assert!(may_ask(&d, "nng-pm", false, &t("bridge")).is_err());
-        assert!(may_ask(&d, "nng-pm", false, &t("nng-pm")).is_err());
-        // A maintainer: its service only.
-        assert!(may_ask(&d, "fixer", false, &t("bridge")).is_ok());
-        assert!(may_ask(&d, "fixer", false, &t("nng-a")).is_err());
-        // The executive: services too.
-        assert!(may_ask(&d, "exec", false, &t("bridge")).is_ok());
-        // Anyone else: nothing.
-        assert!(may_ask(&d, "nng-a", false, &t("nng-pm")).is_err());
-        assert!(may_ask(&d, "stranger", false, &t("nng-a")).is_err());
+        // No agent, whatever it manages or maintains, and nobody else.
+        for (who, target) in [
+            ("nng-pm", "nng-a"),
+            ("nng-pm", "nng-pm"),
+            ("fixer", "bridge"),
+            ("exec", "bridge"),
+            ("exec", "nng-a"),
+            ("nng-a", "nng-pm"),
+            ("pat", "nng-a"),
+            ("stranger", "nng-a"),
+        ] {
+            assert!(may_ask(&d, who, false, &t(target)).is_err(), "{who} started {target}");
+        }
+        assert!(may_ask(&d, "root", true, &t("nng-a")).is_ok());
         // The request names its envelope, so a sentence can't be mistaken for one.
         assert!(parse(br#"["make","agent","x"]"#).is_none());
         let s = Start { account: "a".into(), ctx: "/usr/bin/ctx".into(), env: vec![] };

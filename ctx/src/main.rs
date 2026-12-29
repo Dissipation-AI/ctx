@@ -10,7 +10,6 @@ mod hook;
 mod instructions;
 mod integrations;
 mod launchers;
-mod others;
 mod piped;
 mod sessions;
 mod update;

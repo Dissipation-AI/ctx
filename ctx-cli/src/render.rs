@@ -26,8 +26,6 @@ pub struct Style {
     pub tz: i64,
     /// Home folder, shown as `~`.
     pub home: String,
-    /// The account whose server answered, when it isn't this one's own: its tabs are shown with it.
-    pub of: Option<String>,
 }
 
 impl Style {
@@ -44,26 +42,13 @@ impl Style {
             f.to_string()
         }
     }
-
-    /// A tab of the server that answered.
-    fn tab(&self, number: u64, name: &Option<String>) -> String {
-        tab_words(number, name, &self.of)
-    }
-
-    /// The same without its name, as in a sentence to type.
-    fn number(&self, number: u64) -> String {
-        tab_words(number, &None, &self.of)
-    }
 }
 
-/// `tab 4 "Dev server" of agent "b"`, with whatever of that is known.
-fn tab_words(number: u64, name: &Option<String>, of: &Option<String>) -> String {
+/// `tab 4 "Dev server"`, or `tab 4` with no name.
+fn tab_words(number: u64, name: &Option<String>) -> String {
     let mut s = format!("tab {number}");
     if let Some(n) = name {
         s.push_str(&format!(" \"{n}\""));
-    }
-    if let Some(a) = of {
-        s.push_str(&format!(" of agent \"{a}\""));
     }
     s
 }
@@ -107,16 +92,10 @@ pub fn render(o: &Output, st: &Style) -> Printed {
                     let mut up = t.parent;
                     while let Some(p) = up.filter(|_| depth < 16) {
                         depth += 1;
-                        up = (list.windows.iter().flat_map(|w| &w.tabs))
-                            .find(|x| x.number == p && x.owner == t.owner)
-                            .and_then(|x| x.parent);
+                        up = (list.windows.iter().flat_map(|w| &w.tabs)).find(|x| x.number == p).and_then(|x| x.parent);
                     }
-                    let mut s = format!(
-                        "  {}{} at {}",
-                        "  ".repeat(depth),
-                        tab_words(t.number, &t.name, &t.owner),
-                        st.folder(&t.folder)
-                    );
+                    let mut s =
+                        format!("  {}{} at {}", "  ".repeat(depth), tab_words(t.number, &t.name), st.folder(&t.folder));
                     match t.state.as_str() {
                         "busy" => match &t.running {
                             Some(r) => s.push_str(&format!(" — busy: {r}")),
@@ -146,9 +125,6 @@ pub fn render(o: &Output, st: &Style) -> Printed {
                     p.line(s);
                 }
             }
-            for u in &list.unanswered {
-                p.note(u.clone());
-            }
         }
         Output::ClosedTabs(list) => {
             if list.tabs.is_empty() {
@@ -157,7 +133,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
             for t in &list.tabs {
                 let mut s = format!(
                     "{} at {}, closed {}",
-                    st.tab(t.number, &t.name),
+                    tab_words(t.number, &t.name),
                     st.folder(&t.folder),
                     st.when(&t.closed_at)
                 );
@@ -181,7 +157,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
         }
         Output::Commands(list) => {
             if list.commands.is_empty() {
-                p.line(format!("No commands have run in {} yet.", st.tab(list.tab, &list.tab_name)));
+                p.line(format!("No commands have run in {} yet.", tab_words(list.tab, &list.tab_name)));
             }
             for c in &list.commands {
                 p.line(command_heading(c.number, &c.location, &c.command, c.approximate));
@@ -226,7 +202,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
                     "[{} · command {} in {}",
                     outcome(r.exit_status, r.took_seconds, &r.started_at, st),
                     r.number,
-                    st.tab(c.tab, &c.tab_name)
+                    tab_words(c.tab, &c.tab_name)
                 );
                 if r.full_screen {
                     tail.push_str(" · full-screen program, final screen shown");
@@ -243,7 +219,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
                 p.line(format!("Nothing found for \"{}\".", f.text));
             }
             for h in &f.hits {
-                let where_ = tab_words(h.tab, &h.tab_name, h.owner.as_ref().map_or(&st.of, |_| &h.owner));
+                let where_ = tab_words(h.tab, &h.tab_name);
                 match h.found_in.as_str() {
                     "name" => p.line(format!("{where_}: its name matches")),
                     "command" => {
@@ -270,9 +246,6 @@ pub fn render(o: &Output, st: &Style) -> Printed {
             if let Some(n) = &f.note {
                 p.note(n.clone());
             }
-            for u in &f.unanswered {
-                p.note(u.clone());
-            }
         }
         Output::Status(s) => {
             p.line(format!(
@@ -287,7 +260,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
             for t in &s.tabs {
                 p.line(format!(
                     "  {}: about {}, {} of scrollback",
-                    st.tab(t.number, &t.name),
+                    tab_words(t.number, &t.name),
                     megabytes(t.memory_bytes),
                     plural(t.scrollback_lines, "line")
                 ));
@@ -296,13 +269,10 @@ pub fn render(o: &Output, st: &Style) -> Printed {
         }
         Output::Opened(o) => {
             let tab = match o.tab {
-                Some(n) => st.tab(n, &o.name),
+                Some(n) => tab_words(n, &o.name),
                 None => "a tab".into(),
             };
-            // Windows are the asker's own arrangement: another server's number for one means nothing.
-            if st.of.is_some() {
-                p.line(format!("Opened {tab} at {}.", st.folder(&o.folder)));
-            } else if o.new_window {
+            if o.new_window {
                 let w = match &o.window_name {
                     Some(n) => format!("window {} \"{n}\"", o.window),
                     None => format!("window {}", o.window),
@@ -314,7 +284,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
             if let Some(from) = o.like {
                 p.line(format!(
                     "Copied from {0}: folder, exported variables and history. Not copied: unexported variables, functions, aliases, and what {0} is running.",
-                    st.number(from)
+                    tab_words(from, &None)
                 ));
             }
             if !o.not_restored.is_empty() {
@@ -335,7 +305,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
             }
         }
         Output::Waited(w) => {
-            let who = st.tab(w.tab, &w.tab_name);
+            let who = tab_words(w.tab, &w.tab_name);
             match w.condition.as_str() {
                 "idle" => match w.exit_status {
                     Some(s) => p.line(format!("{who} is idle; the last command's exit status: {s}")),
@@ -349,7 +319,7 @@ pub fn render(o: &Output, st: &Style) -> Printed {
             }
         }
         Output::Attached(_) => {}
-        Output::TabNumbers(v) => p.line(v.iter().map(|n| st.number(*n)).collect::<Vec<_>>().join(", ")),
+        Output::TabNumbers(v) => p.line(v.iter().map(|n| tab_words(*n, &None)).collect::<Vec<_>>().join(", ")),
         Output::RanBy(r) => p.line(&r.ran_by),
         // CTX.app-only replies; the CLI never asks for them.
         Output::History(h) => {
@@ -414,7 +384,7 @@ mod tests {
     use super::*;
 
     fn st() -> Style {
-        Style { tz: 0, home: "/Users/c".into(), of: None }
+        Style { tz: 0, home: "/Users/c".into() }
     }
 
     #[test]
@@ -447,19 +417,12 @@ mod tests {
                 }],
                 places: vec![43],
             }],
-            unanswered: vec!["b's server didn't answer".into()],
         });
         let p = render(&o, &st());
         assert_eq!(
             p.out,
             "window 1 \"Work\"\n  tab 43 \"Dev server\" at ~/code/site — busy: npm run dev, 12 unread lines\n"
         );
-        assert_eq!(p.notes, ["b's server didn't answer"]);
-        // Another account's tab says whose it is.
-        let Output::Tabs(mut list) = o else { unreachable!() };
-        list.windows[0].tabs[0].owner = Some("b".into());
-        let p = render(&Output::Tabs(list), &st());
-        assert!(p.out.contains("  tab 43 \"Dev server\" of agent \"b\" at"), "{}", p.out);
     }
 
     #[test]

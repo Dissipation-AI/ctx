@@ -2,6 +2,10 @@
 
 `cargo test --test harnesses -- --ignored --test-threads 1` runs each harness on a short task against a throwaway ctx server: a shell call, a `CTX_SHELL=side` call, and (where the harness has them) a subagent that runs a command. Each test checks the tab tree it left and what ran in each tab.
 
+## 2026-12-28
+
+One server per account (3227af0), installed on the Mac: Claude Code, Antigravity and pi pass again. pi ran on Gemini 3.1 Flash Lite, because 3.8 Flash was overloaded.
+
 ## 2026-12-05
 
 | Harness | Version | Shell in session tab | `CTX_SHELL` terminal | Subagent tabs | Sessions (list, show, export blind, review) |
