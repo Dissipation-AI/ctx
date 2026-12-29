@@ -85,7 +85,7 @@ pub fn request_with(args: &[String], template: Option<&std::path::Path>) -> Res<
         // The helper refused before it read all of it (its answer says why), or the folder
         // couldn't be read: told so by an end without its mark, it takes the account away again.
         let _ = s.shutdown(std::net::Shutdown::Write);
-        if e.kind() != std::io::ErrorKind::BrokenPipe {
+        if !matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) {
             eprintln!("ctx-fence: the template couldn't be read: {e}");
         }
     }
