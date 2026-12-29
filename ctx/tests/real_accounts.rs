@@ -233,6 +233,17 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
         let (o, _) = run("sudo", &["-n", "grep", "^Pss:", &format!("/proc/{pid}/smaps_rollup")]);
         eprintln!("{a}'s idle server: {}", o.trim());
     }
+
+    // Work root starts for the account: stopped, it takes with it what its command started. The
+    // command here ends at once; its child would keep the tab, and so the run, for ten minutes.
+    if cfg!(target_os = "linux") {
+        let t = std::time::Instant::now();
+        let script = "bash -c 'sleep 613; true'; true";
+        run("sudo", &["-n", "timeout", "4", "ctx-fence", "run", "in", "agent", a, script]);
+        let (left, _) = run("pgrep", &["-f", "^sleep 613"]);
+        assert!(t.elapsed() < Duration::from_secs(20), "a stopped run went on for {:?}", t.elapsed());
+        assert!(left.trim().is_empty(), "left of a stopped run: {left}");
+    }
     drop(s);
     run("sudo", &["-n", "rm", "-r", open_dir.to_str().unwrap()]);
 }
