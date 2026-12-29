@@ -39,8 +39,12 @@ fn add<W: Write>(tar: &mut tar::Builder<W>, folder: &Path, at: &Path) -> std::io
     names.sort();
     for name in names {
         let (path, at) = (inside.join(&name), at.join(&name));
+        let kind = std::fs::symlink_metadata(&path).map_err(|e| named(&path, e))?.file_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+            continue; // a device, socket or pipe
+        }
         tar.append_path_with_name(&path, &at).map_err(|e| named(&path, e))?;
-        if std::fs::symlink_metadata(&path)?.is_dir() {
+        if kind.is_dir() {
             add(tar, folder, &at)?;
         }
     }
@@ -198,6 +202,8 @@ mod tests {
         std::fs::create_dir(from.join("closed")).unwrap();
         std::fs::write(from.join("closed/f"), "x").unwrap();
         mode(&from.join("closed"), 0o500);
+        // Nothing of this kind arrives, and it stops nothing.
+        std::os::unix::net::UnixListener::bind(from.join("socket")).unwrap();
         // What's there already (from /etc/skel) is replaced.
         std::fs::write(to.join(".env"), "old").unwrap();
         let mut wire = Vec::new();
@@ -207,6 +213,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(to.join(".env")).unwrap(), "KEY=1\n");
         assert_eq!((m(".env").mode() & 0o7777, m(".local/bin/tool").mode() & 0o7777), (0o600, 0o755), "no setuid");
         assert_eq!((m(".local/bin/tool").len(), m("closed").mode() & 0o7777), (200_000, 0o500));
+        assert!(!to.join("socket").exists());
         // A link stays a link: nothing was read through it.
         assert_eq!(std::fs::read_link(to.join("link")).unwrap(), Path::new("/etc/shadow"));
         // Cut anywhere, even where the tar would seem whole: refused.
