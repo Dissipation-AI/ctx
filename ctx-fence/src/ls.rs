@@ -22,13 +22,10 @@ fn kind(k: Kind) -> &'static str {
     }
 }
 
-/// Whether `me` may see account `a` in full: root and the machine's owner see every account, a PM
-/// its namespaces, others themselves.
+/// Whether `me` may see account `a` in full: root and the machine's owner see every account,
+/// others themselves and the agents they hired.
 fn sees(d: &Desired, me: &str, a: &Account) -> bool {
-    sys::is_root()
-        || me == d.machine.owner
-        || a.name == me
-        || d.accounts.get(me).is_some_and(|m| m.manages_name(&a.name))
+    sys::is_root() || me == d.machine.owner || a.name == me || a.hired_by.as_deref() == Some(me)
 }
 
 /// The access an account's grant asks for, and whether the OS still has it.
@@ -69,12 +66,6 @@ fn describe(d: &Desired, a: &Account, user: Option<sys::User>) -> serde_json::Va
             serde_json::json!({ "path": g.path, "write": g.access == GrantAccess::Write, "holds": holds })
         })
         .collect();
-    let observers: Vec<&str> = d
-        .accounts
-        .values()
-        .filter(|o| o.state == State::Active && o.name != a.name && o.observes_name(&a.name))
-        .map(|o| o.name.as_str())
-        .collect();
     serde_json::json!({
         "name": a.name,
         "kind": a.kind,
@@ -90,8 +81,8 @@ fn describe(d: &Desired, a: &Account, user: Option<sys::User>) -> serde_json::Va
         "grants": grants,
         "spaces": a.spaces,
         "projects": a.projects,
-        "manages": a.manages,
-        "observers": observers,
+        "groups": a.groups,
+        "hired_by": a.hired_by,
         "warnings": warnings,
     })
 }
@@ -106,20 +97,20 @@ pub fn ls(target: Option<&str>) -> Res<i32> {
     match target {
         None => {
             println!(
-                "{:<20} {:<8} {:>6} {:<7} {:<16} {:<10} MEMORY",
-                "NAME", "KIND", "UID", "STATE", "SPACES", "PM OF"
+                "{:<20} {:<8} {:>6} {:<7} {:<16} {:<16} MEMORY",
+                "NAME", "KIND", "UID", "STATE", "SPACES", "GROUPS"
             );
             for a in d.accounts.values() {
                 if full(a) {
                     let mem = a.limits.or(&d.machine.defaults.limits).memory.unwrap_or_else(|| "-".into());
                     println!(
-                        "{:<20} {:<8} {:>6} {:<7} {:<16} {:<10} {}",
+                        "{:<20} {:<8} {:>6} {:<7} {:<16} {:<16} {}",
                         a.name,
                         kind(a.kind),
                         a.uid,
                         state_of(a),
                         spaces_text(a),
-                        a.manages.join(","),
+                        if a.groups.is_empty() { "-".into() } else { a.groups.join(",") },
                         mem
                     );
                 } else if shares_space(a) {
@@ -131,7 +122,7 @@ pub fn ls(target: Option<&str>) -> Res<i32> {
         Some(name) => {
             let a = d.accounts.get(name).ok_or_else(|| Fail::usage(format!("there's no {name}")))?;
             if !full(a) {
-                return Err(Fail::noperm(format!("{me} may see only its own account and its namespaces")));
+                return Err(Fail::noperm(format!("{me} may see only its own account and the agents it hired")));
             }
             for line in detail(&d, a) {
                 println!("{line}");
@@ -206,7 +197,7 @@ pub fn detail(d: &Desired, a: &Account) -> Vec<String> {
         Some(u) => {
             out.push(format!("  account: uid {} gid {}, home {}, shell {}", u.uid, u.gid, u.home.display(), u.shell));
             let have = Machine.groups_of(&a.name);
-            let want = plan::wanted_groups(a, &d.spaces);
+            let want = plan::wanted_groups(a, d);
             out.push(format!(
                 "  groups: {}{}",
                 have.iter().cloned().collect::<Vec<_>>().join(", "),
@@ -231,14 +222,8 @@ pub fn detail(d: &Desired, a: &Account) -> Vec<String> {
         ));
     }
     out.push(format!("  spaces and projects: {}", spaces_text(a)));
-    if !a.manages.is_empty() {
-        out.push(format!("  manages: {}", a.manages.join(", ")));
-    }
-    if !a.maintains.is_empty() {
-        out.push(format!("  maintains: {}", a.maintains.join(", ")));
-    }
-    if !a.observes.is_empty() {
-        out.push(format!("  observes: {}", a.observes.join(", ")));
+    if let Some(by) = &a.hired_by {
+        out.push(format!("  hired by: {by}"));
     }
     let unit = format!("user-{}.slice", a.uid);
     if let Ok(s) = sys::run(&[
@@ -264,6 +249,5 @@ pub fn detail(d: &Desired, a: &Account) -> Vec<String> {
             ));
         }
     }
-    let _ = d;
     out
 }

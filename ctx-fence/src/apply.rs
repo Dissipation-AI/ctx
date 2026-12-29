@@ -3,6 +3,7 @@
 use crate::config::{self, Desired, GrantAccess};
 use crate::plan::{self, Step};
 use crate::sys::{self, Fail, Machine, Observe, Res, Who};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub fn applied_path() -> PathBuf {
@@ -73,13 +74,10 @@ fn last_applied_to(name: &str) -> Option<String> {
         .or_else(last_applied)
 }
 
-/// `name`'s grants at commit `hash` (none if the file wasn't there or doesn't parse).
-fn grants_at(hash: Option<&str>, name: &str) -> Vec<(PathBuf, GrantAccess)> {
-    let Some(h) = hash else { return Vec::new() };
-    let Ok(text) = git(&["show", &format!("{h}:agents.d/{name}.toml")]) else { return Vec::new() };
-    config::parse_account(name, &text)
-        .map(|a| a.grants.into_iter().map(|g| (g.path, g.access)).collect())
-        .unwrap_or_default()
+/// `name`'s file at commit `hash` (none if it wasn't there or doesn't parse).
+fn account_at(hash: Option<&str>, name: &str) -> Option<config::Account> {
+    let text = git(&["show", &format!("{}:agents.d/{name}.toml", hash?)]).ok()?;
+    config::parse_account(name, &text).ok()
 }
 
 pub struct Options {
@@ -103,7 +101,7 @@ pub fn apply(o: &Options) -> Res<i32> {
     }
     let hash = head()?;
     let only = (!o.only.is_empty()).then_some(o.only.as_slice());
-    let steps = plan::plan(&d, &Machine, only, &|n| grants_at(last_applied_to(n).as_deref(), n));
+    let steps = plan::plan(&d, &Machine, only, &|n| account_at(last_applied_to(n).as_deref(), n));
     print_steps(&steps, o.json);
     let problems = steps.iter().filter(|s| matches!(s, Step::Problem(_))).count();
     let changes = steps.iter().filter(|s| s.changes()).count();
@@ -117,13 +115,13 @@ pub fn apply(o: &Options) -> Res<i32> {
     if problems > 0 {
         return Err(Fail::failed(format!("{problems} problem(s) above; nothing was changed")));
     }
-    let reached = access_changed(&d, only);
+    let reached = access_changes(&d, only);
     if changes == 0 {
         if !o.json {
             println!("Nothing to change.");
         }
         record(&d, &hash, only)?;
-        restart(&d, only, reached, &o.caller);
+        restart(&d, only, &reached, &o.caller);
         return crate::hooks::after_apply(only);
     }
     let mut slices = Vec::new();
@@ -147,51 +145,61 @@ pub fn apply(o: &Options) -> Res<i32> {
     if !o.json {
         println!("Applied {} ({changes} change(s)).", &hash[..hash.len().min(12)]);
     }
-    restart(&d, only, reached, &o.caller);
+    restart(&d, only, &reached, &o.caller);
     crate::hooks::after_apply(only)
 }
 
-/// The fenced accounts in scope whose record changed, since it was last applied to them, in
-/// something that decides what they reach: groups, spaces, projects, grants, what they manage,
-/// maintain or observe. Read before the steps run.
-fn access_changed(d: &Desired, only: Option<&[String]>) -> Vec<String> {
-    let reach = |a: &config::Account| {
-        (
-            a.groups.clone(),
-            a.spaces.clone(),
-            a.projects.clone(),
-            a.grants.iter().map(|g| (g.path.clone(), g.access)).collect::<Vec<_>>(),
-            a.manages.clone(),
-            a.maintains.clone(),
-            a.observes.clone(),
-        )
+/// How an account's reach differs from what it runs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Differs {
+    /// It has something more.
+    More,
+    /// Something was taken away (whatever else was added).
+    Less,
+}
+
+/// How what `now` holds differs from `before`.
+fn differs<T: Ord>(before: &BTreeSet<T>, now: &BTreeSet<T>) -> Option<Differs> {
+    if !before.is_subset(now) { Some(Differs::Less) } else { (before != now).then_some(Differs::More) }
+}
+
+/// The fenced accounts in scope whose record gives them other groups or paths than when it was
+/// last applied to them. Read before the steps run.
+fn access_changes(d: &Desired, only: Option<&[String]>) -> BTreeMap<String, Differs> {
+    // Write to a path holds read.
+    let reach = |a: &config::Account| -> BTreeSet<(String, GrantAccess)> {
+        let paths = a.grants.iter().flat_map(|g| {
+            let p = g.path.display().to_string();
+            [Some((p.clone(), GrantAccess::Read)), (g.access == GrantAccess::Write).then_some((p, g.access))]
+        });
+        paths.flatten().chain(plan::wanted_groups(a, d).into_iter().map(|g| (g, GrantAccess::Read))).collect()
     };
     d.accounts
         .values()
         .filter(|a| a.kind != config::Kind::Human && only.is_none_or(|o| o.contains(&a.name)))
-        .filter(|a| {
-            let Some(h) = last_applied_to(&a.name) else { return false };
-            let Ok(text) = git(&["show", &format!("{h}:agents.d/{}.toml", a.name)]) else { return false };
-            config::parse_account(&a.name, &text).is_ok_and(|old| reach(&old) != reach(a))
+        .filter_map(|a| {
+            let old = account_at(last_applied_to(&a.name).as_deref(), &a.name)?;
+            Some((a.name.clone(), differs(&reach(&old), &reach(a))?))
         })
-        .map(|a| a.name.clone())
         .collect()
 }
 
 /// The groups (gids) a running process holds, from /proc (Linux).
-fn process_groups(pid: i32) -> Option<std::collections::BTreeSet<u32>> {
+fn process_groups(pid: i32) -> Option<BTreeSet<u32>> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = status.lines().find_map(|l| l.strip_prefix("Groups:"))?;
     Some(line.split_whitespace().filter_map(|g| g.parse().ok()).collect())
 }
 
-/// A process takes its groups and fences when its account logs in, and keeps them: a change to
-/// either reaches what runs (the account's one ctx server and its tabs, Paperclip's runs) only
-/// when they start again. So everything a fenced account runs ends when what it may reach
-/// changed (`changed`, from its record), or when a process of it holds other groups than the
-/// account has now (a space's file changed, or groups were edited by hand); its next login
-/// starts afresh. Tabs' recordings stay.
-fn restart(d: &Desired, only: Option<&[String]>, changed: Vec<String>, caller: &str) {
+/// A process takes its groups and fences when its account logs in, and keeps them. So when
+/// something was taken from an account, everything it runs ends now; its next login starts
+/// afresh. When it only got more, what it runs goes on (an agent works for several others, and
+/// one of them giving it a project mustn't end another's work): its next login has the new
+/// access, and ends what's left over from before once that is idle (the door). What differs
+/// comes from the record (`changed`) and from the groups its processes hold (a space's file
+/// changed, or groups were edited by hand). Tabs' recordings stay.
+fn restart(d: &Desired, only: Option<&[String]>, changed: &BTreeMap<String, Differs>, caller: &str) {
+    use crate::door::Restart;
     for a in d.accounts.values().filter(|a| {
         a.kind != config::Kind::Human && a.state == config::State::Active && only.is_none_or(|o| o.contains(&a.name))
     }) {
@@ -199,40 +207,46 @@ fn restart(d: &Desired, only: Option<&[String]>, changed: Vec<String>, caller: &
         if pids.is_empty() {
             continue;
         }
-        // Compared without the account's own group, which a process may or may not list.
-        let stale = cfg!(target_os = "linux") && {
+        let held = || {
+            // Compared without the account's own group, which a process may or may not list.
             let own = Machine.user(&a.name).map(|u| u.gid);
-            let now: std::collections::BTreeSet<u32> = Machine
+            let others = |g: &u32| Some(*g) != own;
+            let now: BTreeSet<u32> = Machine
                 .groups_of(&a.name)
                 .iter()
                 .filter_map(|g| Machine.group(g).map(|g| g.gid))
-                .filter(|g| Some(*g) != own)
+                .filter(others)
                 .collect();
-            pids.iter().filter_map(|p| process_groups(*p)).any(|held| {
-                held.into_iter().filter(|g| Some(*g) != own).collect::<std::collections::BTreeSet<_>>() != now
-            })
+            pids.iter()
+                .filter_map(|p| process_groups(*p))
+                .filter_map(|h| differs(&h.into_iter().filter(others).collect(), &now))
+                .max()
         };
-        if !stale && !changed.contains(&a.name) {
-            continue;
-        }
-        let why = if stale { "its groups changed" } else { "what it reaches changed" };
+        let held = if cfg!(target_os = "linux") { held() } else { None };
+        let Some(how) = held.max(changed.get(&a.name).copied()) else { continue };
         // The account that asked for this apply is running the request: ending it would cut it
-        // off mid-command. Its processes end at its next login instead (the door).
-        if a.name == caller {
-            match crate::door::restart_at_next_login(&a.name) {
-                Ok(()) => println!(
-                    "Your own access changed ({why}): it holds from your next login, which ends what you run now."
-                ),
-                Err(e) => sys::log(&format!("apply: couldn't mark {} for a restart: {e}", a.name)),
+        // off mid-command. Its processes end at its next login instead.
+        let when = match how {
+            Differs::More => Restart::WhenIdle,
+            Differs::Less if a.name == caller => Restart::NextLogin,
+            Differs::Less => {
+                let left = crate::lock::end_processes(&a.name, a.uid);
+                sys::log(&format!("apply: ended what {} ran (access taken away)", a.name));
+                println!("Ended what {} was running: access was taken from it.", a.name);
+                if !left.is_empty() {
+                    println!("  still running after 1.5 s: {left:?}");
+                }
+                continue;
             }
-            continue;
+        };
+        if let Err(e) = crate::door::restart_later(&a.name, when) {
+            sys::log(&format!("apply: couldn't mark {} for a restart: {e}", a.name));
         }
-        let left = crate::lock::end_processes(&a.name, a.uid);
-        sys::log(&format!("apply: ended what {} ran ({why}); its next login starts afresh", a.name));
-        println!("Ended what {} was running ({why}): its next login starts with what it may reach now.", a.name);
-        if !left.is_empty() {
-            println!("  still running after 1.5 s: {left:?}");
-        }
+        println!(
+            "{} has what changed from its next login{}.",
+            a.name,
+            if when == Restart::NextLogin { ", which ends what it runs now" } else { "; what it runs goes on" }
+        );
     }
 }
 
@@ -413,8 +427,7 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
         }
         Step::Fix { path, uid, gid, mode } => fix(path, *uid, *gid, *mode),
         Step::Grant { path, who, access } => grant(path, *who, *access),
-        Step::Observe { owner, home, who } => observe(*owner, home, *who),
-        Step::Connect { owner, home, drive, view } => connect(*owner, home, drive, view),
+        Step::Connect { owner, home, drive } => connect(*owner, home, drive),
         Step::File { path, content, mode } => match content {
             None => match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
@@ -426,28 +439,15 @@ pub fn execute(_d: &Desired, s: &Step) -> Result<(), String> {
     }
 }
 
-/// Let `who` read the ctx folder in `home` (its owner `owner`): made as the owner if missing, so
-/// nothing root makes in a home it doesn't own can be steered by links.
-fn observe(owner: u32, home: &Path, who: Who) -> Result<(), String> {
-    let data = home.join(plan::CTX_DATA);
-    folder_of(owner, &data)?;
-    for folder in plan::ways_in(home).iter().filter(|f| **f != data) {
-        node(folder)?.allow_passing(who).map_err(|e| format!("{}: {e}", folder.display()))?;
-    }
-    grant(&data, who, Some(sys::Access::Read))
-}
-
-/// Let exactly `drive` and `view` connect to the sockets of `home`'s ctx server. A running server
-/// sees its folder change and listens anew, so its sockets take the new entries.
-fn connect(owner: u32, home: &Path, drive: &[Who], view: &[Who]) -> Result<(), String> {
-    let data = home.join(plan::CTX_DATA);
-    for (name, who) in [(plan::DRIVE, drive), (plan::VIEW, view)] {
-        let folder = data.join(name);
-        folder_of(owner, &folder)?;
-        node(&folder)?.let_connect(who).map_err(|e| format!("{}: {e}", folder.display()))?;
-    }
+/// Let exactly `drive` connect to the socket of `home`'s ctx server. The folder is made as the
+/// owner if missing, so nothing root makes in a home it doesn't own can be steered by links. A
+/// running server sees its folder change and listens anew, so its socket takes the new entries.
+fn connect(owner: u32, home: &Path, drive: &[Who]) -> Result<(), String> {
+    let folder = home.join(plan::CTX_DATA).join(plan::DRIVE);
+    folder_of(owner, &folder)?;
+    node(&folder)?.let_connect(drive).map_err(|e| format!("{}: {e}", folder.display()))?;
     for folder in plan::ways_in(home) {
-        for who in drive.iter().chain(view) {
+        for who in drive {
             node(&folder)?.allow_passing(*who).map_err(|e| format!("{}: {e}", folder.display()))?;
         }
     }
@@ -491,4 +491,19 @@ pub fn grant(path: &Path, who: Who, access: Option<sys::Access>) -> Result<(), S
         sys::log(&format!("grant on {}: {} file(s) couldn't be changed", path.display(), done.not_owned.len()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taking_away_counts_whatever_else_is_added() {
+        let s = |v: &[u32]| v.iter().copied().collect::<BTreeSet<u32>>();
+        assert_eq!(differs(&s(&[1, 2]), &s(&[1, 2])), None);
+        assert_eq!(differs(&s(&[1]), &s(&[1, 2])), Some(Differs::More));
+        assert_eq!(differs(&s(&[1, 2]), &s(&[1])), Some(Differs::Less));
+        assert_eq!(differs(&s(&[1]), &s(&[2, 3])), Some(Differs::Less));
+        assert!(Some(Differs::Less) > Some(Differs::More) && Some(Differs::More) > None);
+    }
 }

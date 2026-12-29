@@ -10,6 +10,7 @@
 
 use super::pieces::{self, Commits, Places, Running, app_program, build_of, test_root};
 use ctx_fence::helper::HELPER_VERSION;
+use ctx_fence::sys::{Machine, Observe};
 use ctx_protocol::{COMMIT, PROTOCOL_VERSION, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -172,7 +173,27 @@ impl Install {
     /// Whether launchd has to be told about the helper. Otherwise it's left alone: it starts the
     /// helper from its file for each request, and the ones running watch over agents' servers.
     fn new_service(&self) -> bool {
-        std::fs::read_to_string(&self.places.helper_service).ok().as_deref() != Some(MAC_SERVICE)
+        std::fs::read_to_string(&self.places.helper_service).ok() != self.service().ok()
+    }
+
+    /// What has launchd listen for the helper. Only the group `hire` may connect, which the owner
+    /// is in; launchd takes the group by number, so it's made here.
+    fn service(&self) -> Result<String, String> {
+        let group = ctx_fence::config::HIRE;
+        let gid = || Machine.group(group).map(|g| g.gid);
+        if !self.real() {
+            return Ok(MAC_SERVICE.replace("HIRE_GID", "0"));
+        }
+        let ds = |args: &[&str]| run(Command::new("/usr/sbin/dseditgroup").arg("-o").args(args));
+        if gid().is_none() {
+            ds(&["create", "-r", group, group])?;
+            let _ = Command::new("/usr/bin/dscacheutil").arg("-flushcache").output();
+        }
+        if !Machine.groups_of(&self.owner.name).contains(group) {
+            ds(&["edit", "-a", &self.owner.name, "-t", "user", group])?;
+        }
+        let gid = gid().ok_or(format!("the group {group} wasn't made"))?;
+        Ok(MAC_SERVICE.replace("HIRE_GID", &gid.to_string()))
     }
 
     fn items(&self) -> Result<Vec<Item>, String> {
@@ -201,7 +222,7 @@ impl Install {
             v.push(Item::new(bin("ctx-fence"), &p.fence, 0o755));
             v.push(Item { sign: Some(LABEL), ..Item::new(bin("ctx-fence"), &p.helper, 0o755) });
             if self.new_service() {
-                v.push(Item::new(Source::Text(MAC_SERVICE.into()), &p.helper_service, 0o644));
+                v.push(Item::new(Source::Text(self.service()?), &p.helper_service, 0o644));
             }
         }
         if let Some(app) = &self.app {

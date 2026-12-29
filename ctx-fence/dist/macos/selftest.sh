@@ -30,6 +30,31 @@ id -Gn "$A" | tr ' ' '\n' | grep -qx ctx-agents || fail "not in ctx-agents"
 git -C "/Library/Application Support/ctx-fence" log --oneline | grep -q "$A" || fail "not committed"
 sudo ctx-fence check || { sudo ctx-fence apply dry run; fail "the Mac doesn't match the record after make"; }
 
+step "its home starts as a template, read by whoever asks and written as the agent"
+T=$(mktemp -d); B=$A-t
+mkdir -p "$T/.local/bin"; echo KEY=1 >"$T/.env"; chmod 600 "$T/.env"; ln -s /etc/master.passwd "$T/link"
+printf '#!/bin/sh\necho made\n' >"$T/.local/bin/tool"; chmod 4755 "$T/.local/bin/tool"
+ctx-fence make agent "$B" from "$T" limited to 200 processes
+[ "$(sudo stat -f '%Su %Lp' "/Users/$B/.env")" = "$B 600" ] || fail ".env: $(sudo stat -f '%Su %Lp' "/Users/$B/.env")"
+[ "$(sudo stat -f '%Su %p' "/Users/$B/.local/bin/tool")" = "$B 100755" ] || fail "tool isn't the agent's, without setuid"
+[ "$(sudo readlink "/Users/$B/link")" = /etc/master.passwd ] || fail "the link was followed"
+sudo ctx-fence remove agent "$B"
+echo secret >"$T/unread"; chmod 0 "$T/unread"
+if ctx-fence make agent "$B-x" from "$T"; then fail "made from a template that couldn't be read"; fi
+dscl . -read "/Users/$B-x" UniqueID >/dev/null 2>&1 && fail "a half-made agent is left"
+[ -e "/Users/$B-x" ] && fail "a half-made home is left"
+rm -rf "$T"
+
+step "an agent asks for accounts only in the group hire, and gives only its own groups"
+if sudo -Hu "$A" ctx-fence make agent "$B-y"; then fail "the helper answered an agent outside hire"; fi
+ctx-fence allow agent "$A" to join group hire
+if sudo -Hu "$A" ctx-fence make agent "$B-y" in group admin; then fail "an agent gave a group it isn't in"; fi
+sudo -Hu "$A" ctx-fence make agent "$B-y"
+sudo ctx-fence show agent "$B-y" | grep -q "hired by: $A" || fail "the record doesn't say who hired it"
+sudo -Hu "$A" ctx-fence remove agent "$B-y"
+ctx-fence forbid agent "$A" to join group hire
+if sudo -Hu "$A" ctx-fence make agent "$B-z"; then fail "the helper answered after hire was taken away"; fi
+
 step "a tab as the agent, from ctx"
 ctx restart server >/dev/null 2>&1 || true
 out=$(ctx switch to agent "$A") || fail "switch: $out"

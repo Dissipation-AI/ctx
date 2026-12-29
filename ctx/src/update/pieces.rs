@@ -171,7 +171,8 @@ pub fn running() -> Running {
         server_version: s.as_ref().map(|s| s.version.clone()),
         server_protocol: s.as_ref().map(|s| s.protocol),
         busy: s.map(|s| s.busy).unwrap_or_default(),
-        helper: ctx_fence::helper::version(),
+        // A trial set of pieces (tests) has nothing to do with the helper installed here.
+        helper: if test_root().is_none() { ctx_fence::helper::version() } else { None },
     }
 }
 

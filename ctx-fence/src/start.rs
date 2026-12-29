@@ -11,7 +11,7 @@
 //! language settings, never a terminal or its other variables.
 //!
 //! Who may start whom: the machine's owner (and root) any agent or service. No agent starts another,
-//! whatever it manages: it changes another account through ctx-fence or asks it for work. Never a
+//! whatever groups it is in: it asks the other for work in a ticket. Never a
 //! person, never a locked or removed account.
 
 use crate::config::{Account, Desired, Kind};
@@ -48,9 +48,7 @@ struct Envelope {
 
 /// The asker's side: send `s`; the pid of the started server.
 pub fn request(s: &Start) -> Result<i32, String> {
-    let path = crate::helper::socket();
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|e| format!("ctx-fence's helper isn't running ({}: {e}); is ctx-fence installed?", path.display()))?;
+    let mut stream = crate::helper::connect()?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let mut line = serde_json::to_vec(&Envelope { start: s.clone() }).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -134,12 +132,7 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start) {
         })
         .unwrap_or_default();
     env.retain(|(k, _)| k != "PATH");
-    env.extend(session.as_ref().map(|s| s.env()).unwrap_or_default());
-    env.extend(crate::door::environment(&d, &a.name, &path));
-    env.push(("HOME".into(), user.home.display().to_string()));
-    env.push(("USER".into(), a.name.clone()));
-    env.push(("LOGNAME".into(), a.name.clone()));
-    env.push(("SHELL".into(), if user.shell.is_empty() { "/bin/sh".into() } else { user.shell.clone() }));
+    env.extend(environment(&d, &a, &user, session.as_ref(), &path));
     // SAFETY: fork in a single-threaded process; the child only makes system calls and execs.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -157,21 +150,30 @@ pub fn serve(sock: &UnixStream, asker: u32, s: Start) {
     #[cfg(target_os = "macos")]
     crate::memwatch::until_exit(pid, &a.name, user.uid);
     #[cfg(not(target_os = "macos"))]
-    {
-        let mut status = 0;
-        // SAFETY: waits for our own child.
-        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-        {}
-    }
+    wait_for(pid);
     drop(session);
 }
 
 /// The child: become the account, fence it, run its server. Returns only with a message, when
 /// something failed.
 fn child(d: &Desired, a: &Account, user: &sys::User, ctx: &str, env: &[(String, String)]) -> String {
+    if let Err(m) = become_account(d, a, user).and_then(|()| crate::door::confine(d, a).map_err(|f| f.msg)) {
+        return m;
+    }
+    // Its output goes to the server's log in the account's own ctx folder, opened as the account.
+    if let Err(e) = output_to_log(&user.home.join(crate::plan::CTX_DATA)) {
+        return format!("couldn't open the server's log: {e}");
+    }
+    #[cfg(target_os = "macos")]
+    let env = &with_mac_temp(env);
+    format!("couldn't start {ctx}: {}", exec_server(ctx, env))
+}
+
+/// Become `a` for good, in a session of its own and in its home; not fenced yet
+/// ([`crate::door::confine`]). For a freshly forked child of a root process.
+pub fn become_account(d: &Desired, a: &Account, user: &sys::User) -> Result<(), String> {
     use std::ffi::CString;
-    let Ok(name) = CString::new(a.name.clone()) else { return "bad name".into() };
+    let name = CString::new(a.name.clone()).map_err(|_| "bad name")?;
     let home = CString::new(user.home.as_os_str().as_encoded_bytes()).unwrap_or_default();
     // SAFETY: system calls in a freshly forked, single-threaded child.
     unsafe {
@@ -183,34 +185,54 @@ fn child(d: &Desired, a: &Account, user: &sys::User, ctx: &str, env: &[(String, 
             || libc::setgid(user.gid) != 0
             || libc::setuid(user.uid) != 0
         {
-            return format!("couldn't become {}", a.name);
+            return Err(format!("couldn't become {}", a.name));
         }
         // No way back: a uid that could return to root would be no boundary.
         if libc::getuid() != user.uid || libc::geteuid() != user.uid || libc::setuid(0) == 0 {
-            return "the account switch didn't hold".into();
+            return Err("the account switch didn't hold".into());
         }
         // Group-writable new files, so access-list masks keep write in shared folders (Linux;
         // macOS's access lists have no mask).
         #[cfg(target_os = "linux")]
         libc::umask(0o002);
         #[cfg(target_os = "macos")]
-        if let Err(m) = mac_limits(d, a) {
-            return m;
-        }
+        mac_limits(d, a)?;
         if libc::chdir(home.as_ptr()) != 0 {
             libc::chdir(c"/".as_ptr());
         }
     }
-    if let Err(f) = crate::door::confine(d, a) {
-        return f.msg;
+    let _ = d;
+    Ok(())
+}
+
+/// Wait for our own child; its exit status (128 and the signal's number if one ended it).
+pub fn wait_for(pid: i32) -> i32 {
+    let mut status = 0;
+    // SAFETY: waits for our own child.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return 1;
+        }
     }
-    // Its output goes to the server's log in the account's own ctx folder, opened as the account.
-    if let Err(e) = output_to_log(&user.home.join(crate::plan::CTX_DATA)) {
-        return format!("couldn't open the server's log: {e}");
-    }
-    #[cfg(target_os = "macos")]
-    let env = &with_mac_temp(env);
-    format!("couldn't start {ctx}: {}", exec_server(ctx, env))
+    if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) }
+}
+
+/// The environment a session of `a`'s starts with: the PAM session's, the door's (with `path`), and
+/// who it is.
+pub fn environment(
+    d: &Desired,
+    a: &Account,
+    user: &sys::User,
+    session: Option<&crate::pam::Session>,
+    path: &str,
+) -> Vec<(String, String)> {
+    let mut env = session.map(|s| s.env()).unwrap_or_default();
+    env.extend(crate::door::environment(d, &a.name, path));
+    env.push(("HOME".into(), user.home.display().to_string()));
+    env.push(("USER".into(), a.name.clone()));
+    env.push(("LOGNAME".into(), a.name.clone()));
+    env.push(("SHELL".into(), if user.shell.is_empty() { "/bin/sh".into() } else { user.shell.clone() }));
+    env
 }
 
 fn output_to_log(data: &std::path::Path) -> std::io::Result<()> {
@@ -359,10 +381,10 @@ mod tests {
     fn who_may_start_whom() {
         let d = d(&[
             "name = \"nng-a\"\nkind = \"agent\"\nuid = 20001\n",
-            "name = \"nng-pm\"\nkind = \"agent\"\nuid = 20002\nmanages = [\"nng\"]\n",
+            "name = \"nng-pm\"\nkind = \"agent\"\nuid = 20002\ngroups = [\"hire\"]\n",
             "name = \"bridge\"\nkind = \"service\"\nuid = 20003\n",
-            "name = \"fixer\"\nkind = \"agent\"\nuid = 20004\nmaintains = [\"bridge\"]\n",
-            "name = \"exec\"\nkind = \"agent\"\nuid = 20005\nmanages = [\"*\"]\n",
+            "name = \"fixer\"\nkind = \"agent\"\nuid = 20004\n",
+            "name = \"exec\"\nkind = \"agent\"\nuid = 20005\ngroups = [\"hire\", \"gpu\"]\n",
             "name = \"pat\"\nkind = \"human\"\nuid = 1001\n",
         ]);
         let t = |n: &str| d.accounts[n].clone();
@@ -370,7 +392,7 @@ mod tests {
         assert!(may_ask(&d, "chuck", false, &t("nng-a")).is_ok());
         assert!(may_ask(&d, "chuck", false, &t("bridge")).is_ok());
         assert!(may_ask(&d, "chuck", false, &t("pat")).is_err());
-        // No agent, whatever it manages or maintains, and nobody else.
+        // No agent, whatever groups it is in, and nobody else.
         for (who, target) in [
             ("nng-pm", "nng-a"),
             ("nng-pm", "nng-pm"),

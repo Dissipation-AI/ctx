@@ -12,12 +12,14 @@ for l in lock.d/ hooks.d/; do
 done
 getent group ctx-agents >/dev/null || groupadd --system ctx-agents
 getent group ctx-humans >/dev/null || groupadd --system ctx-humans
+getent group hire >/dev/null || groupadd --system hire
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/ctx-fence.conf
 pam-auth-update --package --enable ctx-fence
 systemctl enable -q ctx-fence-helper.socket
 if [ -d /run/systemd/system ] && ! systemd-detect-virt -q --chroot; then
 	systemctl daemon-reload
-	systemctl start ctx-fence-helper.socket
+	# Restarted, so that a change to who may connect holds; what the helper started runs on.
+	systemctl restart ctx-fence-helper.socket
 	systemctl restart systemd-logind.service || true
 	install -d -m 0755 /run/sshd
 	if sshd -t; then systemctl reload ssh.service || true; else echo "ctx-fence: sshd -t failed; sshd not reloaded" >&2; fi

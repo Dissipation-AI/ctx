@@ -31,4 +31,4 @@ ctx-fence list spaces                        spaces and projects, and who's in t
 ctx list tabs                                yours
 ```
 
-Making, removing and limiting agents, sharing files and making spaces is the person's, or a managing agent's within its namespace: `ctx-fence help` lists the sentences.
+Making, removing and limiting agents and making spaces is the person's, or an agent's in the group `hire`, which gives only groups it is in itself: `ctx-fence help` lists the sentences. Sharing files is the person's.

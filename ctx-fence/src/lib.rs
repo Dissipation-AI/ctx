@@ -13,5 +13,7 @@ pub mod ls;
 pub mod memwatch;
 pub mod pam;
 pub mod plan;
+pub mod run;
 pub mod start;
 pub mod sys;
+pub mod template;

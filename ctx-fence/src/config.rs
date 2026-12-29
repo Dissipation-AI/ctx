@@ -1,7 +1,10 @@
 //! The record: `<etc>/machine.toml` (the machine), `<etc>/agents.d/<name>.toml` (one file per
 //! account) and `<etc>/spaces.d/<space>.toml`. See ctx-os/SPEC.md, "The agent TOML" and "Spaces
-//! and projects"; what CTXOS adds (Paperclip, secrets, sudo lines, merge rights, SSH keys) is in
-//! CTXOS's own files, not here.
+//! and projects"; what CTXOS adds (Paperclip, sudo lines, SSH keys) is in CTXOS's own files, not
+//! here.
+//!
+//! What an account may do follows from its groups alone: `groups`, and `spaces` and `projects`,
+//! which are shorthand for theirs.
 //!
 //! Unknown keys are errors everywhere: a typo must never silently drop a limit.
 
@@ -130,15 +133,9 @@ pub struct Account {
     /// Single projects, `<space>/<project>`, with or without their space.
     #[serde(default)]
     pub projects: BTreeMap<String, GrantAccess>,
-    /// Namespaces it administers: it makes and changes accounts and spaces named in them.
-    #[serde(default)]
-    pub manages: Vec<String>,
-    /// Service accounts it looks after: it may switch into them and reads their tabs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub maintains: Vec<String>,
-    /// Accounts whose tabs and recordings it may read: names, or `<namespace>/*`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observes: Vec<String>,
+    /// The account that asked for it, written by the helper: it may lock, remove and limit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hired_by: Option<String>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default, rename = "grant", skip_serializing_if = "Vec::is_empty")]
@@ -149,38 +146,21 @@ impl Account {
     pub fn is_active_agent(&self) -> bool {
         self.kind == Kind::Agent && self.state == State::Active
     }
-    /// The executive: manages every namespace.
-    pub fn is_executive(&self) -> bool {
-        self.manages.iter().any(|n| n == ALL)
-    }
-    /// Whether `name` (an account, space or project's space) is in one of its namespaces.
-    pub fn manages_name(&self, name: &str) -> bool {
-        self.manages.iter().any(|ns| ns == ALL || crate::plan::in_namespace(name, ns))
-    }
-    /// Its access to `space` (its namespaces give write).
+    /// Its access to `space`.
     pub fn space_access(&self, space: &str) -> Option<GrantAccess> {
-        if self.manages_name(space) { Some(GrantAccess::Write) } else { self.spaces.get(space).copied() }
+        self.spaces.get(space).copied()
     }
     /// Its access to `space/project`: its own entry, or its space's unless the project is scoped.
     pub fn project_access(&self, spaces: &BTreeMap<String, Space>, space: &str, project: &str) -> Option<GrantAccess> {
         let scoped = spaces.get(space).and_then(|s| s.projects.get(project)).is_none_or(|p| p.scoped);
         let own = self.projects.get(&format!("{space}/{project}")).copied();
-        let by_space = if scoped && !self.manages_name(space) { None } else { self.space_access(space) };
-        own.max(by_space)
-    }
-
-    /// Whether it observes `name`: named, in a `<namespace>/*` entry, or maintained.
-    pub fn observes_name(&self, name: &str) -> bool {
-        self.maintains.iter().any(|m| m == name)
-            || self.observes.iter().any(|o| match o.strip_suffix("/*") {
-                Some(ns) => crate::plan::in_namespace(name, ns),
-                None => o == name,
-            })
+        own.max(if scoped { None } else { self.space_access(space) })
     }
 }
 
-/// `manages = ["*"]`: every namespace (the executive). Only you set it.
-pub const ALL: &str = "*";
+/// Whoever is in it may ask the helper for accounts, spaces and projects, and give what it has
+/// itself. Only the machine's owner puts anyone in it.
+pub const HIRE: &str = "hire";
 
 /// One project of a space.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -218,6 +198,24 @@ pub fn project_group(space: &str, project: &str) -> String {
 }
 pub fn project_write_group(space: &str, project: &str) -> String {
     format!("p-{space}-{project}-w")
+}
+
+/// Its members have `ctxos-merger` advance the project's shared branches.
+pub fn project_merge_group(space: &str, project: &str) -> String {
+    format!("p-{space}-{project}-m")
+}
+
+impl Space {
+    /// Every group of this space and its projects.
+    pub fn groups(&self) -> Vec<String> {
+        let mut out = vec![space_group(&self.name), space_write_group(&self.name)];
+        for p in self.projects.keys() {
+            out.push(project_group(&self.name, p));
+            out.push(project_write_group(&self.name, p));
+            out.push(project_merge_group(&self.name, p));
+        }
+        out
+    }
 }
 
 /// `space/project` split.
@@ -304,8 +302,9 @@ pub struct Machine {
     /// The account that owns projects' shared repos (CTXOS's merger); root's until it exists.
     #[serde(default = "default_repo_owner")]
     pub repo_owner: String,
+    /// Groups every agent and person is in. Packages add theirs ([`Package`]).
     #[serde(default)]
-    pub delegable_groups: Vec<String>,
+    pub common_groups: Vec<String>,
     #[serde(default)]
     pub defaults: Defaults,
     #[serde(default)]
@@ -327,6 +326,19 @@ pub struct Door {
     #[serde(default)]
     pub path: Vec<String>,
 }
+
+/// What an installed package gives every account, from its file in [`PACKAGES`]: groups for every
+/// agent and person (the tickets' broker, say, answers `ctx-tickets`), and folders the door lets
+/// fenced accounts read. Root's files, as the programs beside them are.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub read: Vec<String>,
+}
+pub const PACKAGES: &str = "/usr/share/ctx-fence/packages.d";
 
 // A Mac's machine.toml names its own (/Users, /Users/Shared/Spaces): its installer writes them.
 fn default_home_root() -> PathBuf {
@@ -364,6 +376,10 @@ pub fn bytes(size: &str) -> Option<u64> {
 
 pub fn parse_machine(text: &str) -> Result<Machine, String> {
     let m: Machine = toml::from_str(text).map_err(|e| format!("machine.toml: {e}"))?;
+    check_machine(m)
+}
+
+fn check_machine(m: Machine) -> Result<Machine, String> {
     if m.uid_range[0] == 0 || m.uid_range[0] > m.uid_range[1] {
         return Err("machine.toml: uid_range must be [low, high] with 0 < low <= high".into());
     }
@@ -381,6 +397,9 @@ pub fn parse_machine(text: &str) -> Result<Machine, String> {
             return Err(format!("machine.toml: door path \"{p}\" must be absolute, without .. or :"));
         }
     }
+    if let Some(g) = m.common_groups.iter().find(|g| !valid_name(g) || *g == HIRE) {
+        return Err(format!("machine.toml: \"{g}\" can't be a group everybody is in"));
+    }
     if !valid_name(&m.repo_owner) {
         return Err(format!("machine.toml: repo_owner \"{}\" isn't an account name", m.repo_owner));
     }
@@ -391,6 +410,18 @@ pub fn parse_machine(text: &str) -> Result<Machine, String> {
         return Err(format!("machine.toml: budget.memory_total \"{t}\" isn't a size"));
     }
     Ok(m)
+}
+
+/// `<etc>/machine.toml`, with what the packages in `packages` add.
+fn load_machine(etc: &Path, packages: &Path) -> Result<Machine, String> {
+    let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut m = parse_machine(&read(&etc.join("machine.toml"))?)?;
+    for (stem, p) in toml_files(packages)? {
+        let x: Package = toml::from_str(&read(&p)?).map_err(|e| format!("{stem}.toml of its package: {e}"))?;
+        m.common_groups.extend(x.groups);
+        m.door.read.extend(x.read);
+    }
+    check_machine(m)
 }
 
 /// Parse one account file; `stem` is its file name without `.toml`, which must be its name.
@@ -444,20 +475,9 @@ fn check_account(stem: &str, a: &Account) -> Result<(), String> {
             return Err(format!("\"{g}\" isn't a valid group or space name"));
         }
     }
-    for ns in &a.manages {
-        if ns != ALL && !valid_name(ns) {
-            return Err(format!("\"{ns}\" isn't a valid namespace (a name, or \"*\" for all)"));
-        }
-    }
     for p in a.projects.keys() {
         if split_project(p).is_none() {
             return Err(format!("project \"{p}\" must be <space>/<project>"));
-        }
-    }
-    for o in a.maintains.iter().map(String::as_str).chain(a.observes.iter().map(|o| o.strip_suffix("/*").unwrap_or(o)))
-    {
-        if !valid_name(o) {
-            return Err(format!("\"{o}\" isn't an account name (or, in observes, <namespace>/*)"));
         }
     }
     if let Some(c) = &a.colour
@@ -509,7 +529,7 @@ impl Desired {
     /// the file set as a whole.
     pub fn load(etc: &Path) -> Result<Desired, String> {
         let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-        let machine = parse_machine(&read(&etc.join("machine.toml"))?)?;
+        let machine = load_machine(etc, Path::new(PACKAGES))?;
         let mut accounts = BTreeMap::new();
         for (stem, p) in toml_files(&etc.join("agents.d"))? {
             let a = parse_account(&stem, &read(&p)?)?;
@@ -531,7 +551,7 @@ impl Desired {
             return Err(format!("\"{name}\" isn't an account name"));
         }
         let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-        let machine = parse_machine(&read(&etc.join("machine.toml"))?)?;
+        let machine = load_machine(etc, Path::new(PACKAGES))?;
         let a = parse_account(name, &read(&etc.join("agents.d").join(format!("{name}.toml")))?)?;
         Ok((machine, a))
     }
@@ -540,7 +560,6 @@ impl Desired {
     pub fn check(&self) -> Result<(), String> {
         let [lo, hi] = self.machine.uid_range;
         let mut uids = BTreeMap::new();
-        let mut namespaces: BTreeMap<&str, &str> = BTreeMap::new();
         for a in self.accounts.values() {
             if let Some(other) = uids.insert(a.uid, &a.name) {
                 return Err(format!("{} and {other} both have uid {}", a.name, a.uid));
@@ -548,28 +567,6 @@ impl Desired {
             // People who had accounts before CTXOS keep their uid.
             if a.kind != Kind::Human && !(lo..=hi).contains(&a.uid) {
                 return Err(format!("{}: uid {} is outside uid_range [{lo}, {hi}]", a.name, a.uid));
-            }
-            if a.state == State::Fired {
-                continue;
-            }
-            for m in &a.maintains {
-                if !self.accounts.get(m).is_some_and(|s| s.kind == Kind::Service && s.state == State::Active) {
-                    return Err(format!("{}: maintains {m}, which isn't an active service account", a.name));
-                }
-            }
-            for ns in a.manages.iter().filter(|n| *n != ALL) {
-                if let Some(other) = namespaces.insert(ns, &a.name) {
-                    return Err(format!("{} and {other} both manage the namespace \"{ns}\"", a.name));
-                }
-            }
-        }
-        // Namespaces may not nest either: "nng" and "nng-x" would both own "nng-x-1".
-        let ns: Vec<&str> = namespaces.keys().copied().collect();
-        for a in &ns {
-            for b in &ns {
-                if a != b && b.starts_with(&format!("{a}-")) {
-                    return Err(format!("the namespaces \"{a}\" and \"{b}\" overlap"));
-                }
             }
         }
         self.check_spaces()?;
@@ -604,13 +601,25 @@ impl Desired {
             add(space_group(&s.name), format!("space {}", s.name))?;
             add(space_write_group(&s.name), format!("space {}", s.name))?;
             for p in s.projects.keys() {
-                add(project_group(&s.name, p), format!("project {}/{p}", s.name))?;
-                add(project_write_group(&s.name, p), format!("project {}/{p}", s.name))?;
+                for g in [project_group(&s.name, p), project_write_group(&s.name, p), project_merge_group(&s.name, p)] {
+                    add(g, format!("project {}/{p}", s.name))?;
+                }
             }
         }
         for a in self.accounts.values().filter(|a| a.state == State::Active) {
             if let Some(what) = groups.get(&a.name) {
                 return Err(format!("{} has the name of {what}'s group", a.name));
+            }
+            // One way to give a space or a project: `spaces` and `projects`. Only merging, which has
+            // no shorthand, is a group here.
+            for g in a.groups.iter().filter(|g| g.starts_with("s-") || g.starts_with("p-")) {
+                let merge = |s: &Space| s.projects.keys().any(|p| project_merge_group(&s.name, p) == *g);
+                if !self.spaces.values().any(merge) {
+                    return Err(format!(
+                        "{}: {g} isn't a project's merge group; spaces and projects go in `spaces` and `projects`",
+                        a.name
+                    ));
+                }
             }
             for s in a.spaces.keys() {
                 if !self.spaces.contains_key(s) {
@@ -636,7 +645,7 @@ mod tests {
 owner = "chuck"
 uid_range = [20000, 59999]
 scratch_root = "/mnt/fast/agents"
-delegable_groups = ["gpu"]
+common_groups = ["ctx-tickets"]
 
 [defaults.limits]
 memory = "8G"
@@ -692,11 +701,29 @@ access = "read"
         assert!(bad("path = \"/mnt/fast/datasets/mnist\"", "path = \"/mnt/fast/./x\"").contains("plain form"));
         assert!(bad("full_name = \"neural-net-gen worker\"", "full_name = \"a:b\"").contains("full_name"));
         assert!(bad("colour = \"#3366ff\"", "colour = \"blue\"").contains("#rrggbb"));
-        assert!(bad("groups = [\"gpu\"]", "groups = [\"gpu\"]\nobserves = [\"Bad\"]").contains("account name"));
+        // Roles are gone: only groups.
+        for gone in ["manages", "maintains", "observes"] {
+            assert!(bad("groups = [\"gpu\"]", &format!("groups = [\"gpu\"]\n{gone} = []")).contains(gone));
+        }
         // CTXOS's fields belong in CTXOS's files.
         assert!(bad("groups = [\"gpu\"]", "groups = [\"gpu\"]\nlogin = \"key\"").contains("login"));
         assert!(bad("groups = [\"gpu\"]", "groups = [\"gpu\"]\nmerge = []").contains("merge"));
         assert!(parse_machine(&MACHINE.replace("owner = \"chuck\"\n", "")).unwrap_err().contains("owner"));
+        assert!(parse_machine(&MACHINE.replace("ctx-tickets", "hire")).unwrap_err().contains("everybody"));
+    }
+
+    #[test]
+    fn packages_add_groups_and_folders_for_everyone() {
+        let dir = std::env::temp_dir().join(format!("ctx-fence-packages-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::write(dir.join("machine.toml"), MACHINE.replace("common_groups = [\"ctx-tickets\"]\n", "")).unwrap();
+        assert!(load_machine(&dir, &dir.join("none")).unwrap().common_groups.is_empty());
+        std::fs::write(dir.join("p/tickets.toml"), "groups = [\"ctx-tickets\"]\nread = [\"/srv/tickets\"]\n").unwrap();
+        let m = load_machine(&dir, &dir.join("p")).unwrap();
+        assert_eq!((m.common_groups, m.door.read), (vec!["ctx-tickets".into()], vec!["/srv/tickets".into()]));
+        std::fs::write(dir.join("p/bad.toml"), "groups = [\"hire\"]\n").unwrap();
+        assert!(load_machine(&dir, &dir.join("p")).unwrap_err().contains("everybody"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -727,32 +754,12 @@ access = "read"
         desired(&[("nng-alpha", ALPHA), ("nng-beta", &beta)]).check().unwrap();
         let out = ALPHA.replace("uid = 20017", "uid = 70000");
         assert!(desired(&[("nng-alpha", &out)]).check().unwrap_err().contains("uid_range"));
-        let pm1 = ALPHA.replace("spaces = { nng = \"write\" }", "spaces = { nng = \"write\" }\nmanages = [\"nng\"]");
-        let pm2 = beta.replace("spaces = { nng = \"write\" }", "spaces = { nng = \"write\" }\nmanages = [\"nng-x\"]");
-        assert!(desired(&[("nng-alpha", &pm1), ("nng-beta", &pm2)]).check().unwrap_err().contains("overlap"));
-        let pm2 = pm2.replace("nng-x", "nng");
-        assert!(desired(&[("nng-alpha", &pm1), ("nng-beta", &pm2)]).check().unwrap_err().contains("both manage"));
-        let fired = pm2.replace("groups = [\"gpu\"]", "groups = [\"gpu\"]\nstate = \"fired\"");
-        desired(&[("nng-alpha", &pm1), ("nng-beta", &fired)]).check().unwrap();
-    }
-
-    #[test]
-    fn maintainers_and_observers() {
-        let bridge = "name = \"nng-bridge\"\nkind = \"service\"\nuid = 20030\n";
-        let keeper = ALPHA.replace("groups = [\"gpu\"]", "groups = [\"gpu\"]\nmaintains = [\"nng-bridge\"]");
-        desired(&[("nng-alpha", &keeper), ("nng-bridge", bridge)]).check().unwrap();
-        // Only a service is maintained.
-        let other = ALPHA.replace("nng-alpha", "nng-beta").replace("uid = 20017", "uid = 20018");
-        let wrong = keeper.replace("maintains = [\"nng-bridge\"]", "maintains = [\"nng-beta\"]");
-        assert!(desired(&[("nng-alpha", &wrong), ("nng-beta", &other)]).check().unwrap_err().contains("service"));
-        let a = parse_account("nng-alpha", &keeper).unwrap();
-        assert!(a.observes_name("nng-bridge") && !a.observes_name("nng-beta"));
-        let pm = parse_account(
-            "nng-alpha",
-            &ALPHA.replace("groups = [\"gpu\"]", "groups = [\"gpu\"]\nobserves = [\"nng/*\", \"mail\"]"),
-        )
-        .unwrap();
-        assert!(pm.observes_name("nng-beta") && pm.observes_name("mail") && !pm.observes_name("nngx-a"));
+        // Merging is a group; the rest of a space's and project's groups come from their own keys.
+        let in_group = |g: &str| ALPHA.replace("groups = [\"gpu\"]", &format!("groups = [\"gpu\", \"{g}\"]"));
+        desired(&[("nng-alpha", &in_group("p-nng-model-m"))]).check().unwrap();
+        for g in ["s-nng", "s-nng-w", "p-nng-model", "p-nng-model-w", "p-nng-other-m"] {
+            assert!(desired(&[("nng-alpha", &in_group(g))]).check().unwrap_err().contains(g), "{g}");
+        }
     }
 
     #[test]
@@ -806,13 +813,5 @@ access = "read"
         let one = acct("projects = { \"t/closed\" = \"write\" }");
         assert_eq!(one.project_access(&d.spaces, "t", "closed"), Some(GrantAccess::Write));
         assert_eq!(one.space_access("t"), None);
-        let pm = acct("manages = [\"t\"]");
-        assert_eq!(pm.project_access(&d.spaces, "t", "closed"), Some(GrantAccess::Write));
-        let exec = acct("manages = [\"*\"]");
-        assert!(exec.is_executive() && exec.manages_name("anything"));
-        let mut d =
-            desired(&[("nng-alpha", &ALPHA.replace("groups = [\"gpu\"]", "groups = [\"gpu\"]\nmanages = [\"nng\"]"))]);
-        d.accounts.insert("t-a".into(), exec);
-        d.check().unwrap();
     }
 }

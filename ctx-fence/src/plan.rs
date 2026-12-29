@@ -3,7 +3,7 @@
 //! `apply`, and it is tested without a machine.
 
 use crate::config::{
-    Account, Desired, GrantAccess, Kind, Space, State, project_group, project_write_group, space_group,
+    Account, Desired, GrantAccess, HIRE, Kind, Space, State, project_group, project_write_group, space_group,
     space_write_group,
 };
 use crate::sys::{Access, Observe, Who};
@@ -20,10 +20,9 @@ pub fn opening() -> PathBuf {
 }
 /// Where ctx keeps an account's tabs and recordings, inside its home (ctx-protocol's `Paths`).
 pub const CTX_DATA: &str = "Library/Application Support/ctx";
-/// The folders in it that a server makes its sockets for other accounts in (ctx-protocol's
-/// `Paths::drive_socket` and `view_socket`).
+/// The folder in it that a server makes its socket for the machine's owner in (ctx-protocol's
+/// `Paths::drive_socket`).
 pub const DRIVE: &str = "drive";
-pub const VIEW: &str = "view";
 
 pub fn slice_path(uid: u32) -> PathBuf {
     Path::new(SLICES).join(format!("user-{uid}.slice.d/95-ctx-fence.conf"))
@@ -50,13 +49,9 @@ pub enum Step {
     Grant { path: PathBuf, who: Who, access: Option<Access> },
     /// Root's file with this content (checked first if it's sudoers), or removed.
     File { path: PathBuf, content: Option<String>, mode: u32 },
-    /// Let `who` read `owner`'s ctx tabs and recordings: the folder (made as `owner` if
-    /// missing), with passing through the folders above it in the home.
-    Observe { owner: u32, home: PathBuf, who: Who },
-    /// Exactly who may connect to `owner`'s ctx server: `drive` for everything, `view` for
-    /// looking. Entries on the two folders its sockets are made in (made as `owner` if missing),
-    /// with passing through the folders above.
-    Connect { owner: u32, home: PathBuf, drive: Vec<Who>, view: Vec<Who> },
+    /// Exactly who may connect to `owner`'s ctx server: entries on the folder its `drive` socket is
+    /// made in (made as `owner` if missing), with passing through the folders above.
+    Connect { owner: u32, home: PathBuf, drive: Vec<Who> },
     /// Something `apply` won't fix; the run fails.
     Problem(String),
     /// Something not in the desired state; reported, never removed.
@@ -114,9 +109,8 @@ impl fmt::Display for Step {
                 Some(_) => write!(f, "write {}", path.display()),
                 None => write!(f, "remove {}", path.display()),
             },
-            Step::Observe { home, who, .. } => write!(f, "let {who:?} read {}", home.join(CTX_DATA).display()),
-            Step::Connect { home, drive, view, .. } => {
-                write!(f, "let {drive:?} drive and {view:?} view the ctx server of {}", home.display())
+            Step::Connect { home, drive, .. } => {
+                write!(f, "let {drive:?} use the ctx server of {}", home.display())
             }
             Step::Problem(m) => write!(f, "problem: {m}"),
             Step::Drift(m) => write!(f, "drift: {m}"),
@@ -198,11 +192,7 @@ pub fn space_folders(d: &Desired, os: &dyn Observe) -> Vec<Folder> {
 fn folders_of(d: &Desired, s: &Space, merger: u32) -> Vec<Folder> {
     let n = s.name.as_str();
     let (sg, sw) = (space_group(n), space_write_group(n));
-    let mut all = vec![sg.clone(), sw.clone()];
-    for p in s.projects.keys() {
-        all.push(project_group(n, p));
-        all.push(project_write_group(n, p));
-    }
+    let all = s.groups();
     // Everything of this space that isn't the owner or an entry gets no entry.
     let make = |path: PathBuf, uid: u32, group: String, mode: u32, entries: Vec<(String, Reach)>, deep: bool| {
         let remove = all.iter().filter(|g| **g != group && !entries.iter().any(|(e, _)| e == *g)).cloned().collect();
@@ -377,57 +367,43 @@ fn access_of(g: GrantAccess) -> Access {
     }
 }
 
-/// The supplementary groups `a` should have. Its namespaces give it every space and project in
-/// them, to write.
-pub fn wanted_groups(a: &Account, spaces: &BTreeMap<String, Space>) -> BTreeSet<String> {
+/// The supplementary groups `a` should have.
+pub fn wanted_groups(a: &Account, d: &Desired) -> BTreeSet<String> {
     let mut g: BTreeSet<String> = a.groups.iter().cloned().collect();
-    if a.state == State::Active {
-        for s in spaces.values() {
-            if let Some(acc) = a.space_access(&s.name) {
-                g.insert(space_group(&s.name));
-                if acc == GrantAccess::Write {
-                    g.insert(space_write_group(&s.name));
-                }
-            }
-            for p in s.projects.keys() {
-                let acc = if a.manages_name(&s.name) {
-                    Some(GrantAccess::Write)
-                } else {
-                    a.projects.get(&format!("{}/{p}", s.name)).copied()
-                };
-                if let Some(acc) = acc {
-                    g.insert(project_group(&s.name, p));
-                    if acc == GrantAccess::Write {
-                        g.insert(project_write_group(&s.name, p));
-                    }
-                }
-            }
+    for (s, acc) in &a.spaces {
+        g.insert(space_group(s));
+        if *acc == GrantAccess::Write {
+            g.insert(space_write_group(s));
+        }
+    }
+    for (p, acc) in &a.projects {
+        let (s, p) = crate::config::split_project(p).unwrap_or_default();
+        g.insert(project_group(s, p));
+        if *acc == GrantAccess::Write {
+            g.insert(project_write_group(s, p));
         }
     }
     match a.kind {
-        Kind::Agent => {
-            g.insert(AGENTS_GROUP.into());
-        }
-        Kind::Human => {
-            g.insert(HUMANS_GROUP.into());
-        }
-        Kind::Service => {}
+        Kind::Agent => g.insert(AGENTS_GROUP.into()),
+        Kind::Human => g.insert(HUMANS_GROUP.into()),
+        Kind::Service => false,
+    };
+    if a.kind != Kind::Service {
+        g.extend(d.machine.common_groups.iter().cloned());
+    }
+    if a.name == d.machine.owner {
+        g.insert(HIRE.into());
     }
     g
 }
 
-/// Whether the space `space` is in the namespace `ns`.
-pub fn in_namespace(name: &str, ns: &str) -> bool {
-    name == ns || name.strip_prefix(ns).is_some_and(|r| r.starts_with('-'))
-}
-
-/// The plan. `only`: just these accounts (and the shared things they need). `previous`: the
-/// grants each account had at the last applied commit, so removed ones are taken off.
+/// The plan. `only`: just these accounts (and the shared things they need). `previous`: each
+/// account as it was at the last applied commit, so what was taken from it is taken off.
 pub fn plan(
     d: &Desired,
     os: &dyn Observe,
     only: Option<&[String]>,
-    previous: &dyn Fn(&str) -> Vec<(PathBuf, GrantAccess)>,
+    previous: &dyn Fn(&str) -> Option<Account>,
 ) -> Vec<Step> {
     let mut steps = Vec::new();
     let mac = os.mac();
@@ -472,18 +448,12 @@ pub fn plan(
         false
     };
 
-    // Shared groups first: ctx-agents, ctx-humans, and every space's and project's.
-    let mut shared: BTreeSet<String> = BTreeSet::new();
+    // Shared groups first: ctx-agents, ctx-humans, hire, everybody's, and every space's.
+    let mut shared: BTreeSet<String> = d.spaces.values().flat_map(Space::groups).collect();
+    shared.insert(HIRE.into());
     for a in accounts.iter().filter(|a| a.state == State::Active) {
-        shared.extend(wanted_groups(a, &d.spaces).into_iter().filter(|g| g == AGENTS_GROUP || g == HUMANS_GROUP));
-    }
-    for s in d.spaces.values() {
-        shared.insert(space_group(&s.name));
-        shared.insert(space_write_group(&s.name));
-        for p in s.projects.keys() {
-            shared.insert(project_group(&s.name, p));
-            shared.insert(project_write_group(&s.name, p));
-        }
+        let everybodys = |g: &String| g == AGENTS_GROUP || g == HUMANS_GROUP || d.machine.common_groups.contains(g);
+        shared.extend(wanted_groups(a, d).into_iter().filter(everybodys));
     }
     for g in &shared {
         if os.group(g).is_none() {
@@ -495,10 +465,10 @@ pub fn plan(
         }
     }
     for a in accounts.iter().filter(|a| a.state == State::Active) {
-        for g in &a.groups {
+        for g in a.groups.iter().filter(|g| !shared.contains(*g)) {
             if os.group(g).is_none() {
                 steps.push(Step::Problem(format!(
-                    "{}: the group {g} doesn't exist (apply makes only spaces' and projects' groups)",
+                    "{}: the group {g} doesn't exist (a broker's package makes its own)",
                     a.name
                 )));
             }
@@ -537,11 +507,10 @@ pub fn plan(
         }
     }
 
-    // On a Mac only the groups ctx-fence keeps are touched: macOS puts every account in
-    // groups of its own (everyone, localaccounts…).
+    // The groups ctx-fence gives and takes. A person's others predate it, and macOS puts every
+    // account in groups of its own (everyone, localaccounts…): those are left alone.
     let mut managed: BTreeSet<String> = shared.clone();
     managed.extend([AGENTS_GROUP.to_string(), HUMANS_GROUP.to_string()]);
-    managed.extend(d.machine.delegable_groups.iter().cloned());
     managed.extend(d.accounts.values().flat_map(|a| a.groups.iter().cloned()));
     let shared = Shared { quotas, scratch_root_made, managed };
     for a in &accounts {
@@ -553,7 +522,7 @@ pub fn plan(
     {
         steps.push(run("flush macOS's directory cache", &["dscacheutil", "-flushcache"]));
     }
-    observers(d, os, only, &mut steps);
+    connections(d, os, only, &mut steps);
     if only.is_none() {
         drift(d, os, &mut steps);
     }
@@ -578,7 +547,7 @@ fn unmounted_mount_over(os: &dyn Observe, path: &Path) -> Option<PathBuf> {
 struct Shared {
     quotas: Vec<(PathBuf, Option<BTreeMap<u32, u64>>)>,
     scratch_root_made: bool,
-    /// The groups ctx-fence keeps (on a Mac it touches no others).
+    /// The groups ctx-fence keeps.
     managed: BTreeSet<String>,
 }
 
@@ -586,7 +555,7 @@ fn account_steps(
     d: &Desired,
     os: &dyn Observe,
     a: &Account,
-    previous: &dyn Fn(&str) -> Vec<(PathBuf, GrantAccess)>,
+    previous: &dyn Fn(&str) -> Option<Account>,
     shared: &Shared,
     steps: &mut Vec<Step>,
 ) {
@@ -713,25 +682,29 @@ fn account_steps(
             }
         }
     }
-    let want = wanted_groups(a, &d.spaces);
+    let want = wanted_groups(a, d);
     let have = if user.is_some() { os.groups_of(name) } else { BTreeSet::new() };
+    let before = previous(name);
+    let given = |g: &String| managed.contains(g) || before.as_ref().is_some_and(|b| b.groups.contains(g));
+    let taken = || have.iter().filter(|g| !want.contains(*g) && given(g));
     if mac {
         for g in want.difference(&have) {
             steps.push(run(format!("add {name} to {g}"), &["dseditgroup", "-o", "edit", "-a", name, "-t", "user", g]));
         }
-        if a.kind != Kind::Human {
-            for g in have.iter().filter(|g| managed.contains(*g) && !want.contains(*g)) {
-                steps.push(run(
-                    format!("take {name} out of {g}"),
-                    &["dseditgroup", "-o", "edit", "-d", name, "-t", "user", g],
-                ));
-            }
+        for g in taken() {
+            steps.push(run(
+                format!("take {name} out of {g}"),
+                &["dseditgroup", "-o", "edit", "-d", name, "-t", "user", g],
+            ));
         }
     } else if a.kind == Kind::Human {
-        // A person's other groups (sudo, adm…) predate ctx-fence: only add.
+        // A person's other groups (sudo, adm…) predate ctx-fence: only its own are taken away.
         let missing: Vec<String> = want.difference(&have).cloned().collect();
         if !missing.is_empty() {
             steps.push(run(format!("add {name} to groups"), &["usermod", "-a", "-G", &missing.join(","), name]));
+        }
+        for g in taken() {
+            steps.push(run(format!("take {name} out of {g}"), &["gpasswd", "-d", name, g]));
         }
     } else if want != have {
         steps.push(run(
@@ -765,7 +738,7 @@ fn account_steps(
     match os.stat(&home) {
         None => steps.push(Step::Mkdir { path: home.clone(), uid: a.uid, gid: a.uid, mode: 0o700, skel: true }),
         Some(st) if st.link || !st.dir => steps.push(Step::Problem(format!("{} isn't a folder", home.display()))),
-        // On Linux an entry that lets an account pass (its observer's, say) shows as 0710: the
+        // On Linux an entry that lets an account pass (the owner's, to its tabs) shows as 0710: the
         // group bits are then the list's mask, and a chmod would take the entry away again.
         Some(st)
             if managed_home && (st.uid != a.uid || st.gid != a.uid || !matches!(st.mode & 0o7777, 0o700 | 0o710)) =>
@@ -812,9 +785,9 @@ fn account_steps(
             steps.push(Step::Grant { path: g.path.clone(), who, access: Some(want) });
         }
     }
-    for (path, _) in previous(name) {
-        if !a.grants.iter().any(|g| g.path == path) && os.grant_of(&path, who).is_some() {
-            steps.push(Step::Grant { path, who, access: None });
+    for g in before.iter().flat_map(|b| &b.grants) {
+        if !a.grants.iter().any(|n| n.path == g.path) && os.grant_of(&g.path, who).is_some() {
+            steps.push(Step::Grant { path: g.path.clone(), who, access: None });
         }
     }
 
@@ -878,53 +851,30 @@ fn uid_and_home(d: &Desired, os: &dyn Observe, a: &Account) -> Option<(u32, Path
     }
 }
 
-/// Who reaches an account's ctx tabs. Its observers read its ctx folder and connect to its
-/// server's `view` socket. Its `drive` socket is for the machine's owner alone: no agent acts in
-/// another's tabs. Nobody else is named on that folder (it is ctx-fence's alone, as a space's
-/// folders are).
-fn observers(d: &Desired, os: &dyn Observe, only: Option<&[String]>, steps: &mut Vec<Step>) {
-    let active: Vec<&Account> = d.accounts.values().filter(|a| a.state == State::Active).collect();
-    let who = |a: &Account| uid_and_home(d, os, a).map(|(uid, _)| Who::User(uid));
-    for b in &active {
+/// Who uses an account's ctx tabs: the machine's owner, through its server's `drive` socket, and
+/// nobody else. Anyone else named on its ctx folder is taken off it (the list there is
+/// ctx-fence's alone, as a space's folders' are).
+fn connections(d: &Desired, os: &dyn Observe, only: Option<&[String]>, steps: &mut Vec<Step>) {
+    let touched = |n: &str| only.is_none_or(|o| o.iter().any(|x| x == n));
+    for b in d.accounts.values().filter(|a| a.state == State::Active && touched(&a.name)) {
         let Some((uid, home)) = uid_and_home(d, os, b) else { continue };
-        let others = || active.iter().filter(|a| a.name != b.name);
-        let granted = |a: &Account| a.grants.iter().any(|g| home.starts_with(&g.path));
-        let person = b.kind == Kind::Human;
-        let readers: Vec<&&Account> = others().filter(|a| a.observes_name(&b.name)).collect();
-        let viewers: Vec<&&Account> =
-            others().filter(|a| a.name != d.machine.owner).filter(|a| a.observes_name(&b.name) || granted(a)).collect();
-        let touched = |n: &str| only.is_none_or(|o| o.iter().any(|x| x == n));
-        if !touched(&b.name) && !readers.iter().chain(&viewers).any(|a| touched(&a.name)) {
-            continue;
-        }
         let data = home.join(CTX_DATA);
-        let readers: Vec<Who> = readers.iter().filter_map(|a| who(a)).collect();
-        for w in &readers {
-            if os.grant_of(&data, *w) != Some(Access::Read) {
-                steps.push(Step::Observe { owner: uid, home: home.clone(), who: *w });
-            }
-        }
         let mut drive: Vec<Who> = Vec::new();
-        if !person {
+        if b.kind != Kind::Human {
             drive.extend(os.user(&d.machine.owner).map(|u| Who::User(u.uid)));
         }
-        let view: Vec<Who> = viewers.iter().filter_map(|a| who(a)).collect();
         if os.stat(&data).is_some() {
-            for w in os.named(&data) {
-                if !readers.contains(&w) && !drive.contains(&w) && !view.contains(&w) {
-                    steps.push(Step::Grant { path: data.clone(), who: w, access: None });
-                }
+            for w in os.named(&data).into_iter().filter(|w| !drive.contains(w)) {
+                steps.push(Step::Grant { path: data.clone(), who: w, access: None });
             }
         }
-        let same = |folder: &str, want: &[Who]| {
-            let have = os.connectors(&data.join(folder));
-            have.len() == want.len() && want.iter().all(|w| have.contains(w))
-        };
-        let passes = drive.iter().chain(&view).all(|w| {
+        let have = os.connectors(&data.join(DRIVE));
+        let same = have.len() == drive.len() && drive.iter().all(|w| have.contains(w));
+        let passes = drive.iter().all(|w| {
             ways_in(&home).iter().all(|p| os.passes(p, *w) || os.grant_of(p, *w).is_some_and(|a| a != Access::Nothing))
         });
-        if !same(DRIVE, &drive) || !same(VIEW, &view) || !passes {
-            steps.push(Step::Connect { owner: uid, home: home.clone(), drive, view });
+        if !same || !passes {
+            steps.push(Step::Connect { owner: uid, home: home.clone(), drive });
         }
     }
 }
@@ -973,18 +923,7 @@ fn drift(d: &Desired, os: &dyn Observe, steps: &mut Vec<Step>) {
             }
         }
     }
-    let known: BTreeSet<String> = d
-        .spaces
-        .values()
-        .flat_map(|s| {
-            let mut v = vec![space_group(&s.name), space_write_group(&s.name)];
-            for p in s.projects.keys() {
-                v.push(project_group(&s.name, p));
-                v.push(project_write_group(&s.name, p));
-            }
-            v
-        })
-        .collect();
+    let known: BTreeSet<String> = d.spaces.values().flat_map(Space::groups).collect();
     for g in os.group_names() {
         if (g.starts_with("s-") || g.starts_with("p-")) && !known.contains(&g) && !d.accounts.contains_key(&g) {
             steps.push(Step::Drift(format!("the group {g} belongs to no space or project in spaces.d")));
@@ -1015,7 +954,6 @@ mod tests {
 owner = "chuck"
 uid_range = [20000, 59999]
 scratch_root = "/mnt/fast/agents"
-delegable_groups = ["gpu"]
 [defaults.limits]
 memory = "8G"
 tasks = 1024
@@ -1075,6 +1013,8 @@ spaces = {{ nng = "write" }}
             group("s-nng-w", 992, &["nng-alpha"]),
             group("p-nng-model", 993, &[]),
             group("p-nng-model-w", 994, &[]),
+            group("p-nng-model-m", 995, &[]),
+            group("hire", 996, &[]),
         ]);
         f.files.insert("/home/nng-alpha".into(), dir(20017, 20017, 0o700));
         f.files.insert("/mnt/fast/agents".into(), dir(0, 0, 0o755));
@@ -1122,8 +1062,8 @@ spaces = {{ nng = "write" }}
         }
     }
 
-    fn none(_: &str) -> Vec<(PathBuf, GrantAccess)> {
-        Vec::new()
+    fn none(_: &str) -> Option<Account> {
+        None
     }
 
     #[test]
@@ -1153,12 +1093,44 @@ spaces = {{ nng = "write" }}
             group("chuck", 1001, &[]),
             group("users", 100, &["chuck"]),
             group("ctx-humans", 985, &["chuck"]),
+            group("hire", 996, &["chuck"]),
+            group("sudo", 27, &["chuck"]),
         ]);
         f.files.insert("/home/chuck.guest".into(), dir(1000, 100, 0o750));
         f.groups.extend([group("root", 0, &[])]);
         f.files.insert("/srv/spaces".into(), dir(0, 0, 0o711));
         let steps = plan(&d, &f, None, &none);
         assert!(steps.is_empty(), "{steps:#?}");
+        // A group the record gave and gives no more is taken away; sudo isn't its business.
+        f.groups.extend([group("mail", 8, &["chuck"])]);
+        let mut before = d.accounts["chuck"].clone();
+        before.groups = vec!["mail".into()];
+        assert_eq!(
+            plan(&d, &f, None, &|_| Some(before.clone())),
+            vec![run("take chuck out of mail", &["gpasswd", "-d", "chuck", "mail"])]
+        );
+        // The machine's owner is always in `hire`.
+        f.groups.extend([group("hire", 996, &[]), group("mail", 8, &[])]);
+        assert_eq!(
+            plan(&d, &f, None, &none),
+            vec![run("add chuck to groups", &["usermod", "-a", "-G", "hire", "chuck"])]
+        );
+    }
+
+    #[test]
+    fn everybodys_groups_are_made_and_joined() {
+        let mut d = desired(&[
+            ("nng-alpha", alpha("")),
+            ("bridge", "name = \"bridge\"\nkind = \"service\"\nuid = 20002\n".into()),
+        ]);
+        d.machine.common_groups = vec!["ctx-tickets".into()];
+        let text: Vec<String> = plan(&d, &applied(&d), None, &none).iter().map(|s| s.to_string()).collect();
+        assert!(text.iter().any(|t| t.contains("groupadd --system ctx-tickets")), "{text:#?}");
+        assert!(
+            text.iter().any(|t| t.contains("usermod -G ctx-agents,ctx-tickets,gpu,s-nng,s-nng-w nng-alpha")),
+            "{text:#?}"
+        );
+        assert!(!text.iter().any(|t| t.contains("usermod") && t.ends_with(" bridge")), "{text:#?}");
     }
 
     #[test]
@@ -1282,9 +1254,9 @@ spaces = {{ nng = "write" }}
         f.mac = true;
         f.users.get_mut("nng-alpha").unwrap().gid = 20;
         f.groups.extend([group("everyone", 12, &["nng-alpha"]), group("s-old", 900, &["nng-alpha"])]);
-        let mut d2 = d.clone();
-        d2.machine.delegable_groups.push("s-old".into());
-        let text: Vec<String> = plan(&d2, &f, None, &none).iter().map(|s| s.to_string()).collect();
+        let mut before = d.accounts["nng-alpha"].clone();
+        before.groups.push("s-old".into());
+        let text: Vec<String> = plan(&d, &f, None, &|_| Some(before.clone())).iter().map(|s| s.to_string()).collect();
         assert!(text.iter().any(|t| t.contains("dscl . -create /Users/nng-alpha PrimaryGroupID 20017")), "{text:#?}");
         assert!(text.iter().any(|t| t.contains("-d nng-alpha -t user s-old")), "{text:#?}");
         assert!(!text.iter().any(|t| t.contains("everyone")), "{text:#?}");
@@ -1301,7 +1273,7 @@ spaces = {{ nng = "write" }}
 
         // Locks disable the account.
         f.files.insert(lock_path("nng-alpha"), file("reason"));
-        let text: Vec<String> = plan(&d2, &f, None, &none).iter().map(|s| s.to_string()).collect();
+        let text: Vec<String> = plan(&d, &f, None, &none).iter().map(|s| s.to_string()).collect();
         assert!(text.iter().any(|t| t.contains("-append /Users/nng-alpha AuthenticationAuthority ;DisabledUser;")));
     }
 
@@ -1327,8 +1299,10 @@ spaces = {{ nng = "write" }}
         let mut f = applied(&d);
         f.grants.retain(|g| g.0 != Path::new("/data"));
         f.grants.push(("/old".into(), Who::User(20017), Access::Read));
-        let prev =
-            |_: &str| vec![(PathBuf::from("/old"), GrantAccess::Read), (PathBuf::from("/data"), GrantAccess::Read)];
+        let mut before = d.accounts["nng-alpha"].clone();
+        before.grants =
+            ["/old", "/data"].map(|p| crate::config::Grant { path: p.into(), access: GrantAccess::Read }).to_vec();
+        let prev = |_: &str| Some(before.clone());
         let steps = plan(&d, &f, None, &prev);
         assert!(steps.contains(&Step::Grant {
             path: "/data".into(),
@@ -1368,18 +1342,11 @@ spaces = {{ nng = "write" }}
     }
 
     #[test]
-    fn pms_get_every_space_and_project_of_their_namespace() {
-        let pm = r#"name = "nng-pm"
-kind = "agent"
-uid = 20001
-manages = ["nng"]
-"#;
-        let d = desired(&[("nng-alpha", alpha("")), ("nng-pm", pm.into())]);
-        let g = wanted_groups(&d.accounts["nng-pm"], &d.spaces);
-        for want in ["s-nng", "s-nng-w", "p-nng-model", "p-nng-model-w", "ctx-agents"] {
-            assert!(g.contains(want), "{want} in {g:?}");
-        }
-        assert!(in_namespace("nng-x", "nng") && in_namespace("nng", "nng") && !in_namespace("nngx", "nng"));
+    fn spaces_and_projects_are_shorthand_for_groups() {
+        let pm = "name = \"nng-pm\"\nkind = \"agent\"\nuid = 20001\ngroups = [\"hire\", \"p-nng-model-m\"]\nspaces = { nng = \"read\" }\nprojects = { \"nng/model\" = \"write\" }\n";
+        let d = desired(&[("nng-pm", pm.into())]);
+        let want = ["ctx-agents", "hire", "p-nng-model", "p-nng-model-m", "p-nng-model-w", "s-nng"];
+        assert_eq!(wanted_groups(&d.accounts["nng-pm"], &d), want.map(String::from).into());
     }
 
     #[test]
@@ -1531,64 +1498,33 @@ manages = ["nng"]
     }
 
     #[test]
-    fn observers_read_the_ctx_folder_and_nobody_else_is_named_there() {
-        let pm = "name = \"nng-pm\"\nkind = \"agent\"\nuid = 20001\nobserves = [\"nng/*\"]\n";
-        let d = desired(&[("nng-alpha", alpha("")), ("nng-pm", pm.into())]);
+    fn only_the_owner_is_named_on_an_agents_ctx_folder() {
+        let d = desired(&[("nng-alpha", alpha(""))]);
         let mut f = applied(&d);
-        f.users.insert(
-            "nng-pm".into(),
-            User {
-                name: "nng-pm".into(),
-                uid: 20001,
-                gid: 20001,
-                gecos: String::new(),
-                home: "/home/nng-pm".into(),
-                shell: "/bin/bash".into(),
-            },
-        );
-        let person = &d.machine.owner;
-        f.users.entry(person.clone()).or_insert_with(|| User {
-            name: person.clone(),
+        let owner = User {
+            name: "chuck".into(),
             uid: 1000,
             gid: 1000,
             gecos: String::new(),
-            home: format!("/home/{person}").into(),
+            home: "/home/chuck".into(),
             shell: "/bin/bash".into(),
-        });
-        let data = PathBuf::from("/home/nng-alpha").join(CTX_DATA);
-        let steps = plan(&d, &f, Some(&["nng-alpha".into()]), &none);
-        assert!(
-            steps.contains(&Step::Observe { owner: 20017, home: "/home/nng-alpha".into(), who: Who::User(20001) }),
-            "{steps:#?}"
-        );
-        // Given already: nothing. Someone else named there: taken off.
-        f.files.insert(data.clone(), dir(20017, 20017, 0o700));
-        f.grants.push((data.clone(), Who::User(20001), Access::Read));
-        f.grants.push((data.clone(), Who::User(20099), Access::Read));
-        let steps = plan(&d, &f, Some(&["nng-alpha".into()]), &none);
-        // It may look at the tabs, and the machine's owner may do anything with them.
-        let owner = f.users[&d.machine.owner].uid;
-        let off = Step::Grant { path: data.clone(), who: Who::User(20099), access: None };
-        let connect = Step::Connect {
-            owner: 20017,
-            home: "/home/nng-alpha".into(),
-            drive: vec![Who::User(owner)],
-            view: vec![Who::User(20001)],
         };
-        assert_eq!(steps, vec![off, connect], "{steps:#?}");
+        f.users.insert("chuck".into(), owner);
+        let (home, data) = (PathBuf::from("/home/nng-alpha"), Path::new("/home/nng-alpha").join(CTX_DATA));
+        let steps = |f: &Fake| plan(&d, f, Some(&["nng-alpha".into()]), &none);
+        let connect = Step::Connect { owner: 20017, home: home.clone(), drive: vec![Who::User(1000)] };
+        assert_eq!(steps(&f), vec![connect.clone()]);
+        // Someone else named there (an observer, before 2026-12-28): taken off.
+        f.files.insert(data.clone(), dir(20017, 20017, 0o700));
+        f.grants.push((data.clone(), Who::User(20099), Access::Read));
+        let off = Step::Grant { path: data.clone(), who: Who::User(20099), access: None };
+        assert_eq!(steps(&f), vec![off, connect.clone()]);
         // In place already: nothing to do. Someone else let in by hand: put right.
         f.grants.pop();
-        f.connectors.push((data.join(DRIVE), Who::User(owner)));
-        f.connectors.push((data.join(VIEW), Who::User(20001)));
-        for p in ways_in(Path::new("/home/nng-alpha")) {
-            f.passes.push((p.clone(), Who::User(owner)));
-            f.passes.push((p, Who::User(20001)));
-        }
-        assert_eq!(plan(&d, &f, Some(&["nng-alpha".into()]), &none), vec![]);
+        f.connectors.push((data.join(DRIVE), Who::User(1000)));
+        f.passes.extend(ways_in(&home).into_iter().map(|p| (p, Who::User(1000))));
+        assert_eq!(steps(&f), vec![]);
         f.connectors.push((data.join(DRIVE), Who::User(20099)));
-        let steps = plan(&d, &f, Some(&["nng-alpha".into()]), &none);
-        assert!(matches!(&steps[..], [Step::Connect { .. }]), "{steps:#?}");
-        // An account outside the namespace isn't observed.
-        assert!(!d.accounts["nng-pm"].observes_name("other-a"));
+        assert_eq!(steps(&f), vec![connect]);
     }
 }

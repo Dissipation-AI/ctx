@@ -1,11 +1,11 @@
 //! Making, removing and changing accounts and spaces: change the record, commit, apply, run the
-//! hooks. Called by you (sudo, or a machine's root tools) and by PMs (through the helper,
-//! attenuated to their namespaces).
+//! hooks. Called by you (sudo, or a machine's root tools) and, through the helper, by accounts in
+//! the group `hire`, which give only the groups they are in themselves.
 
 use crate::apply::{self, Options};
 use crate::caller::{self, Authority};
 use crate::config::{self, Account, Desired, Grant, GrantAccess, Kind, Limits, State};
-use crate::plan::{self, in_namespace};
+use crate::plan;
 use crate::sys::{self, Fail, Machine, Observe, Res, Who};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ pub struct MakeArgs {
     pub like: Option<String>,
     pub full_name: String,
     pub kind: Option<Kind>,
+    /// What it reaches, the groups it joins and its limits, over what `like` gives.
+    pub changes: Vec<Change>,
 }
 
 /// The lowest uid in range that no file and no account has.
@@ -50,186 +52,83 @@ pub fn may_access(who: &sys::User, path: &Path, write: bool) -> bool {
     }
 }
 
-/// Whether `who` may read (or write) `path` and everything in it, as the OS decides: a child
-/// that becomes `who` walks the tree without following links. A grant is applied to the whole
-/// tree, so a PM may grant only what it can reach all of. `Err` names the first path it can't.
-pub fn may_access_tree(who: &sys::User, path: &Path, write: bool) -> Result<(), String> {
-    use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    let n = std::ffi::CString::new(who.name.clone()).map_err(|e| e.to_string())?;
-    let mut fds = [0; 2];
-    // SAFETY: a pipe for the child's answer.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    // SAFETY: fork in a single-threaded process; the child walks, writes one answer, exits.
-    let pid = unsafe { libc::fork() };
-    if pid == 0 {
-        unsafe { libc::close(fds[0]) };
-        let mut out = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-        let became = unsafe {
-            libc::initgroups(n.as_ptr(), who.gid as _) == 0 && libc::setgid(who.gid) == 0 && libc::setuid(who.uid) == 0
-        };
-        let first_denied = if !became {
-            Some(path.to_path_buf())
-        } else {
-            let mode = if write { libc::R_OK | libc::W_OK } else { libc::R_OK };
-            let ok = |p: &Path, dir: bool| {
-                let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return false };
-                let m = if dir { mode | libc::X_OK } else { mode };
-                // SAFETY: a NUL-terminated path.
-                unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), m, libc::AT_SYMLINK_NOFOLLOW) == 0 }
-            };
-            let mut stack = vec![path.to_path_buf()];
-            let mut bad = None;
-            while let Some(p) = stack.pop() {
-                let Ok(md) = std::fs::symlink_metadata(&p) else {
-                    bad = Some(p);
-                    break;
-                };
-                if md.file_type().is_symlink() {
-                    continue; // a link's target isn't granted
-                }
-                if !ok(&p, md.is_dir()) {
-                    bad = Some(p);
-                    break;
-                }
-                if md.is_dir() {
-                    match std::fs::read_dir(&p) {
-                        Ok(rd) => {
-                            for e in rd {
-                                match e {
-                                    Ok(e) => stack.push(e.path()),
-                                    Err(_) => {
-                                        bad = Some(p.clone());
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            bad = Some(p);
-                            break;
-                        }
-                    }
-                    if bad.is_some() {
-                        break;
-                    }
-                }
-            }
-            bad
-        };
-        let _ = out.write_all(first_denied.map(|p| p.as_os_str().as_bytes().to_vec()).unwrap_or_default().as_slice());
-        let _ = out.write_all(b"\0");
-        unsafe { libc::_exit(0) };
-    }
-    unsafe { libc::close(fds[1]) };
-    let mut answer = Vec::new();
-    let _ = unsafe { std::fs::File::from_raw_fd(fds[0]) }.read_to_end(&mut answer);
-    let mut status = 0;
-    // SAFETY: waiting for our own child.
-    let waited = pid > 0 && unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
-    if !waited || !libc::WIFEXITED(status) || answer.last() != Some(&0) {
-        return Err(format!("couldn't check {} as {}", path.display(), who.name));
-    }
-    answer.pop();
-    if answer.is_empty() { Ok(()) } else { Err(String::from_utf8_lossy(&answer).into_owned()) }
+/// A hirer's word on limits: what it named is at most its own (`own`; unset: unlimited), and what
+/// it didn't name is the machine's default or its own, whichever is less.
+fn limits_for_hire(named: &Limits, defaults: &Limits, own: &Limits) -> Result<Limits, String> {
+    let size = |s: &String| config::bytes(s).unwrap_or(u64::MAX);
+    let pick_size = |what: &str, n: &Option<String>, d: &Option<String>, o: &Option<String>| match (n, o) {
+        (Some(n), Some(o)) if size(n) > size(o) => Err(format!("{what} {n} is more than its own {o}")),
+        (Some(n), _) => Ok(Some(n.clone())),
+        (None, Some(o)) if d.as_ref().is_none_or(|d| size(d) > size(o)) => Ok(Some(o.clone())),
+        (None, _) => Ok(None),
+    };
+    let pick = |what: &str, n: Option<u32>, d: Option<u32>, o: Option<u32>| match (n, o) {
+        (Some(n), Some(o)) if n > o => Err(format!("{what} {n} is more than its own {o}")),
+        (Some(n), _) => Ok(Some(n)),
+        (None, Some(o)) if d.is_none_or(|d| d > o) => Ok(Some(o)),
+        (None, _) => Ok(None),
+    };
+    Ok(Limits {
+        memory: pick_size("memory", &named.memory, &defaults.memory, &own.memory)?,
+        memory_high: pick_size("memory_high", &named.memory_high, &defaults.memory_high, &own.memory_high)?,
+        swap: pick_size("swap", &named.swap, &defaults.swap, &own.swap)?,
+        disk: pick_size("disk", &named.disk, &defaults.disk, &own.disk)?,
+        cpu_weight: pick("cpu weight", named.cpu_weight, defaults.cpu_weight, own.cpu_weight)?,
+        tasks: pick("processes", named.tasks, defaults.tasks, own.tasks)?,
+    })
 }
 
-/// Every limit of `want` no larger than `own`'s (unset in `own` means unlimited).
-fn within(want: &Limits, own: &Limits) -> Result<(), String> {
-    let size = |s: &Option<String>| s.as_deref().and_then(config::bytes);
-    for (k, w, o) in [
-        ("memory", size(&want.memory), size(&own.memory)),
-        ("memory_high", size(&want.memory_high), size(&own.memory_high)),
-        ("swap", size(&want.swap), size(&own.swap)),
-        ("disk", size(&want.disk), size(&own.disk)),
-    ] {
-        if let Some(o) = o
-            && w.is_none_or(|w| w > o)
-        {
-            return Err(format!("{k} must be set and at most the PM's own"));
+/// May `by`, which is in the groups `holds` now, make the account `after`, or turn `before` into
+/// it? The first rule broken: it is in `hire`; it makes and changes agents only, never itself; every group given or taken away
+/// is one it is in, and never `hire`; paths are the owner's to give; limits, name and colour are
+/// changed only on an agent it hired.
+pub fn hirer_allows(
+    d: &Desired,
+    by: &Account,
+    holds: &BTreeSet<String>,
+    before: Option<&Account>,
+    after: &Account,
+) -> Result<(), String> {
+    let owner = &d.machine.owner;
+    if !holds.contains(config::HIRE) {
+        return Err(format!("{} isn't in the group {}", by.name, config::HIRE));
+    }
+    if after.name == by.name {
+        return Err(format!("{} can't change itself", by.name));
+    }
+    if after.kind != Kind::Agent {
+        return Err(format!("only {owner} makes and changes services and people"));
+    }
+    let was = before.map(|b| plan::wanted_groups(b, d)).unwrap_or_default();
+    let will = plan::wanted_groups(after, d);
+    // Every agent is in these: nobody gives them.
+    let everyones = |g: &str| g == plan::AGENTS_GROUP || d.machine.common_groups.iter().any(|c| c == g);
+    for g in will.symmetric_difference(&was).filter(|g| !everyones(g)) {
+        if g == config::HIRE {
+            return Err(format!("only {owner} gives or takes away the group {}", config::HIRE));
+        }
+        if !holds.contains(g) {
+            return Err(format!("{} isn't in the group {g} itself", by.name));
         }
     }
-    for (k, w, o) in [("cpu_weight", want.cpu_weight, own.cpu_weight), ("tasks", want.tasks, own.tasks)] {
-        if let Some(o) = o
-            && w.is_none_or(|w| w > o)
-        {
-            return Err(format!("{k} must be set and at most the PM's own"));
-        }
+    let paths = |a: &Account| a.grants.iter().map(|g| (g.path.clone(), g.access)).collect::<Vec<_>>();
+    if paths(after) != before.map(paths).unwrap_or_default() {
+        return Err(format!("only {owner} gives access to a path; use a space or project"));
     }
-    Ok(())
-}
-
-/// The PM rules for a new or changed account (SPEC "hire" step 3): it gets nothing the PM
-/// doesn't hold itself. The first rule broken.
-pub fn pm_allows(d: &Desired, pm: &Account, a: &Account, template: Option<&Account>) -> Result<(), String> {
-    let ns = &pm.manages;
-    if ns.is_empty() {
-        return Err(format!("{} isn't a PM (its file manages no namespace)", pm.name));
-    }
-    // An account's name is <namespace>-<something>; a space may be the namespace itself.
-    let named_inside = |n: &str| pm.is_executive() || ns.iter().any(|x| n != x && in_namespace(n, x));
-    if !named_inside(&a.name) {
-        return Err(format!("the name must start with one of {}'s namespaces ({}), then '-'", pm.name, ns.join(", ")));
-    }
-    if let Some(t) = template
-        && !named_inside(&t.name)
+    if let Some(b) = before
+        && (b.limits != after.limits || b.full_name != after.full_name || b.colour != after.colour)
+        && b.hired_by.as_ref() != Some(&by.name)
     {
-        return Err(format!("the template {} isn't in {}'s namespaces", t.name, pm.name));
-    }
-    for (s, acc) in &a.spaces {
-        if pm.space_access(s) < Some(*acc) {
-            return Err(format!("{} can't {} the space {s} itself", pm.name, acc.word()));
-        }
-    }
-    for (p, acc) in &a.projects {
-        let (s, pr) = config::split_project(p).ok_or_else(|| format!("\"{p}\" isn't <space>/<project>"))?;
-        if pm.project_access(&d.spaces, s, pr) < Some(*acc) {
-            return Err(format!("{} can't {} the project {p} itself", pm.name, acc.word()));
-        }
-    }
-    for g in &a.groups {
-        if !d.machine.delegable_groups.contains(g) {
-            return Err(format!("the group {g} isn't in machine.toml's delegable_groups"));
-        }
-        if !pm.groups.contains(g) {
-            return Err(format!("{} isn't in the group {g} itself", pm.name));
-        }
-    }
-    let pm_user = Machine.user(&pm.name).ok_or("the PM has no account")?;
-    for g in &a.grants {
-        if let Err(denied) = may_access_tree(&pm_user, &g.path, g.access == GrantAccess::Write) {
-            return Err(format!(
-                "{} can't {} {} itself (a grant covers everything in it)",
-                pm.name,
-                if g.access == GrantAccess::Write { "write" } else { "read" },
-                denied
-            ));
-        }
-    }
-    if !a.manages.is_empty() {
-        if !pm.is_executive() {
-            return Err(format!("only an executive (manages = [\"*\"]) gives namespaces, and {} isn't one", pm.name));
-        }
-        if a.manages.iter().any(|n| n == config::ALL) {
-            return Err("only you make an executive".into());
-        }
-    }
-    for o in a.observes.iter().chain(&a.maintains) {
-        let target = o.strip_suffix("/*").unwrap_or(o);
-        if !pm.manages_name(target) {
-            return Err(format!("{target} isn't in {}'s namespaces", pm.name));
-        }
-    }
-    let defaults = &d.machine.defaults.limits;
-    within(&a.limits.or(defaults), &pm.limits.or(defaults)).map_err(|e| format!("limits: {e}"))?;
-    // Services (software that runs as its own account) are the executive's to make.
-    if a.kind == Kind::Human || (a.kind == Kind::Service && !pm.is_executive()) {
-        return Err(format!("{} makes agents only{}", pm.name, if pm.is_executive() { " and services" } else { "" }));
+        return Err(format!("{} didn't hire {}", by.name, b.name));
     }
     Ok(())
+}
+
+/// The limits an account hired or changed by `by` gets.
+fn hired_limits(d: &Desired, by: &Account, named: &Limits) -> Result<Limits, String> {
+    let defaults = &d.machine.defaults.limits;
+    let own = if by.kind == Kind::Agent { by.limits.or(defaults) } else { by.limits.clone() };
+    limits_for_hire(named, defaults, &own)
 }
 
 fn write_account(a: &Account) -> Res<()> {
@@ -281,7 +180,7 @@ pub fn make(args: &MakeArgs, who: &Authority) -> Res<Account> {
     };
     let kind = args.kind.unwrap_or(Kind::Agent);
     let uid = free_uid(&d, &Machine).ok_or_else(|| Fail::failed("no free uid left in uid_range"))?;
-    let a = Account {
+    let mut a = Account {
         name: args.name.clone(),
         kind,
         uid,
@@ -291,15 +190,19 @@ pub fn make(args: &MakeArgs, who: &Authority) -> Res<Account> {
         groups: template.as_ref().map(|t| t.groups.clone()).unwrap_or_default(),
         spaces: template.as_ref().map(|t| t.spaces.clone()).unwrap_or_default(),
         projects: template.as_ref().map(|t| t.projects.clone()).unwrap_or_default(),
-        manages: Vec::new(),
-        maintains: Vec::new(),
-        observes: Vec::new(),
+        hired_by: None,
         limits: template.as_ref().map(|t| t.limits.clone()).unwrap_or_default(),
         grants: template.as_ref().map(|t| t.grants.clone()).unwrap_or_default(),
     };
-    if let Authority::Account(pm) = who {
-        pm_allows(&d, pm, &a, template.as_ref())
-            .map_err(|e| Fail::noperm(format!("{} may not make {}: {e}", pm.name, a.name)))?;
+    for c in &args.changes {
+        no_paths(&d, who, c)?;
+        edit(&mut a, c)?;
+    }
+    if let Authority::Account(by) = who {
+        let refused = |e: String| Fail::noperm(format!("{} may not make {}: {e}", by.name, a.name));
+        hirer_allows(&d, by, &Machine.groups_of(&by.name), None, &a).map_err(refused)?;
+        a.limits = hired_limits(&d, by, &a.limits).map_err(refused)?;
+        a.hired_by = Some(by.name.clone());
     }
     d.accounts.insert(a.name.clone(), a.clone());
     d.check().map_err(Fail::config)?;
@@ -317,7 +220,7 @@ pub fn make(args: &MakeArgs, who: &Authority) -> Res<Account> {
 /// name and uid stay taken.
 pub fn remove(name: &str) -> Res<i32> {
     let who = caller::authority()?;
-    who.may_manage(name)?;
+    who.may_stop(name)?;
     remove_as(name, &who)
 }
 
@@ -328,9 +231,6 @@ pub fn remove_as(name: &str, who: &Authority) -> Res<i32> {
     let mut a = d.accounts.get(name).cloned().ok_or_else(|| Fail::usage(format!("there's no {name}")))?;
     if a.state == State::Fired {
         return Err(Fail::failed(format!("{name} is removed already")));
-    }
-    if d.accounts.values().any(|o| o.state == State::Active && o.maintains.iter().any(|m| m == name)) {
-        return Err(Fail::failed(format!("{name} has a maintainer; take that away first")));
     }
     // Locked first; if something still runs, userdel would refuse it, so stop there.
     if Machine.user(name).is_some() {
@@ -364,6 +264,42 @@ pub fn remove_as(name: &str, who: &Authority) -> Res<i32> {
             move_tree(&from, &to).map_err(|e| Fail::failed(format!("archiving {}: {e}", from.display())))?;
         }
     }
+    delete_account(&d, &a)?;
+    a.state = State::Fired;
+    write_account(&a)?;
+    apply::commit(&[&rel(name)], &who.name(), &format!("remove {name}"))?;
+    sys::log(&format!("remove {name} by {}", who.name()));
+    println!("Removed {name}. Its files are in {}.", archive.display());
+    for n in notes {
+        println!("{n}");
+    }
+    Ok(0)
+}
+
+/// Undo a `make` whose home couldn't be filled: the account, its home and its file go, and the
+/// name is free again. Nothing of it was used yet.
+pub fn unmake(name: &str, who: &Authority) -> Res<()> {
+    let d = Desired::load(&config::etc()).map_err(Fail::config)?;
+    let a = d.accounts.get(name).cloned().ok_or_else(|| Fail::usage(format!("there's no {name}")))?;
+    let home = Machine.user(name).map(|u| u.home).unwrap_or_else(|| d.machine.home_root.join(name));
+    crate::lock::lock_as(name, "its template didn't unpack", who)?;
+    let _ = crate::hooks::run("remove", name);
+    let one_fs = if cfg!(target_os = "macos") { "-x" } else { "--one-file-system" };
+    for p in std::iter::once(home).chain(d.machine.scratch_root.as_ref().map(|s| s.join(name))) {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            sys::run(&["rm", "-rf", one_fs, "--", &p.display().to_string()])?;
+        }
+    }
+    delete_account(&d, &a)?;
+    std::fs::remove_file(config::etc().join(rel(name))).map_err(|e| Fail::failed(e.to_string()))?;
+    apply::commit(&[&rel(name)], &who.name(), &format!("undo make {name}"))?;
+    sys::log(&format!("undo make {name} by {}", who.name()));
+    Ok(())
+}
+
+/// Take the account itself off the machine: its quotas, user, group, limits and lock.
+fn delete_account(d: &Desired, a: &Account) -> Res<()> {
+    let name = a.name.as_str();
     // Its disk quotas go while the name still resolves.
     let mut mounts: Vec<PathBuf> = std::iter::once(&d.machine.home_root)
         .chain(d.machine.scratch_root.as_ref())
@@ -394,15 +330,7 @@ pub fn remove_as(name: &str, who: &Authority) -> Res<i32> {
         // Agents' slices stay loaded between logins (StopWhenUnneeded=no); a removed one goes now.
         let _ = sys::run(&["systemctl", "stop", &format!("user-{}.slice", a.uid)]);
     }
-    a.state = State::Fired;
-    write_account(&a)?;
-    apply::commit(&[&rel(name)], &who.name(), &format!("remove {name}"))?;
-    sys::log(&format!("remove {name} by {}", who.name()));
-    println!("Removed {name}. Its files are in {}.", archive.display());
-    for n in notes {
-        println!("{n}");
-    }
-    Ok(0)
+    Ok(())
 }
 
 /// `rename`, or for another file system `cp -a` then `rm` (root's tree, account stopped).
@@ -423,24 +351,9 @@ pub enum Change {
         target: String,
         access: Option<GrantAccess>,
     },
-    /// A supplementary group (one of machine.toml's delegable_groups for PMs).
+    /// A group: a broker's, `gpu`, `hire`, a project's merge group.
     Group {
         group: String,
-        on: bool,
-    },
-    /// A namespace it manages (only you give these).
-    Manages {
-        namespace: String,
-        on: bool,
-    },
-    /// A service account it maintains.
-    Maintains {
-        service: String,
-        on: bool,
-    },
-    /// An account (or `<namespace>/*`) it observes.
-    Observes {
-        target: String,
         on: bool,
     },
     Limits(Limits),
@@ -454,22 +367,24 @@ pub fn change(name: &str, c: &Change) -> Res<i32> {
     change_as(name, c, &who)
 }
 
-/// [`change`] under `who`'s authority (checked here).
-pub fn change_as(name: &str, c: &Change, who: &Authority) -> Res<i32> {
-    who.may_manage(name)?;
-    apply::require_clean()?;
-    let d = Desired::load(&config::etc()).map_err(Fail::config)?;
-    let mut a = d.accounts.get(name).cloned().ok_or_else(|| Fail::usage(format!("there's no {name}")))?;
-    if a.state != State::Active {
-        return Err(Fail::failed(format!("{name} is removed")));
-    }
-    let toggle = |list: &mut Vec<String>, v: &str, on: bool| {
-        list.retain(|x| x != v);
-        if on {
-            list.push(v.to_string());
+/// Paths are the owner's to give. Said before the path is looked at: an answer about it would tell
+/// a hirer what is there.
+fn no_paths(d: &Desired, who: &Authority, c: &Change) -> Res<()> {
+    match (who, c) {
+        (Authority::Account(by), Change::Reach { target, .. }) if target.starts_with('/') => {
+            Err(Fail::noperm(format!(
+                "{} may not do that: only {} gives access to a path; use a space or project",
+                by.name, d.machine.owner
+            )))
         }
-    };
-    let message = match c {
+        _ => Ok(()),
+    }
+}
+
+/// Make one change to `a`; what was done, for the record's history.
+fn edit(a: &mut Account, c: &Change) -> Res<String> {
+    let name = a.name.clone();
+    Ok(match c {
         Change::Reach { target, access } => {
             let word = access.map(GrantAccess::word).unwrap_or("nothing");
             if target.starts_with('/') {
@@ -502,21 +417,11 @@ pub fn change_as(name: &str, c: &Change, who: &Authority) -> Res<i32> {
             }
         }
         Change::Group { group, on } => {
-            toggle(&mut a.groups, group, *on);
+            a.groups.retain(|x| x != group);
+            if *on {
+                a.groups.push(group.clone());
+            }
             format!("{name} {} the group {group}", if *on { "joins" } else { "leaves" })
-        }
-        Change::Manages { namespace, on } => {
-            // An executive gives namespaces too; pm_allows below checks that.
-            toggle(&mut a.manages, namespace, *on);
-            format!("{name} {} {namespace}", if *on { "manages" } else { "no longer manages" })
-        }
-        Change::Maintains { service, on } => {
-            toggle(&mut a.maintains, service, *on);
-            format!("{name} {} {service}", if *on { "maintains" } else { "no longer maintains" })
-        }
-        Change::Observes { target, on } => {
-            toggle(&mut a.observes, target, *on);
-            format!("{name} {} {target}", if *on { "observes" } else { "no longer observes" })
         }
         Change::Limits(l) => {
             a.limits = l.clone();
@@ -530,41 +435,56 @@ pub fn change_as(name: &str, c: &Change, who: &Authority) -> Res<i32> {
             a.colour = col.clone();
             format!("colour of {name}")
         }
-    };
-    if let Authority::Account(pm) = &who {
-        pm_allows(&d, pm, &a, None)
-            .map_err(|e| Fail::noperm(format!("{} may not change {name} that way: {e}", pm.name)))?;
+    })
+}
+
+/// [`change`] under `who`'s authority (checked here).
+pub fn change_as(name: &str, c: &Change, who: &Authority) -> Res<i32> {
+    // Who may ask at all, before anything about a path or an account is said.
+    if let Authority::Account(by) = who
+        && !Machine.groups_of(&by.name).contains(config::HIRE)
+    {
+        return Err(Fail::noperm(format!("{} isn't in the group {}", by.name, config::HIRE)));
+    }
+    apply::require_clean()?;
+    let d = Desired::load(&config::etc()).map_err(Fail::config)?;
+    let before = d.accounts.get(name).cloned().ok_or_else(|| Fail::usage(format!("there's no {name}")))?;
+    if before.state != State::Active {
+        return Err(Fail::failed(format!("{name} is removed")));
+    }
+    let mut a = before.clone();
+    no_paths(&d, who, c)?;
+    let message = edit(&mut a, c)?;
+    if let Authority::Account(by) = &who {
+        let refused = |e: String| Fail::noperm(format!("{} may not change {name} that way: {e}", by.name));
+        hirer_allows(&d, by, &Machine.groups_of(&by.name), Some(&before), &a).map_err(refused)?;
+        if a.limits != before.limits {
+            a.limits = hired_limits(&d, by, &a.limits).map_err(refused)?;
+        }
     }
     let mut d2 = d.clone();
     d2.accounts.insert(a.name.clone(), a.clone());
     d2.check().map_err(Fail::config)?;
     write_account(&a)?;
     apply::commit(&[&rel(name)], &who.name(), &message)?;
-    // Observing and maintaining change the other account's folder too: apply both.
-    let mut only = vec![name.to_string()];
-    if let Change::Maintains { service: t, .. } | Change::Observes { target: t, .. } = c
-        && d2.accounts.contains_key(t)
-    {
-        only.push(t.clone());
-    }
-    apply::apply(&Options { check: false, dry_run: false, json: false, only, caller: who.name() })?;
+    apply_one(name, who)?;
     for n in crate::hooks::run("change", name) {
         println!("{n}");
     }
     Ok(0)
 }
 
-/// May `who` make or change the space `space`? You: any. A PM: those named in its namespaces.
-fn may_make_space(who: &Authority, space: &str) -> Res<()> {
-    match who {
-        Authority::You(_) => Ok(()),
-        Authority::Account(a) if a.manages_name(space) => Ok(()),
-        Authority::Account(a) => Err(Fail::noperm(format!(
-            "the space {space} isn't in {}'s namespaces ({})",
-            a.name,
-            if a.manages.is_empty() { "none".to_string() } else { a.manages.join(", ") }
-        ))),
+/// May `who` make a space, or a project in `inside`? You: any. An account: with `hire`, and for a
+/// project also write on its space.
+fn may_make_space(who: &Authority, inside: Option<&str>) -> Res<()> {
+    let Authority::Account(by) = who else { return Ok(()) };
+    let holds = Machine.groups_of(&by.name);
+    for g in std::iter::once(config::HIRE.to_string()).chain(inside.map(config::space_write_group)) {
+        if !holds.contains(&g) {
+            return Err(Fail::noperm(format!("{} isn't in the group {g}", by.name)));
+        }
     }
+    Ok(())
 }
 
 fn write_space(s: &config::Space) -> Res<()> {
@@ -579,13 +499,33 @@ fn write_space(s: &config::Space) -> Res<()> {
     Ok(())
 }
 
-/// Commit a space file and apply everything (space folders and every member's groups).
-fn commit_space(d: &Desired, s: &config::Space, who: &Authority, message: &str) -> Res<i32> {
+/// Commit a new space, or a space with a new project, whose maker is put in all of the new groups
+/// (`gives`), and apply everything (folders and every member's groups).
+fn commit_space(
+    d: &Desired,
+    s: &config::Space,
+    who: &Authority,
+    gives: impl Fn(&mut Account),
+    message: &str,
+) -> Res<i32> {
     let mut d2 = d.clone();
     d2.spaces.insert(s.name.clone(), s.clone());
+    let maker = match who {
+        Authority::You(_) => &d.machine.owner,
+        Authority::Account(a) => &a.name,
+    };
+    let maker = d2.accounts.get_mut(maker).filter(|a| a.state == State::Active).map(|a| {
+        gives(a);
+        a.clone()
+    });
     d2.check().map_err(Fail::config)?;
     write_space(s)?;
-    apply::commit(&[&format!("spaces.d/{}.toml", s.name)], &who.name(), message)?;
+    let mut paths = vec![format!("spaces.d/{}.toml", s.name)];
+    if let Some(a) = &maker {
+        write_account(a)?;
+        paths.push(rel(&a.name));
+    }
+    apply::commit(&paths.iter().map(String::as_str).collect::<Vec<_>>(), &who.name(), message)?;
     sys::log(&format!("{message} by {}", who.name()));
     apply::apply(&Options { check: false, dry_run: false, json: false, only: Vec::new(), caller: who.name() })?;
     let notes = crate::hooks::run("space", &s.name);
@@ -598,14 +538,17 @@ fn commit_space(d: &Desired, s: &config::Space, who: &Authority, message: &str) 
 /// `make space "<space>"`.
 pub fn space_new(space: &str) -> Res<i32> {
     let who = caller::authority()?;
-    may_make_space(&who, space)?;
+    may_make_space(&who, None)?;
     apply::require_clean()?;
     let d = Desired::load(&config::etc()).map_err(Fail::config)?;
     if d.spaces.contains_key(space) {
         return Err(Fail::failed(format!("the space {space} exists already")));
     }
     let s = config::Space { name: space.to_string(), projects: Default::default() };
-    commit_space(&d, &s, &who, &format!("space new {space}"))
+    let gives = |a: &mut Account| {
+        a.spaces.insert(space.to_string(), GrantAccess::Write);
+    };
+    commit_space(&d, &s, &who, gives, &format!("space new {space}"))
 }
 
 /// `make project "<space>/<project>" [from repo "<owner>/<name>"] [scoped]`.
@@ -613,7 +556,7 @@ pub fn project_new(target: &str, repo: Option<String>, scoped: bool) -> Res<i32>
     let (space, project) =
         config::split_project(target).ok_or_else(|| Fail::usage(format!("\"{target}\" isn't <space>/<project>")))?;
     let who = caller::authority()?;
-    may_make_space(&who, space)?;
+    may_make_space(&who, Some(space))?;
     apply::require_clean()?;
     let d = Desired::load(&config::etc()).map_err(Fail::config)?;
     let mut s = d.spaces.get(space).cloned().ok_or_else(|| Fail::usage(format!("there's no space {space}")))?;
@@ -621,21 +564,90 @@ pub fn project_new(target: &str, repo: Option<String>, scoped: bool) -> Res<i32>
         return Err(Fail::failed(format!("the project {target} exists already")));
     }
     s.projects.insert(project.to_string(), config::Project { repo, scoped });
-    commit_space(&d, &s, &who, &format!("project new {target}"))
+    let gives = |a: &mut Account| {
+        a.projects.insert(target.to_string(), GrantAccess::Write);
+        a.groups.push(config::project_merge_group(space, project));
+    };
+    commit_space(&d, &s, &who, gives, &format!("project new {target}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn limits(m: Option<&str>, t: Option<u32>) -> Limits {
+        Limits { memory: m.map(String::from), tasks: t, ..Default::default() }
+    }
+
     #[test]
-    fn limits_within_the_pms() {
-        let l =
-            |m: Option<&str>, t: Option<u32>| Limits { memory: m.map(String::from), tasks: t, ..Default::default() };
-        within(&l(Some("8G"), Some(100)), &l(Some("16G"), Some(200))).unwrap();
-        assert!(within(&l(Some("32G"), None), &l(Some("16G"), None)).unwrap_err().contains("memory"));
-        assert!(within(&l(None, None), &l(Some("16G"), None)).is_err(), "unset is unlimited, more than the PM's");
-        within(&l(None, None), &l(None, None)).unwrap();
-        assert!(within(&l(None, Some(300)), &l(None, Some(200))).unwrap_err().contains("tasks"));
+    fn limits_are_at_most_the_hirers() {
+        let (none, defaults) = (limits(None, None), limits(Some("8G"), Some(1024)));
+        let ask = |named: &Limits, own: &Limits| limits_for_hire(named, &defaults, own);
+        assert!(ask(&limits(Some("32G"), None), &limits(Some("16G"), None)).unwrap_err().contains("memory 32G"));
+        assert!(ask(&limits(None, Some(300)), &limits(None, Some(200))).unwrap_err().contains("processes"));
+        // Named and within: kept. Not named: the default stands unless the hirer has less.
+        assert_eq!(ask(&limits(Some("2G"), None), &limits(Some("4G"), Some(2000))).unwrap(), limits(Some("2G"), None));
+        assert_eq!(ask(&none, &limits(Some("4G"), None)).unwrap(), limits(Some("4G"), None));
+        assert_eq!(ask(&none, &none).unwrap(), none);
+    }
+
+    fn desired() -> Desired {
+        let machine = "owner = \"chuck\"\nuid_range = [20000, 59999]\ncommon_groups = [\"ctx-tickets\"]\n";
+        Desired {
+            machine: config::parse_machine(machine).unwrap(),
+            accounts: Default::default(),
+            spaces: [("nng".into(), config::parse_space("nng", "name = \"nng\"\n[projects.model]\n").unwrap())].into(),
+        }
+    }
+    fn acct(name: &str, more: &str) -> Account {
+        config::parse_account(name, &format!("name = \"{name}\"\nkind = \"agent\"\nuid = 20001\n{more}")).unwrap()
+    }
+
+    #[test]
+    fn a_hirer_gives_and_takes_only_its_own_groups() {
+        let (d, pm) = (desired(), acct("pm", ""));
+        let holds: BTreeSet<String> = ["hire", "gpu", "s-nng", "p-nng-model", "p-nng-model-w"].map(String::from).into();
+        let ok = |before: Option<&Account>, after: &str| hirer_allows(&d, &pm, &holds, before, &acct("a", after));
+        ok(None, "").unwrap();
+        ok(None, "groups = [\"gpu\"]\nspaces = { nng = \"read\" }\nprojects = { \"nng/model\" = \"write\" }\n")
+            .unwrap();
+        for (ask, group) in [
+            ("groups = [\"hire\"]", "hire"),
+            ("groups = [\"sudo\"]", "sudo"),
+            ("groups = [\"mail\"]", "mail"),
+            ("groups = [\"p-nng-model-m\"]", "p-nng-model-m"),
+            ("spaces = { nng = \"write\" }", "s-nng-w"),
+        ] {
+            assert!(ok(None, ask).unwrap_err().contains(group), "{ask}");
+            // Nor taken away, nor added later.
+            assert!(ok(Some(&acct("a", ask)), "").unwrap_err().contains(group), "{ask}");
+            assert!(ok(Some(&acct("a", "")), ask).unwrap_err().contains(group), "{ask}");
+            // Something else may change on an account that has it.
+            ok(Some(&acct("a", ask)), &format!("{ask}\nprojects = {{ \"nng/model\" = \"read\" }}\n")).unwrap();
+        }
+        ok(Some(&acct("a", "groups = [\"gpu\"]")), "").unwrap();
+        assert!(ok(None, "[[grant]]\npath = \"/data\"\naccess = \"read\"\n").unwrap_err().contains("path"));
+        // Not itself, not a service, and not without `hire`.
+        assert!(hirer_allows(&d, &pm, &holds, Some(&pm), &acct("pm", "groups = [\"gpu\"]")).is_err());
+        let mut service = acct("a", "");
+        service.kind = Kind::Service;
+        assert!(hirer_allows(&d, &pm, &holds, None, &service).unwrap_err().contains("services"));
+        let without: BTreeSet<String> = ["gpu".to_string()].into();
+        assert!(hirer_allows(&d, &pm, &without, None, &acct("a", "")).unwrap_err().contains("hire"));
+    }
+
+    #[test]
+    fn limits_and_names_are_the_hirers_to_change() {
+        let (d, pm) = (desired(), acct("pm", ""));
+        let holds: BTreeSet<String> = ["hire".to_string()].into();
+        let to = |hired: &str, after: &str| {
+            let b = acct("a", hired);
+            hirer_allows(&d, &pm, &holds, Some(&b), &acct("a", &format!("{hired}{after}")))
+        };
+        for after in ["full_name = \"x\"\n", "colour = \"#112233\"\n", "[limits]\nmemory = \"1G\"\n"] {
+            to("hired_by = \"pm\"\n", after).unwrap();
+            assert!(to("hired_by = \"pm2\"\n", after).unwrap_err().contains("didn't hire"));
+            assert!(to("", after).unwrap_err().contains("didn't hire"));
+        }
     }
 }

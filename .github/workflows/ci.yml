@@ -127,5 +127,6 @@ jobs:
           cargo build --release
           sudo scripts/install.sh "$USER"
           sudo ctx-fence apply
-          CTX_REAL_ACCOUNTS=1 cargo test -p ctx --test real_accounts -- --nocapture
+          # A login that has the group the owner was just put in.
+          sg hire -c "CTX_REAL_ACCOUNTS=1 cargo test -p ctx --test real_accounts -- --nocapture"
           sudo scripts/install.sh --remove

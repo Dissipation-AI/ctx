@@ -51,11 +51,6 @@ impl Paths {
         self.data.join("drive/drive.sock")
     }
 
-    /// The socket other accounts may only look through (list, read, find, watch).
-    pub fn view_socket(&self) -> PathBuf {
-        self.data.join("view/view.sock")
-    }
-
     pub fn tabs(&self) -> PathBuf {
         self.data.join("tabs")
     }

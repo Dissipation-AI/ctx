@@ -117,7 +117,7 @@ impl Connection {
             return Connection::open(kind);
         }
         let mut stream = match peer::connect(&account) {
-            Ok((s, _)) => s,
+            Ok(s) => s,
             Err(NoLink::NotRunning) if start => {
                 start_server_of(&account)?;
                 wait_for_account(&account)?
@@ -239,7 +239,7 @@ fn wait_for_account(a: &Account) -> Result<UnixStream, NoServer> {
     let start = Instant::now();
     loop {
         match peer::connect(a) {
-            Ok((s, _)) => return Ok(s),
+            Ok(s) => return Ok(s),
             Err(NoLink::Denied) => return Err(NoServer(no_link(a, &NoLink::Denied))),
             Err(e) if start.elapsed() > Duration::from_secs(10) => {
                 let log = Paths::data_in(&a.home).join("server.log");
