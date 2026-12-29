@@ -199,16 +199,16 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     assert_eq!(o.matches("EACCES").count(), 1, "{o}");
 
     // Whatever files it's given, it never gets into another agent's tabs.
-    // (Taking access away ends what an account runs, so its tab is opened again.)
     fence(&["allow", "agent", a, "to", "write", home(b).to_str().unwrap()]);
     let ta = Tab::open(&s, a);
     assert_eq!(connect(&ta, &theirs).matches("EACCES").count(), 1, "{}", connect(&ta, &theirs));
     ta.refused(&format!("switch to agent {b}"));
     fence(&["forbid", "agent", a, "to", "read", home(b).to_str().unwrap()]);
+    // (Taking access away ends what an account runs, so its tab is opened again.)
+    let ta = Tab::open(&s, a);
     // Nor may it ask for accounts: it isn't in `hire`, and the helper's socket is closed to it.
     let o = ta.run("ctx-fence make agent x-real-test; echo \"exit $?\"");
     assert!(o.contains("hire") && !o.contains("exit 0"), "{o}");
-    let ta = Tab::open(&s, a);
 
     // Your server stops and starts again; the agents' tabs run on.
     let shell = ta.run("echo $$");
