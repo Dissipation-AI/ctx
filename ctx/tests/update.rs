@@ -41,14 +41,15 @@ impl Computer {
         std::fs::copy(ctx_bin(), set.join("bin/ctx")).unwrap();
         script(&set.join("bin/ctx-launch"), "# new");
         script(&set.join("bin/ctx-fence"), "# new");
+        let me = String::from_utf8(Command::new(ctx_bin()).arg("--version").output().unwrap().stdout).unwrap();
+        script(&set.join("bin/ctx-tui"), &format!("echo 'ctx-tui{}'", me.trim().trim_start_matches("ctx")));
         for skill in ["using-ctx", "interactive-programs"] {
             script(&set.join("skills").join(skill).join("SKILL.md"), "new");
         }
         if MAC {
             let app = "Contents/MacOS/CTX";
             script(&root.join("Applications/CTX.app").join(app), &format!("echo 'CTX 0.1.0+bbbbbbb {old}'"));
-            let new = String::from_utf8(Command::new(ctx_bin()).arg("--version").output().unwrap().stdout).unwrap();
-            script(&set.join("CTX.app").join(app), &format!("echo 'CTX{}'", new.trim().trim_start_matches("ctx")));
+            script(&set.join("CTX.app").join(app), &format!("echo 'CTX{}'", me.trim().trim_start_matches("ctx")));
         }
         Computer { root, set }
     }
@@ -98,6 +99,8 @@ fn every_piece_changes_and_open_tabs_stay() {
     let files = c.files();
     let new = |p: &str| String::from_utf8_lossy(&files[&c.root.join(p)]).contains("new");
     assert!(new("usr/local/bin/ctx-launch"));
+    // It wasn't installed before: an update adds it.
+    assert!(files.contains_key(&c.root.join("usr/local/bin/ctx-tui")));
     assert!(!MAC || (new(HELPER) && new("usr/local/bin/ctx-fence")));
     assert_eq!(files[&c.root.join("usr/local/bin/ctx")], std::fs::read(ctx_bin()).unwrap());
     assert!(
@@ -107,7 +110,7 @@ fn every_piece_changes_and_open_tabs_stay() {
     );
     assert_eq!(shell(), before, "the tab's shell is another one");
     let (said, code) = c.ctx(&s, &["status"], &[]);
-    assert!(code == 0 && said.contains("They match."), "{said}");
+    assert!(code == 0 && said.contains("ctx-tui: ") && said.contains("They match."), "{said}");
 }
 
 #[test]

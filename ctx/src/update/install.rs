@@ -157,7 +157,7 @@ fn put_back(swaps: &[Swap]) -> Result<(), String> {
 struct Install {
     places: Places,
     owner: Owner,
-    /// The built set: `bin/`, `skills/`, maybe `CTX.app` and `set.json`.
+    /// The built set: `bin/` (maybe with ctx-tui), `skills/`, maybe `CTX.app` and `set.json`.
     set: PathBuf,
     /// The first install (scripts/install.sh): make what isn't there, leave the app and server be.
     first: bool,
@@ -196,16 +196,22 @@ impl Install {
         Ok(MAC_SERVICE.replace("HIRE_GID", &gid.to_string()))
     }
 
+    fn has_tui(&self) -> bool {
+        self.set.join("bin/ctx-tui").is_file()
+    }
+
     fn items(&self) -> Result<Vec<Item>, String> {
         let p = &self.places;
         let bin = |n: &str| Source::File(self.set.join("bin").join(n));
         let mac = cfg!(target_os = "macos");
         let mut v = Vec::new();
         // A link into CTX.app (made by the app's own offer) follows the app by itself.
-        let linked = p.ctx.is_symlink();
-        if self.first || (p.ctx.exists() && !linked) {
+        if self.first || p.has_ctx() {
             v.push(Item::new(bin("ctx"), &p.ctx, 0o755));
             v.push(Item::new(bin("ctx-launch"), &p.launch, 0o755));
+            if self.has_tui() {
+                v.push(Item::new(bin("ctx-tui"), &p.tui, 0o755));
+            }
         }
         if self.first || p.claude_skills.join(SKILLS[0]).exists() {
             for skills in [&p.claude_skills, &p.codex_skills] {
@@ -342,9 +348,11 @@ impl Install {
 
     fn check(&self) -> Result<(), String> {
         fail_here("check")?;
-        for (what, program) in
-            [("ctx", Some(self.places.ctx.clone())), ("CTX.app", self.app.as_deref().map(app_program))]
-        {
+        for (what, program) in [
+            ("ctx", Some(self.places.ctx.clone())),
+            ("ctx-tui", self.has_tui().then(|| self.places.tui.clone())),
+            ("CTX.app", self.app.as_deref().map(app_program)),
+        ] {
             let Some(program) = program.filter(|p| p.exists()) else { continue };
             let b = build_of(&program).ok_or(format!("the installed {what} doesn't run"))?;
             if b.ctx != COMMIT || b.protocol != PROTOCOL_VERSION {

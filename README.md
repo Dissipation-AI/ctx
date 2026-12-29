@@ -55,7 +55,7 @@ cargo test
 sudo scripts/install.sh "$USER"
 ```
 
-To update everything that's installed (ctx, CTX.app, the root helper) to the newest versions that passed CI:
+To update everything that's installed (ctx, CTX.app, [ctx-tui](https://github.com/Dissipation-AI/ctx-tui), the root helper) to the newest versions that passed CI:
 
 ```sh
 sudo ctx update            # all together, or nothing changes; open tabs keep running
