@@ -33,6 +33,11 @@ const USAGE: &str = r##"ctx-fence: accounts for agents, services and people, and
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if sys::is_root() {
+        // SAFETY: at the start, single-threaded. Everyone reads the record, whatever the umask of
+        // the shell that sudo came from; what is private gets its mode where it is made.
+        unsafe { libc::umask(0o022) };
+    }
     let code = match dispatch(&args) {
         Ok(c) => c,
         Err(f) => {

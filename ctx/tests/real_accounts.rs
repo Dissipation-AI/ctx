@@ -127,7 +127,13 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     let (a, b) = (agents.names[0].as_str(), agents.names[1].as_str());
     if made {
         for n in [a, b] {
-            eprintln!("{}", fence(&["make", "agent", n]));
+            // From a shell that keeps its files private: the record is for everyone to read.
+            let (said, ok) = run("sudo", &["-n", "sh", "-c", &format!("umask 077; ctx-fence make agent {n}")]);
+            assert!(ok, "make agent {n}: {said}");
+            eprintln!("{said}");
+            let etc = if cfg!(target_os = "macos") { "/Library/Application Support" } else { "/etc" };
+            let record = format!("{etc}/ctx-fence/agents.d/{n}.toml");
+            assert!(std::fs::read_to_string(&record).is_ok(), "{record} can't be read by everyone");
         }
     }
 
