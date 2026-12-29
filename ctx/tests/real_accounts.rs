@@ -131,7 +131,8 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
             let (said, ok) = run("sudo", &["-n", "sh", "-c", &format!("umask 077; ctx-fence make agent {n}")]);
             assert!(ok, "make agent {n}: {said}");
             eprintln!("{said}");
-            let record = format!("/etc/ctx-fence/agents.d/{n}.toml");
+            let etc = if cfg!(target_os = "macos") { "/Library/Application Support" } else { "/etc" };
+            let record = format!("{etc}/ctx-fence/agents.d/{n}.toml");
             assert!(std::fs::read_to_string(&record).is_ok(), "{record} can't be read by everyone");
         }
     }
