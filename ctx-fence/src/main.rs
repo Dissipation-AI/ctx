@@ -4,27 +4,32 @@
 use ctx_fence::accounts::{self, Change, MakeArgs};
 use ctx_fence::config::{self, GrantAccess, Kind, Limits};
 use ctx_fence::sys::{self, Fail, Res};
-use ctx_fence::{apply, caller, door, helper, lock, ls, pam};
+use ctx_fence::{apply, caller, door, helper, lock, ls, pam, run, template};
 
 const USAGE: &str = r##"ctx-fence: accounts for agents, services and people, and the door they start through.
 
-  make agent "a" [like "t"] [called "Full name"]      also: make service "s", make person "p"
+  make agent "a" [like "t"] [called "Full name"] [from "folder"] [limited to 8G of memory and …]
+        [to read|write space "s" | project "s/p"] [to merge project "s/p"] [in group "g"] …
+                                                      also: make service "s", make person "p"
   make space "s"
   make project "s/p" [from repo "owner/name"] [scoped]
   remove agent "a"                                    its home is archived, never deleted
   lock agent "a" [because "reason"]                   unlock agent "a"
   allow agent "a" to read|write "/path" | space "s" | project "s/p"
   forbid agent "a" to read|write "/path" | space "s" | project "s/p"   (forbid … to write leaves read)
-  allow|forbid agent "a" to join group "g"
-  allow|forbid agent "a" to manage "namespace"         you, or an executive
-  allow|forbid agent "a" to maintain service "s"
-  allow|forbid agent "a" to observe agent "b"         or "namespace/*"
+  allow|forbid agent "a" to join group "g"            a broker's, gpu, hire
+  allow|forbid agent "a" to merge project "s/p"
   limit agent "a" to 8G of memory | 4G of swap | 50G of disk | 200 processes | cpu weight 100 | nothing
   rename agent "a" to "Full name"
   colour agent "a" "#3366ff"
   show agent "a"        list agents [as json]        list spaces
   apply [only "a" …] [as json]        check        apply dry run
-  door | helper | pam-session        (started by sshd, systemd and PAM)"##;
+  run in agent "a" "command" [with NAME=value …]      root's: start its work as at a login
+  door | helper | pam-session                         (started by sshd, systemd and PAM)
+
+  Accounts in the group hire may use these sentences too, for agents, and give only groups they
+  are in themselves (spaces, projects and brokers are groups). An agent's home starts as the
+  folder named with from: its instructions, programs and keys, read by whoever asks."##;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,6 +78,62 @@ fn reach_target(words: &[String]) -> Res<String> {
     }
 }
 
+/// The group whose members have `project`'s shared branches advanced.
+fn merge_group(project: &str) -> Res<String> {
+    let (s, p) =
+        config::split_project(project).ok_or_else(|| Fail::usage(format!("\"{project}\" isn't <space>/<project>")))?;
+    Ok(config::project_merge_group(s, p))
+}
+
+/// What follows `make agent "a"`.
+fn make_args(kind: Kind, words: &[String]) -> Res<(MakeArgs, Option<String>)> {
+    let (n, mut rest) = subject(words)?;
+    let mut m = MakeArgs { name: n, kind: Some(kind), ..Default::default() };
+    let mut template = None;
+    while let Some((w, more)) = rest.split_first() {
+        // Up to the next clause.
+        let clause = |ws: &[String]| {
+            ws.iter().position(|w| ["like", "called", "from", "to", "in", "limited"].contains(&w.as_str()))
+        };
+        rest = match (w.as_str(), more) {
+            ("like", [t, r @ ..]) => {
+                m.like = Some(name(t)?);
+                r
+            }
+            ("called", [f, r @ ..]) => {
+                m.full_name = f.clone();
+                r
+            }
+            ("from", [f, r @ ..]) => {
+                template = Some(f.clone());
+                r
+            }
+            ("to", [merge, p, target, r @ ..]) if merge == "merge" && p == "project" => {
+                m.changes.push(Change::Group { group: merge_group(target)?, on: true });
+                r
+            }
+            ("to", [access, what @ ..]) if access == "read" || access == "write" => {
+                let n = if what.first().is_some_and(|w| w == "space" || w == "project") { 2 } else { 1 };
+                let target = reach_target(what.get(..n).ok_or_else(usage)?)?;
+                let access = if access == "read" { GrantAccess::Read } else { GrantAccess::Write };
+                m.changes.push(Change::Reach { target, access: Some(access) });
+                &what[n..]
+            }
+            ("in", [g, group, r @ ..]) if g == "group" => {
+                m.changes.push(Change::Group { group: name(group)?, on: true });
+                r
+            }
+            ("limited", [to, l @ ..]) if to == "to" => {
+                let n = clause(l).unwrap_or(l.len());
+                m.changes.push(Change::Limits(limits(&l[..n])?));
+                &l[n..]
+            }
+            _ => return Err(usage()),
+        };
+    }
+    Ok((m, template))
+}
+
 /// `allow …` (on) or `forbid …` (off).
 fn permission(words: &[String], on: bool) -> Res<i32> {
     let (who, rest) = subject(words)?;
@@ -92,10 +153,7 @@ fn permission(words: &[String], on: bool) -> Res<i32> {
             Change::Reach { target, access }
         }
         ("join", [g, group]) if g == "group" => Change::Group { group: name(group)?, on },
-        ("manage", [ns]) => Change::Manages { namespace: ns.clone(), on },
-        ("maintain", [k, s]) if k == "service" => Change::Maintains { service: name(s)?, on },
-        ("observe", [k, b]) if kind_word(k).is_some() => Change::Observes { target: name(b)?, on },
-        ("observe", [ns]) if ns.ends_with("/*") => Change::Observes { target: ns.clone(), on },
+        ("merge", [w, p]) if w == "project" => Change::Group { group: merge_group(p)?, on },
         _ => return Err(usage()),
     };
     let _l = sys::exclusive()?;
@@ -127,6 +185,30 @@ fn limits(words: &[String]) -> Res<Limits> {
     Ok(l)
 }
 
+/// Fill a new account's home from the folder named: read here (root, directly), or by whoever
+/// asked, on standard input (through the helper).
+fn fill(a: &config::Account, folder: &str) -> Result<(), String> {
+    use std::os::fd::OwnedFd;
+    let d = config::Desired::load(&config::etc())?;
+    if std::env::var_os(helper::CALLER_ENV).is_some() {
+        if folder != template::STREAMED {
+            return Err("the helper doesn't read folders itself".into());
+        }
+        let from: OwnedFd =
+            std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned().map_err(|e| e.to_string())?;
+        return template::fill(&d, a, from.into());
+    }
+    let (from, to) = std::io::pipe().map_err(|e| e.to_string())?;
+    let mut sender = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args(["send-template", folder])
+        .stdout(to)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let done = template::fill(&d, a, OwnedFd::from(from).into());
+    let _ = sender.wait();
+    done
+}
+
 fn dispatch(args: &[String]) -> Res<i32> {
     // ctx's spelling, `make agent named "b"`, means the same.
     let args: Vec<String> = args
@@ -144,7 +226,17 @@ fn dispatch(args: &[String]) -> Res<i32> {
     // Not root: sentences that change things go through the helper, which asks the kernel
     // who's calling.
     if !sys::is_root() && helper::forwards(args) {
-        return helper::call(args);
+        // A template is read here, with the asker's own rights, and sent after the sentence.
+        if let ["make", kind, ..] = args.iter().map(String::as_str).collect::<Vec<_>>()[..]
+            && let Some(kind) = kind_word(kind)
+            && let (_, Some(folder)) = make_args(kind, &args[1..])?
+        {
+            let mut sent = args.to_vec();
+            let at = args.iter().rposition(|w| *w == folder).ok_or_else(usage)?;
+            sent[at] = template::STREAMED.into();
+            return helper::call(&sent, Some(std::path::Path::new(&folder)));
+        }
+        return helper::call(args, None);
     }
     let rest = &args[1..];
     match verb.as_str() {
@@ -169,19 +261,19 @@ fn dispatch(args: &[String]) -> Res<i32> {
                 accounts::project_new(target, repo, scoped)
             }
             [k, ..] if kind_word(k).is_some() => {
-                let (n, more) = subject(rest)?;
-                let mut m = MakeArgs { name: n, kind: kind_word(k), ..Default::default() };
-                let mut it = more.iter();
-                while let Some(w) = it.next() {
-                    match w.as_str() {
-                        "like" => m.like = Some(name(it.next().ok_or_else(usage)?)?),
-                        "called" => m.full_name = it.next().ok_or_else(usage)?.clone(),
-                        _ => return Err(usage()),
+                let (m, from) = make_args(kind_word(k).unwrap_or(Kind::Agent), rest)?;
+                let who = caller::authority()?;
+                let lock = sys::exclusive()?;
+                let a = accounts::make(&m, &who)?;
+                if let Some(folder) = from {
+                    // The asker sends it at its own pace: others don't wait for that.
+                    drop(lock);
+                    if let Err(e) = fill(&a, &folder) {
+                        let _l = sys::exclusive()?;
+                        accounts::unmake(&a.name, &who)?;
+                        return Err(Fail::failed(format!("{} wasn't made: its template didn't unpack: {e}", a.name)));
                     }
                 }
-                let who = caller::authority()?;
-                let _l = sys::exclusive()?;
-                let a = accounts::make(&m, &who)?;
                 println!("Made {} (uid {}).", a.name, a.uid);
                 Ok(0)
             }
@@ -282,6 +374,26 @@ fn dispatch(args: &[String]) -> Res<i32> {
             let _l = sys::exclusive()?;
             apply::apply(&o)
         }
+        "run" => match rest {
+            [w, k, n, command, more @ ..] if w == "in" && kind_word(k).is_some() => {
+                let env = match more {
+                    [] => &[],
+                    [w, env @ ..] if w == "with" => env,
+                    _ => return Err(usage()),
+                };
+                let pair =
+                    |e: &String| e.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(usage);
+                run::run(&name(n)?, command, env.iter().map(pair).collect::<Res<_>>()?)
+            }
+            _ => Err(usage()),
+        },
+        // The other end of `fill`, in a process of its own.
+        "send-template" => match rest {
+            [folder] => template::send(std::path::Path::new(folder), std::io::stdout())
+                .map(|()| 0)
+                .map_err(|e| Fail::failed(e.to_string())),
+            _ => Err(usage()),
+        },
         "door" => door::ssh(),
         "helper" => helper::serve(),
         "pam-session" => pam::session(),
@@ -290,5 +402,42 @@ fn dispatch(args: &[String]) -> Res<i32> {
             Ok(0)
         }
         other => Err(Fail::usage(format!("unknown sentence \"{other} …\"\n{USAGE}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_agent_is_described_in_one_sentence() {
+        let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let make = |s: &str| make_args(Kind::Agent, &words(s));
+        let (m, from) = make(
+            "agent a like b called c from /t to read space s to write project s/p to merge project s/p in group gpu \
+             limited to 8G of memory and cpu weight 50 and 200 processes in group mail",
+        )
+        .unwrap();
+        assert_eq!((m.name.as_str(), m.like.as_deref(), m.full_name.as_str()), ("a", Some("b"), "c"));
+        assert_eq!(from.as_deref(), Some("/t"));
+        let join = |g: &str| Change::Group { group: g.into(), on: true };
+        let reach = |t: &str, a| Change::Reach { target: t.into(), access: Some(a) };
+        let l = Limits { memory: Some("8G".into()), cpu_weight: Some(50), tasks: Some(200), ..Default::default() };
+        assert_eq!(
+            m.changes,
+            [
+                reach("s", GrantAccess::Read),
+                reach("s/p", GrantAccess::Write),
+                join("p-s-p-m"),
+                join("gpu"),
+                Change::Limits(l),
+                join("mail"),
+            ]
+        );
+        for bad in
+            ["agent a to", "agent a to read", "agent a to read space", "agent a in", "agent a limited to", "agent a x"]
+        {
+            assert!(make(bad).is_err(), "{bad}");
+        }
     }
 }

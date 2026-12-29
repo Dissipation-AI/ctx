@@ -99,14 +99,11 @@ pub fn reachable() -> Vec<Account> {
     all
 }
 
-/// Whether one of the account's socket folders lets this account in.
+/// Whether the folder of the account's shared socket lets this account in.
 fn may_connect(a: &Account) -> bool {
-    let data = Paths::data_in(&a.home);
-    ["drive", "view"].iter().any(|d| {
-        CString::new(data.join(d).into_os_string().into_encoded_bytes())
-            // SAFETY: a NUL-terminated path.
-            .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } == 0)
-    })
+    CString::new(Paths::data_in(&a.home).join("drive").into_os_string().into_encoded_bytes())
+        // SAFETY: a NUL-terminated path.
+        .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } == 0)
 }
 
 /// Accounts with a home where people's and agents' homes are. On macOS the folder is read, since
@@ -146,15 +143,6 @@ fn candidates() -> Vec<Account> {
 
 // ----- connecting -----
 
-/// What a socket lets its clients do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    /// Everything (`drive.sock`).
-    Drive,
-    /// List, read, find and watch (`view.sock`).
-    View,
-}
-
 /// Why there's no connection to another account's server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoLink {
@@ -166,19 +154,9 @@ pub enum NoLink {
     Wrong(String),
 }
 
-/// Connect to an account's running server, for everything if the operating system allows it, else
-/// for looking.
-pub fn connect(a: &Account) -> Result<(UnixStream, Access), NoLink> {
-    connect_in(&Paths::data_in(&a.home), a.uid)
-}
-
-/// `view` is for those the OS keeps out of `drive`: whoever may drive isn't named on `view`, so
-/// being refused there says nothing about whether the server runs.
-fn connect_in(data: &Path, uid: u32) -> Result<(UnixStream, Access), NoLink> {
-    match connect_to(&data.join("drive/drive.sock"), uid) {
-        Err(NoLink::Denied) => connect_to(&data.join("view/view.sock"), uid).map(|s| (s, Access::View)),
-        r => r.map(|s| (s, Access::Drive)),
-    }
+/// Connect to an account's running server, if the operating system allows it.
+pub fn connect(a: &Account) -> Result<UnixStream, NoLink> {
+    connect_to(&Paths::data_in(&a.home).join("drive/drive.sock"), a.uid)
 }
 
 /// Connect to the socket at `path`, which must be served by the account `uid`.
@@ -458,29 +436,6 @@ mod tests {
         drop(l);
         assert_eq!(connect_to(&path, own_uid()).err(), Some(NoLink::NotRunning));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn being_kept_out_of_view_is_not_being_kept_out() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("ctx-ways-{}", std::process::id()));
-        let shut = |name: &str, mode| {
-            std::fs::create_dir_all(dir.join(name)).unwrap();
-            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
-        };
-        let said = || connect_in(&dir, own_uid()).err();
-        // Root is kept out of nothing.
-        if own_uid() != 0 {
-            shut("drive", 0o700);
-            shut("view", 0o000);
-            assert_eq!(said(), Some(NoLink::NotRunning));
-            shut("drive", 0o000);
-            assert_eq!(said(), Some(NoLink::Denied));
-            shut("view", 0o700);
-            assert_eq!(said(), Some(NoLink::NotRunning));
-            shut("drive", 0o700);
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
     }
 
     #[test]

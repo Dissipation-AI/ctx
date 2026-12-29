@@ -9,7 +9,7 @@ mod common;
 use common::Server;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CTX: &str = if cfg!(target_os = "macos") { "/usr/local/bin/ctx" } else { "ctx" };
 
@@ -42,17 +42,6 @@ fn me() -> String {
     run("id", &["-un"]).0.trim().to_string()
 }
 
-fn wait_for(f: impl Fn() -> bool) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    false
-}
-
 /// The throwaway agents, removed at the end however the test goes.
 struct Agents {
     names: Vec<String>,
@@ -82,7 +71,7 @@ impl Tab<'_> {
         if o.code != 0 {
             let look = format!(
                 "d=~{agent}; c=\"$d/Library/Application Support/ctx\"; id; ls -lda / $(dirname $d); \
-                 for f in \"$d\" \"$d/Library\" \"$d/Library/Application Support\" \"$c\" \"$c\"/drive \"$c\"/view \"$c\"/*/*.sock; do \
+                 for f in \"$d\" \"$d/Library\" \"$d/Library/Application Support\" \"$c\" \"$c\"/drive \"$c\"/*/*.sock; do \
                  ls -lde \"$f\" 2>/dev/null || {{ ls -ld \"$f\"; getfacl -cp \"$f\"; }}; done; cat \"$c/server.log\"; \
                  command -v journalctl >/dev/null && journalctl -n 60 --no-pager | grep -iE 'ctx|denied'"
             );
@@ -205,32 +194,21 @@ fn an_accounts_tabs_live_only_in_its_own_server() {
     // An agent against another agent: the same.
     let home = |n: &str| PathBuf::from(run("sh", &["-c", &format!("eval echo ~{n}")]).0.trim());
     let data = home(b).join("Library/Application Support/ctx");
-    let theirs = [data.join("drive/drive.sock"), data.join("view/view.sock")];
+    let theirs = [data.join("drive/drive.sock")];
     let o = connect(&ta, &theirs);
-    assert_eq!(o.matches("EACCES").count(), 2, "{o}");
+    assert_eq!(o.matches("EACCES").count(), 1, "{o}");
 
-    // Observing: the server's read-only socket, and still not the one that types.
-    // (A change to what an account reaches ends what it was running, so its tab is opened again.)
-    fence(&["allow", "agent", a, "to", "observe", "agent", b]);
-    let ta = Tab::open(&s, a);
-    let only_view = |o: &str| {
-        let line = |p: &str| o.lines().find(|l| l.ends_with(p)).unwrap_or_default().to_string();
-        line("drive.sock").starts_with("EACCES") && line("view.sock").starts_with("CONNECTED")
-    };
-    assert!(wait_for(|| only_view(&connect(&ta, &theirs))), "{}", connect(&ta, &theirs));
-    ta.refused(&format!("switch to agent {b}"));
-
-    // Whatever files it's given, it never acts in another agent's tabs.
+    // Whatever files it's given, it never gets into another agent's tabs.
+    // (Taking access away ends what an account runs, so its tab is opened again.)
     fence(&["allow", "agent", a, "to", "write", home(b).to_str().unwrap()]);
     let ta = Tab::open(&s, a);
-    assert!(wait_for(|| only_view(&connect(&ta, &theirs))), "{}", connect(&ta, &theirs));
+    assert_eq!(connect(&ta, &theirs).matches("EACCES").count(), 1, "{}", connect(&ta, &theirs));
     ta.refused(&format!("switch to agent {b}"));
-
-    // Taken back, both ways, for a connection too.
     fence(&["forbid", "agent", a, "to", "read", home(b).to_str().unwrap()]);
-    fence(&["forbid", "agent", a, "to", "observe", "agent", b]);
+    // Nor may it ask for accounts: it isn't in `hire`, and the helper's socket is closed to it.
+    let o = ta.run("ctx-fence make agent x-real-test; echo \"exit $?\"");
+    assert!(o.contains("hire") && !o.contains("exit 0"), "{o}");
     let ta = Tab::open(&s, a);
-    assert!(wait_for(|| connect(&ta, &theirs).matches("EACCES").count() == 2), "{}", connect(&ta, &theirs));
 
     // Your server stops and starts again; the agents' tabs run on.
     let shell = ta.run("echo $$");

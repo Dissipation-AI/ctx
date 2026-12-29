@@ -1,7 +1,8 @@
 //! The helper: how accounts that aren't root reach ctx-fence's privileged sentences. systemd
 //! listens on /run/ctx-fence/helper.sock (`ctx-fence-helper.socket`, `Accept=yes`) and starts
 //! `ctx-fence helper` as root for each connection, so no root process waits idle. The kernel
-//! says who connected (the peer's uid); nothing the caller sends about itself counts.
+//! says who connected (the peer's uid); nothing the caller sends about itself counts. It lets only
+//! the socket's group in, `hire`: the machine's owner and whom the owner put there.
 //!
 //! Why not sudo: the door sets no_new_privs (Landlock requires it), which stops every setuid
 //! program. A socket needs none.
@@ -11,7 +12,8 @@
 //!
 //! Protocol: the client sends one line, a JSON array of strings (the words after `ctx-fence`).
 //! The helper answers with frames: a tag byte (`o` stdout, `e` stderr), a decimal length, `\n`,
-//! that many bytes; and finally `x<code>\n`.
+//! that many bytes; and finally `x<code>\n`. A `make agent … from "-"` is followed by the folder
+//! the agent's home starts as (`crate::template`), which the sentence reads from the connection.
 
 use crate::sys::{self, Fail, Res};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,7 +31,7 @@ pub fn socket() -> std::path::PathBuf {
 }
 /// What the helper takes and answers; raised when a request or an answer changes. ctx compares it
 /// with the one it was built with.
-pub const HELPER_VERSION: u32 = 5;
+pub const HELPER_VERSION: u32 = 6;
 
 /// The version of the helper that's installed; `None` when none answers.
 pub fn version() -> Option<u32> {
@@ -57,10 +59,32 @@ pub struct Answer {
 
 /// Send `args` to the helper and collect its answer.
 pub fn request(args: &[String]) -> Res<Answer> {
-    let mut s = UnixStream::connect(socket())
-        .map_err(|e| Fail::failed(format!("{}: {e} (is ctx-fence's helper running?)", socket().display())))?;
+    request_with(args, None)
+}
+
+/// [`request`], with a template's folder read here, as whoever asks.
+pub fn request_with(args: &[String], template: Option<&std::path::Path>) -> Res<Answer> {
+    let mut s = UnixStream::connect(socket()).map_err(|e| {
+        Fail::failed(match e.kind() {
+            std::io::ErrorKind::PermissionDenied => format!(
+                "{}: {e}. Only accounts in the group {} may ask; if you were just put in it, log in again",
+                socket().display(),
+                crate::config::HIRE
+            ),
+            _ => format!("{}: {e} (is ctx-fence's helper running?)", socket().display()),
+        })
+    })?;
     let line = serde_json::to_string(args).map_err(|e| Fail::failed(e.to_string()))?;
     s.write_all(line.as_bytes()).and_then(|_| s.write_all(b"\n")).map_err(|e| Fail::failed(e.to_string()))?;
+    let sent = template.map(|t| crate::template::send(t, &s)).unwrap_or(Ok(()));
+    if let Err(e) = &sent {
+        // The helper refused before it read all of it (its answer says why), or the folder
+        // couldn't be read: told so by an end without its mark, it takes the account away again.
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("ctx-fence: the template couldn't be read: {e}");
+        }
+    }
     let mut r = BufReader::new(s);
     let mut a = Answer { code: sys::exit::FAILED, stdout: Vec::new(), stderr: Vec::new() };
     loop {
@@ -89,8 +113,8 @@ pub fn request(args: &[String]) -> Res<Answer> {
 }
 
 /// The client side: send `args`, relay the answer, return the exit code.
-pub fn call(args: &[String]) -> Res<i32> {
-    let a = request(args)?;
+pub fn call(args: &[String], template: Option<&std::path::Path>) -> Res<i32> {
+    let a = request_with(args, template)?;
     std::io::stdout().write_all(&a.stdout).ok();
     std::io::stderr().write_all(&a.stderr).ok();
     Ok(a.code)
@@ -113,6 +137,18 @@ fn peer_uid(fd: std::os::fd::RawFd) -> Option<u32> {
     (unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0).then_some(uid)
 }
 
+/// The first line, read byte by byte: what follows it is someone else's to read.
+fn line_of(mut from: impl Read) -> std::io::Result<Vec<u8>> {
+    let (mut line, mut b) = (Vec::new(), [0u8; 1]);
+    while line.len() < 1 << 20 && from.read(&mut b)? == 1 {
+        line.push(b[0]);
+        if b[0] == b'\n' {
+            break;
+        }
+    }
+    Ok(line)
+}
+
 /// The server side, on the connection systemd (`Accept=yes`) or launchd (`inetdCompatibility`)
 /// hands over as stdin.
 pub fn serve() -> Res<i32> {
@@ -123,10 +159,7 @@ pub fn serve() -> Res<i32> {
     let sock = unsafe { UnixStream::from_raw_fd(0) };
     let uid = peer_uid(sock.as_raw_fd()).ok_or_else(|| Fail::failed("couldn't tell who connected"))?;
     sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let mut first = Vec::new();
-    BufReader::new((&sock).take(1 << 20))
-        .read_until(b'\n', &mut first)
-        .map_err(|e| Fail::failed(format!("no request: {e}")))?;
+    let first = line_of(&sock).map_err(|e| Fail::failed(format!("no request: {e}")))?;
     // A server to start: this process holds its session until it ends.
     if let Some(s) = crate::start::parse(&first) {
         sock.set_read_timeout(None).ok();
@@ -165,6 +198,15 @@ pub fn serve() -> Res<i32> {
         let _ = out.write_all(format!("x{}\n", sys::exit::NOPERM).as_bytes());
         return Ok(0);
     }
+    // Its content comes after the sentence, which reads it from the connection itself.
+    let streamed = args.windows(2).any(|w| w[0] == "from" && w[1] == crate::template::STREAMED);
+    let input = if streamed {
+        sock.set_read_timeout(Some(Duration::from_secs(60))).ok();
+        sock.try_clone().map(|s| std::process::Stdio::from(std::os::fd::OwnedFd::from(s)))
+    } else {
+        Ok(std::process::Stdio::null())
+    }
+    .map_err(|e| Fail::failed(e.to_string()))?;
     // The sentence runs in a ctx-fence of its own, as root, told only the caller's uid.
     let exe = std::env::current_exe().map_err(|e| Fail::failed(e.to_string()))?;
     let result = std::process::Command::new(exe)
@@ -173,7 +215,7 @@ pub fn serve() -> Res<i32> {
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LANG", "C.UTF-8")
         .env(CALLER_ENV, uid.to_string())
-        .stdin(std::process::Stdio::null())
+        .stdin(input)
         .output();
     match result {
         Ok(o) => {

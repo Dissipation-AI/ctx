@@ -140,7 +140,8 @@ ctx-fence make agent "email-agent"         # an account with a private home
 ctx switch to agent "email-agent"          # a tab as that account, in its home; run claude, codex, … there
 ctx-fence allow agent "email-agent" to read ~/Context/career
 ctx-fence forbid agent "email-agent" to read ~/Context/career
-ctx-fence allow agent "sys-admin" to observe agent "email-agent"   # sys-admin reads its recordings
+ctx-fence make agent "worker" from ~/templates/worker      # its home starts as this folder: instructions, programs, keys
+ctx-fence allow agent "sys-admin" to join group hire       # it may make agents, with groups it is in itself
 ctx-fence limit agent "email-agent" to 4G of memory
 ctx-fence show agent "email-agent"
 ctx-fence lock agent "email-agent"         # stop it; nothing starts as it until unlocked
@@ -166,7 +167,7 @@ Every tab has the spaces folder in `CTX_SPACES`. A new member's tabs opened afte
 
 An agent uses only its own tabs, never another agent's or yours: file permissions on the servers' sockets decide who connects, so the operating system refuses it before ctx is asked. Restarting your server leaves agents' tabs running. The boundary is the account: a program you run as yourself, an agent included, can type into your tabs.
 
-**ctx-fence's helper** is the only part with root. It asks the kernel who is calling, changes accounts only for the machine's owner (or an agent managing a namespace, inside it), and starts an account's ctx server when you switch to it. `open` and `pbcopy` in an agent's tabs reach your session through CTX.app or `ctx attach`, which open only links, documents and media.
+**ctx-fence's helper** is the only part with root. It asks the kernel who is calling, answers only the group `hire`: the machine's owner, and agents you put there, which can give only the groups they are in themselves. It starts an account's ctx server when you switch to it. `open` and `pbcopy` in an agent's tabs reach your session through CTX.app or `ctx attach`, which open only links, documents and media.
 
 ## Licence
 

@@ -10,7 +10,8 @@
         <key>Listener</key>
         <dict>
             <key>SockPathName</key><string>/var/run/ctx-fence-helper.sock</string>
-            <key>SockPathMode</key><integer>438</integer>
+            <key>SockPathGroup</key><integer>HIRE_GID</integer>
+            <key>SockPathMode</key><integer>432</integer>
         </dict>
     </dict>
 </dict>

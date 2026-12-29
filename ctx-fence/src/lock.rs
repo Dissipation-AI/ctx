@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub fn lock(name: &str, reason: &str) -> Res<i32> {
     let who = caller::authority()?;
-    who.may_manage(name)?;
+    who.may_stop(name)?;
     lock_as(name, reason, &who)
 }
 
@@ -68,7 +68,14 @@ pub fn lock_as(name: &str, reason: &str, who: &caller::Authority) -> Res<i32> {
 
 pub fn unlock(name: &str) -> Res<i32> {
     let who = caller::authority()?;
-    who.may_manage(name)?;
+    who.may_stop(name)?;
+    // What someone else locked, someone else had a reason for.
+    if let caller::Authority::Account(by) = &who
+        && let Ok(m) = std::fs::read_to_string(plan::lock_path(name))
+        && !m.lines().any(|l| l == format!("by: {}", by.name))
+    {
+        return Err(Fail::noperm(format!("{name} was locked by someone else, not by {}", by.name)));
+    }
     let (_, a) = Desired::load_one(&config::etc(), name).map_err(Fail::config)?;
     if a.state != config::State::Active {
         return Err(Fail::failed(format!("{name} is fired; hire it again instead")));

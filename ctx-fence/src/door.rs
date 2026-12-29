@@ -27,7 +27,7 @@ fn expand(p: &str, name: &str) -> PathBuf {
     PathBuf::from(p.replace("{name}", name))
 }
 
-/// What `a` may reach (ctx-os SPEC "ctxos launch" step 6, plus what it observes).
+/// What `a` may reach (ctx-os SPEC "ctxos launch" step 6).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn paths(d: &Desired, a: &Account) -> Paths {
     let m = &d.machine;
@@ -37,10 +37,6 @@ pub fn paths(d: &Desired, a: &Account) -> Paths {
     // /etc/resolv.conf is a link into this folder on systemd-resolved machines: no DNS without it.
     read.push("/run/systemd/resolve".into());
     read.extend(m.door.read.iter().map(|p| expand(p, name)));
-    // The ctx folders of the accounts it observes (apply gives it read access there).
-    for b in d.accounts.values().filter(|b| b.state == State::Active && b.name != a.name && a.observes_name(&b.name)) {
-        read.push(m.home_root.join(&b.name).join(crate::plan::CTX_DATA));
-    }
     // Connecting to another account's ctx server needs no rule here: Landlock doesn't govern
     // sockets with a path, the access lists `apply` puts on them do.
     let mut write: Vec<PathBuf> = vec![
@@ -115,51 +111,67 @@ pub fn environment(d: &Desired, name: &str, path: &str) -> Vec<(String, String)>
     env
 }
 
-/// sshd's forced command: the caller is the account already.
-/// Marks that `name`'s running processes hold access it no longer has, and must end at its next
-/// login ([`restart_if_marked`]). The mark's time is what counts: what started after it stays.
-pub fn restart_at_next_login(name: &str) -> std::io::Result<()> {
-    let dir = config::run_path("restart");
-    std::fs::create_dir_all(&dir)?;
-    let f = dir.join(name);
+/// When an account's processes that hold older access end, at one of its next logins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    /// At the next one, whatever they do: they hold something taken away.
+    NextLogin,
+    /// At the first one that finds them idle: they only lack something added.
+    WhenIdle,
+}
+
+impl Restart {
+    fn mark(self, name: &str) -> PathBuf {
+        config::run_path("restart").join(match self {
+            Restart::NextLogin => name.to_string(),
+            Restart::WhenIdle => format!("{name}.idle"),
+        })
+    }
+}
+
+/// Marks that `name`'s running processes hold older access and are to end at a later login
+/// ([`restart_if_marked`]). The mark's time is what counts: what started after it stays.
+pub fn restart_later(name: &str, when: Restart) -> std::io::Result<()> {
+    std::fs::create_dir_all(config::run_path("restart"))?;
+    let f = when.mark(name);
     std::fs::write(&f, b"")?;
     // Rewriting an empty file may keep its time: set it.
     std::fs::File::options().write(true).open(&f)?.set_modified(std::time::SystemTime::now())
 }
 
-/// At a door login: if `name` was marked ([`restart_at_next_login`]), end its processes that
-/// started before the mark (this login's own started after it). Linux; the door runs as the
-/// account, before it fences itself, so it may signal them.
-fn restart_if_marked(name: &str, uid: u32) {
+/// At a login: if `name` was marked ([`restart_later`]), end its processes that started before the
+/// mark (this login's own started after it). Linux; runs as the account, before it is fenced, so
+/// it may signal them.
+pub fn restart_if_marked(name: &str, uid: u32) -> Holds {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut holds = Holds::Current;
     #[cfg(target_os = "linux")]
-    {
-        let Ok(mark) = std::fs::metadata(config::run_path("restart").join(name)).and_then(|m| m.modified()) else {
-            return;
-        };
+    for when in [Restart::NextLogin, Restart::WhenIdle] {
+        let Ok(mark) = std::fs::metadata(when.mark(name)).and_then(|m| m.modified()) else { continue };
         let Some(boot) = std::fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse::<u64>().ok()))
         else {
-            return;
+            return holds;
         };
         // SAFETY: sysconf.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
         let mark = mark.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let started = |pid: i32| -> Option<u64> {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            // Fields after the command name, which may hold spaces: starttime is the 22nd field.
-            let rest = &stat[stat.rfind(')')? + 2..];
-            Some(boot + rest.split(' ').nth(19)?.parse::<u64>().ok()? / hz)
-        };
         // SAFETY: getpid.
         let me = unsafe { libc::getpid() };
-        let old: Vec<i32> = ctx_accounts::accounts::processes_of(uid)
+        let old: Vec<Proc> = ctx_accounts::accounts::processes_of(uid)
             .into_iter()
-            .filter(|p| *p != me && started(*p).is_some_and(|t| t < mark))
+            .filter(|p| *p != me)
+            .filter_map(Proc::read)
+            .filter(|p| boot + p.started / hz < mark)
             .collect();
+        if when == Restart::WhenIdle && !idle(&old) {
+            holds = Holds::Older;
+            continue;
+        }
         for p in &old {
             // SAFETY: kill by pid, the account's own processes just listed.
-            unsafe { libc::kill(*p, libc::SIGKILL) };
+            unsafe { libc::kill(p.pid, libc::SIGKILL) };
         }
         if !old.is_empty() {
             crate::sys::log(&format!("door: ended {} process(es) of {name} that held its old access", old.len()));
@@ -167,12 +179,79 @@ fn restart_if_marked(name: &str, uid: u32) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (name, uid);
+    holds
 }
 
+/// What the account's running ctx server may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    Current,
+    /// Less than a new login: it is at work, and was left to it.
+    Older,
+}
+
+/// The program and arguments that run `command` with `shell`, shown in a piped tab of the
+/// account's ctx server if ctx is here (SPEC, "Agents run in ctx tabs"). The server runs it, or,
+/// if that lacks what the account was given since, this login does and the server shows it.
+pub fn in_a_tab(shell: &str, command: &str, server: Holds) -> Vec<String> {
+    let run = [shell.to_string(), "-c".into(), command.to_string()];
+    let Some(ctx) = on_path("ctx") else { return [&[shell.to_string()], &run[..]].concat() };
+    let how = if server == Holds::Current { "piped" } else { "piped-runner" };
+    [&[ctx.clone(), ctx, how.to_string()], &run[..]].concat()
+}
+
+/// A process, as /proc shows it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+struct Proc {
+    pid: i32,
+    parent: i32,
+    /// Clock ticks after boot.
+    started: u64,
+    command: Vec<String>,
+    cgroup: String,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Proc {
+    fn read(pid: i32) -> Option<Proc> {
+        let file = |n: &str| std::fs::read_to_string(format!("/proc/{pid}/{n}")).ok();
+        let stat = file("stat")?;
+        // Fields after the command name, which may hold spaces: the parent is the 4th field, the
+        // start time the 22nd.
+        let rest: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
+        Some(Proc {
+            pid,
+            parent: rest.get(1)?.parse().ok()?,
+            started: rest.get(19)?.parse().ok()?,
+            command: file("cmdline")?.split('\0').filter(|a| !a.is_empty()).map(String::from).collect(),
+            cgroup: file("cgroup").unwrap_or_default().trim().to_string(),
+        })
+    }
+    fn is_ctx_server(&self) -> bool {
+        matches!(&self.command[..], [ctx, server, ..] if ctx.rsplit('/').next() == Some("ctx") && server == "server")
+    }
+}
+
+/// Whether none of an account's processes is doing anything: its ctx server, shells waiting at
+/// their prompts in its tabs, and the login's own service manager.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn idle(all: &[Proc]) -> bool {
+    let shell = |p: &Proc| {
+        let base = p.command.first().and_then(|c| c.trim_start_matches('-').rsplit('/').next().map(String::from));
+        base.is_some_and(|b| ["sh", "bash", "zsh", "dash", "fish"].contains(&b.as_str())) && p.command.len() == 1
+    };
+    let in_tab = |p: &Proc| all.iter().any(|s| s.pid == p.parent && s.is_ctx_server());
+    let busy = |p: &Proc| all.iter().any(|c| c.parent == p.pid);
+    let manager = |p: &Proc| p.cgroup.ends_with("/init.scope") || p.cgroup.ends_with("/dbus.service");
+    all.iter().all(|p| p.is_ctx_server() || manager(p) || (shell(p) && in_tab(p) && !busy(p)))
+}
+
+/// sshd's forced command: the caller is the account already.
 pub fn ssh() -> Res<i32> {
     let name = crate::caller::login_name();
     let (d, a) = may_start(&name)?;
-    restart_if_marked(&name, a.uid);
+    let server = restart_if_marked(&name, a.uid);
     let user = crate::sys::Observe::user(&crate::sys::Machine, &name).ok_or_else(|| Fail::noperm("no such account"))?;
     let shell = if user.shell.is_empty() { "/bin/bash".to_string() } else { user.shell.clone() };
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
@@ -204,12 +283,8 @@ pub fn ssh() -> Res<i32> {
         Some(c) if c == SFTP || c == "internal-sftp" || c.starts_with(&format!("{SFTP} ")) => {
             vec![SFTP.into(), SFTP.into()]
         }
-        // A command (Paperclip's runs among them): on plain pipes as always, shown in a piped tab
-        // of the account's ctx server when ctx is here (SPEC, "Agents run in ctx tabs").
-        Some(c) => match on_path("ctx") {
-            Some(ctx) => vec![ctx.clone(), ctx, "piped".into(), shell.clone(), "-c".into(), c.into()],
-            None => vec![shell.clone(), shell.clone(), "-c".into(), c.into()],
-        },
+        // A command (Paperclip's runs among them): on plain pipes as always.
+        Some(c) => in_a_tab(&shell, c, server),
     };
     exec(&argv)
 }
@@ -525,6 +600,31 @@ mod tests {
         assert!(key_command(&keys, None).is_err());
         assert!(key_command(&keys, Some("publickey ssh-ed25519 AAAAother\n")).is_err());
         assert!(key_command(&keys, Some("password\n")).is_err());
+    }
+
+    #[test]
+    fn idle_is_only_shells_at_their_prompts() {
+        let p = |pid, parent, command: &[&str], cgroup: &str| Proc {
+            pid,
+            parent,
+            started: 0,
+            command: command.iter().map(|c| c.to_string()).collect(),
+            cgroup: cgroup.into(),
+        };
+        let server = p(10, 1, &["/usr/bin/ctx", "server"], "");
+        let shell = p(11, 10, &["-bash"], "");
+        let manager = p(5, 1, &["/usr/lib/systemd/systemd", "--user"], "0::/user.slice/user@20001.service/init.scope");
+        assert!(idle(&[]) && idle(&[server.clone(), shell.clone(), manager.clone()]));
+        // A shell running something, a script, a program in a tab, a service of its own, a login's shell.
+        for other in [
+            p(12, 11, &["sleep", "9"], ""),
+            p(12, 10, &["bash", "work.sh"], ""),
+            p(12, 10, &["agy"], ""),
+            p(12, 5, &["python3", "x.py"], "0::/user.slice/user@20001.service/app.slice/x.service"),
+            p(12, 1, &["-bash"], ""),
+        ] {
+            assert!(!idle(&[server.clone(), shell.clone(), manager.clone(), other.clone()]), "{other:?}");
+        }
     }
 
     #[test]

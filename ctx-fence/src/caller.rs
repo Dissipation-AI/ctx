@@ -3,8 +3,9 @@
 //! kernel says connected (the helper passes its uid on); anything else
 //! runs with the caller's own rights only.
 
-use crate::config::{self, Account, Desired};
+use crate::config::{self, Account, Desired, Kind};
 use crate::sys::{self, Fail, Observe, Res};
+use std::collections::BTreeSet;
 
 /// The login name of the real user id.
 pub fn login_name() -> String {
@@ -15,9 +16,9 @@ pub fn login_name() -> String {
 
 #[derive(Debug, Clone)]
 pub enum Authority {
-    /// Root (you through sudo): everything.
+    /// Root (you through sudo), or the machine's owner: everything.
     You(String),
-    /// An account through the helper: a PM if its file `manages` something.
+    /// An account through the helper: what being in `hire` and its own groups allow.
     Account(Box<Account>),
 }
 
@@ -29,40 +30,29 @@ impl Authority {
         }
     }
 
-    /// May this caller act on the account `target` (lock, fire, grant)? You: anyone. A PM:
-    /// accounts in its namespaces, never itself.
-    pub fn may_manage(&self, target: &str) -> Res<()> {
-        match self {
-            Authority::You(_) => Ok(()),
-            Authority::Account(a) if a.name == target => {
-                Err(Fail::noperm(format!("{} can't do this to itself", a.name)))
-            }
-            Authority::Account(a) if a.manages_name(target) && !a.manages.iter().any(|ns| ns == target) => {
-                // Only agents: a person or service that happens to share the prefix isn't the PM's.
-                let d = crate::config::Desired::load(&crate::config::etc()).map_err(Fail::config)?;
-                match d.accounts.get(target) {
-                    Some(t) if t.kind == crate::config::Kind::Agent => Ok(()),
-                    Some(t) if t.kind == crate::config::Kind::Service && a.is_executive() => Ok(()),
-                    Some(_) => Err(Fail::noperm(format!("{target} isn't an agent; only you manage it"))),
-                    None => Err(Fail::usage(format!("there's no {target}"))),
-                }
-            }
-            Authority::Account(a) if a.manages.is_empty() => {
-                Err(Fail::noperm(format!("{} manages no namespace", a.name)))
-            }
-            Authority::Account(a) => {
-                Err(Fail::noperm(format!("{target} isn't in {}'s namespaces ({})", a.name, a.manages.join(", "))))
-            }
-        }
+    /// May this caller lock, unlock or remove `target`? You: anyone. An account: an agent it
+    /// asked for itself, so an agent that works for several can't be stopped by one of them.
+    pub fn may_stop(&self, target: &str) -> Res<()> {
+        let Authority::Account(by) = self else { return Ok(()) };
+        let (_, t) = Desired::load_one(&config::etc(), target).map_err(Fail::usage)?;
+        stops(by, &sys::Machine.groups_of(&by.name), &t).map_err(Fail::noperm)
     }
+}
+
+fn stops(by: &Account, holds: &BTreeSet<String>, target: &Account) -> Result<(), String> {
+    if !holds.contains(config::HIRE) {
+        return Err(format!("{} isn't in the group {}", by.name, config::HIRE));
+    }
+    if target.kind != Kind::Agent || target.name == by.name || target.hired_by.as_ref() != Some(&by.name) {
+        return Err(format!("{} didn't hire {}", by.name, target.name));
+    }
+    Ok(())
 }
 
 /// The caller of a privileged verb. Refuses anyone who isn't root.
 pub fn authority() -> Res<Authority> {
     if !sys::is_root() {
-        return Err(Fail::noperm(
-            "run it with sudo (or, as a PM or agent, plainly: it goes through ctx-fence's helper)",
-        ));
+        return Err(Fail::noperm("run it with sudo (or, as yourself, plainly: it goes through ctx-fence's helper)"));
     }
     let Ok(uid) = std::env::var(crate::helper::CALLER_ENV) else {
         let who = std::env::var("SUDO_USER").ok().filter(|u| config::valid_name(u)).unwrap_or_else(|| "root".into());
@@ -86,4 +76,23 @@ pub fn authority() -> Res<Authority> {
         return Err(Fail::noperm(format!("{} is locked or fired", a.name)));
     }
     Ok(Authority::Account(Box::new(a)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_who_hired_an_agent_stops_it() {
+        let acct = |name: &str, more: &str| {
+            let t = format!("name = \"{name}\"\nkind = \"agent\"\nuid = 20001\n{more}");
+            config::parse_account(name, &t).unwrap()
+        };
+        let hire: BTreeSet<String> = ["hire".to_string()].into();
+        let (pm, own) = (acct("pm", ""), acct("a", "hired_by = \"pm\"\n"));
+        stops(&pm, &hire, &own).unwrap();
+        assert!(stops(&pm, &BTreeSet::new(), &own).unwrap_err().contains("hire"));
+        assert!(stops(&pm, &hire, &acct("a", "hired_by = \"pm2\"\n")).unwrap_err().contains("didn't hire"));
+        assert!(stops(&pm, &hire, &acct("a", "")).is_err() && stops(&pm, &hire, &pm).is_err());
+    }
 }

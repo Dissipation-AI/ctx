@@ -14,7 +14,7 @@ root=$(mktemp -d); trap 'rm -rf "$root"' EXIT
 [ -n "${BUILT:-}" ] || (cd "$ctx" && cargo build --release --locked -p ctx-fence)
 cp -a "$here/files/." "$root/"
 install -D -m755 "$ctx/target/release/ctx-fence" "$root/usr/bin/ctx-fence"
-install -d "$root/DEBIAN"
+install -d "$root/DEBIAN" "$root/usr/share/ctx-fence/packages.d"
 cat >"$root/DEBIAN/control" <<CONTROL
 Package: ctx-fence
 Version: $version+git$rev

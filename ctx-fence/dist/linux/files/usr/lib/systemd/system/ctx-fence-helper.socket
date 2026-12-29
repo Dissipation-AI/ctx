@@ -3,8 +3,10 @@ Description=ctx-fence helper: account sentences and tab starts for accounts othe
 
 [Socket]
 ListenStream=/run/ctx-fence/helper.sock
-# Anyone may connect; the kernel tells the helper who did, and each sentence checks its caller.
-SocketMode=0666
+# Only the group hire may connect: the machine's owner and whom the owner puts there. The kernel
+# tells the helper who did, and each sentence checks its caller.
+SocketGroup=hire
+SocketMode=0660
 DirectoryMode=0755
 Accept=yes
 MaxConnections=64

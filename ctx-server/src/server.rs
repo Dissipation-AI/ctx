@@ -23,9 +23,8 @@ use std::time::{Duration, Instant};
 const LISTENER: usize = 0;
 const SIGNALS: usize = 1;
 const TAB_KEY_BASE: usize = 1 << 40;
-/// The sockets other accounts connect to (see `Paths::drive_socket`).
+/// The socket another account connects to (see `Paths::drive_socket`).
 const DRIVE_LISTENER: usize = TAB_KEY_BASE - 1;
-const VIEW_LISTENER: usize = TAB_KEY_BASE - 2;
 /// How long a viewer has to do what an agent handed it.
 const HAND_WITHIN: Duration = Duration::from_secs(30);
 const ZSHENV: &str = include_str!("../../shell/zsh/.zshenv");
@@ -91,11 +90,9 @@ enum Reach {
     Own,
     /// Another account, through `drive.sock`: everything that's about tabs.
     Drive,
-    /// Another account, through `view.sock`: looking.
-    View,
 }
 
-/// A socket for other accounts, and when its folder last changed (its access entries among that):
+/// The socket for other accounts, and when its folder last changed (its access entries among that):
 /// a new socket takes the folder's entries of the moment, so a change means a new socket.
 struct Shared {
     /// `None`: it couldn't be made; the reason is in the server's log.
@@ -222,7 +219,6 @@ pub struct Server {
     listener: UnixListener,
     /// Where other accounts connect; the OS decides which can.
     drive: Option<Shared>,
-    view: Option<Shared>,
     /// What agents handed to a viewer that hasn't answered yet.
     handing: Vec<Handing>,
     next_handing: u64,
@@ -366,7 +362,6 @@ impl Server {
             poller,
             listener,
             drive: None,
-            view: None,
             handing: Vec::new(),
             next_handing: 1,
             signals: sig_r,
@@ -534,7 +529,6 @@ impl Server {
                 match key {
                     LISTENER => self.accept(Reach::Own),
                     DRIVE_LISTENER => self.accept(Reach::Drive),
-                    VIEW_LISTENER => self.accept(Reach::View),
                     SIGNALS => self.on_signal(),
                     k if k >= TAB_KEY_BASE => {
                         let n = (k - TAB_KEY_BASE) as u64;
@@ -734,54 +728,44 @@ impl Server {
     /// changed. Who may connect is up to the entries the socket takes from its folder
     /// (`ctx-fence` puts them there), so nobody is checked here.
     fn listen_for_others(&mut self) {
-        for (path, key) in [(self.paths.drive_socket(), DRIVE_LISTENER), (self.paths.view_socket(), VIEW_LISTENER)] {
-            let Some(folder) = path.parent() else { continue };
-            let now = changed(folder);
-            let old = if key == DRIVE_LISTENER { &mut self.drive } else { &mut self.view };
-            if now.is_some() && old.as_ref().is_some_and(|s| s.folder_changed == now) {
-                continue;
-            }
-            if let Some(l) = old.take().and_then(|s| s.listener) {
-                self.poller.delete(l.as_raw_fd());
-                // Whoever got in under the old entries has to get in again.
-                let reach = if key == DRIVE_LISTENER { Reach::Drive } else { Reach::View };
-                let gone: Vec<usize> = self.clients.iter().filter(|(_, c)| c.reach == reach).map(|(k, _)| *k).collect();
-                for k in gone {
-                    self.drop_client(k);
-                }
-            }
-            let listener = match shared_socket(&path) {
-                Ok(l) => {
-                    self.poller.add(l.as_raw_fd(), key, false);
-                    Some(l)
-                }
-                // A trial in a deep folder (CTX_HOME): nobody else's business anyway.
-                Err(e) if e.kind() == io::ErrorKind::InvalidFilename => None,
-                Err(e) => {
-                    eprintln!("ctx server: other accounts can't connect: {}: {e}", path.display());
-                    None
-                }
-            };
-            let made = Some(Shared { listener, folder_changed: changed(folder) });
-            if key == DRIVE_LISTENER {
-                self.drive = made;
-            } else {
-                self.view = made;
+        let path = self.paths.drive_socket();
+        let Some(folder) = path.parent() else { return };
+        let now = changed(folder);
+        if now.is_some() && self.drive.as_ref().is_some_and(|s| s.folder_changed == now) {
+            return;
+        }
+        if let Some(l) = self.drive.take().and_then(|s| s.listener) {
+            self.poller.delete(l.as_raw_fd());
+            // Whoever got in under the old entries has to get in again.
+            let gone: Vec<usize> =
+                self.clients.iter().filter(|(_, c)| c.reach == Reach::Drive).map(|(k, _)| *k).collect();
+            for k in gone {
+                self.drop_client(k);
             }
         }
+        let listener = match shared_socket(&path) {
+            Ok(l) => {
+                self.poller.add(l.as_raw_fd(), DRIVE_LISTENER, false);
+                Some(l)
+            }
+            // A trial in a deep folder (CTX_HOME): nobody else's business anyway.
+            Err(e) if e.kind() == io::ErrorKind::InvalidFilename => None,
+            Err(e) => {
+                eprintln!("ctx server: other accounts can't connect: {}: {e}", path.display());
+                None
+            }
+        };
+        self.drive = Some(Shared { listener, folder_changed: changed(folder) });
     }
 
     fn accept(&mut self, reach: Reach) {
         loop {
             let accepted = match reach {
                 Reach::Own => self.listener.accept(),
-                Reach::Drive | Reach::View => {
-                    let s = if reach == Reach::Drive { &self.drive } else { &self.view };
-                    match s.as_ref().and_then(|s| s.listener.as_ref()) {
-                        Some(l) => l.accept(),
-                        None => return,
-                    }
-                }
+                Reach::Drive => match self.drive.as_ref().and_then(|s| s.listener.as_ref()) {
+                    Some(l) => l.accept(),
+                    None => return,
+                },
             };
             match accepted {
                 Ok((stream, _)) => {
@@ -996,8 +980,7 @@ impl Server {
         let has_hello = self.clients.get(&key).is_some_and(|c| c.hello.is_some());
         let mismatched = self.clients.get(&key).is_some_and(|c| c.mismatched);
         if mismatched {
-            let may = self.clients.get(&key).is_some_and(|c| c.reach != Reach::View);
-            if may && (frame == RESTART_MAGIC || frame == RESTART_ANYWAY_MAGIC) {
+            if frame == RESTART_MAGIC || frame == RESTART_ANYWAY_MAGIC {
                 let busy: Vec<u64> = self.tabs.values().filter(|t| t.busy()).map(|t| t.number).collect();
                 if busy.is_empty() || frame == RESTART_ANYWAY_MAGIC {
                     self.restart = true;
@@ -1327,38 +1310,12 @@ impl Server {
             return None;
         }
         let me = sys::username();
-        let who = c.identity.principal.as_deref().unwrap_or("another account");
-        let no = |m: String| Some(ErrorReply::new(ErrorKind::NotAllowed, m));
         // These act as this account outside any tab, or arrange its own windows.
-        if matches!(r, Request::RunPiped { .. } | Request::Piped { .. } | Request::Place { .. } | Request::Hand { .. })
-        {
-            return no(format!("Only programs of the account \"{me}\" itself may ask its ctx server for that."));
-        }
-        let looks = matches!(
-            r,
-            Request::ListTabs
-                | Request::ListClosedTabs { .. }
-                | Request::ListCommands { .. }
-                | Request::ListActivity { .. }
-                | Request::Read { .. }
-                | Request::Find { .. }
-                | Request::Status
-                | Request::Wait { .. }
-                | Request::Subscribe { .. }
-                | Request::History { .. }
-                | Request::SearchTab { .. }
-                | Request::SavedTab { .. }
-                | Request::Records { .. }
-                | Request::MatchingTabs { .. }
-                | Request::Processes { .. }
-                | Request::Starters { .. }
-        );
-        if c.reach == Reach::View && !looks {
-            return no(format!(
-                "\"{who}\" may look at the tabs of \"{me}\" (list, read, find, wait), but not open, change or type into them."
-            ));
-        }
-        None
+        matches!(r, Request::RunPiped { .. } | Request::Piped { .. } | Request::Place { .. } | Request::Hand { .. })
+            .then(|| {
+                let m = format!("Only programs of the account \"{me}\" itself may ask its ctx server for that.");
+                ErrorReply::new(ErrorKind::NotAllowed, m)
+            })
     }
 
     // -----------------------------------------------------------------------------------------
@@ -4103,12 +4060,8 @@ impl Server {
             self.broadcast_tabs();
         }
         if let Some(c) = &fx.clipboard {
-            let apps: Vec<usize> = self
-                .clients
-                .iter()
-                .filter(|(_, cl)| matches!(cl.mode, Mode::App(_)) && cl.reach != Reach::View)
-                .map(|(k, _)| *k)
-                .collect();
+            let apps: Vec<usize> =
+                self.clients.iter().filter(|(_, cl)| matches!(cl.mode, Mode::App(_))).map(|(k, _)| *k).collect();
             for k in apps {
                 self.send(k, &StreamOut::Clipboard { tab: n, text: c.clone() });
             }
@@ -4473,7 +4426,7 @@ impl Server {
             self.end_tab(n, reason);
         }
         self.flush_all_clients();
-        for s in [self.paths.socket(), self.paths.drive_socket(), self.paths.view_socket()] {
+        for s in [self.paths.socket(), self.paths.drive_socket()] {
             let _ = std::fs::remove_file(s);
         }
     }
