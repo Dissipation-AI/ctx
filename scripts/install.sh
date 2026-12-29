@@ -9,7 +9,8 @@
 #   brew install pi-coding-agent opencode) are every agent's too, one copy you keep up to date.
 # Build first as yourself: cargo build --release
 # Then as an administrator: sudo scripts/install.sh <owner>   (whose agents these are: you)
-# Afterwards `sudo ctx update` moves everything installed to the newest version together.
+# Afterwards `sudo ctx update` moves everything installed to the newest version together, and adds
+# ctx-tui, the same tabs in a terminal for ssh logins.
 # Undo: sudo scripts/install.sh --remove   (accounts, homes, spaces and the record stay)
 # On a Mac the helper needs Full Disk Access to remove agents (macOS refuses even root without it):
 #   System Settings > Privacy & Security > Full Disk Access, + , Cmd-Shift-G, the helper's path.
@@ -43,13 +44,13 @@ if [ "${1:-}" = --remove ]; then
     else
         apt-get remove -y -q ctx-fence
     fi
-    rm -f "$BIN/ctx" "$BIN/ctx-launch"
+    rm -f "$BIN/ctx" "$BIN/ctx-launch" "$BIN/ctx-tui"
     rm -f "$STATE/installed.json" "$STATE/update.log" "$STATE/update.lock" "$STATE/update-journal.json"
     for s in $SKILLS; do rm -rf "${CLAUDE_SKILLS:?}/$s" "${CODEX_SKILLS:?}/$s"; done
     echo "Removed ctx and ctx-fence. Agents' accounts, homes and spaces stay, and the record of them in $RECORD."
     exit 0
 fi
-[ $# = 1 ] || { sed -n 2,17p "$0" >&2; exit 2; }
+[ $# = 1 ] || { sed -n 2,18p "$0" >&2; exit 2; }
 owner=$1
 id -u "$owner" >/dev/null
 for b in ctx ctx-launch ctx-fence; do

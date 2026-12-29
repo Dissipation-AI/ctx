@@ -57,7 +57,7 @@ fn cache() -> PathBuf {
 }
 
 /// Checkouts to build from as they are, instead of what passed CI on GitHub: a folder holding
-/// `ctx`, `ctx-app` and `bro`. For trying unmerged work, and for tests.
+/// `ctx`, `ctx-app`, `bro` and maybe `ctx-tui`. For trying unmerged work, and for tests.
 fn local_checkouts() -> Option<PathBuf> {
     std::env::var_os("CTX_UPDATE_FROM").filter(|f| !f.is_empty()).map(PathBuf::from)
 }
@@ -155,7 +155,7 @@ fn message_value(out: &mut Out, v: serde_json::Value, format: Format) {
 fn words(c: &Commits) -> String {
     let short = |c: &str| c.chars().take(7).collect::<String>();
     let mut w = format!("ctx {}", short(&c.ctx));
-    for (n, c) in [("CTX.app", &c.ctx_app), ("bro", &c.bro)] {
+    for (n, c) in [("CTX.app", &c.ctx_app), ("bro", &c.bro), ("ctx-tui", &c.ctx_tui)] {
         if let Some(c) = c {
             w.push_str(&format!(", {n} {}", short(c)));
         }
@@ -303,7 +303,13 @@ fn prepare() -> Result<Prepared, String> {
         ctx_app = Some(fetch("ctx-app", &src.join("ctx-app"), app_now.as_ref().map(|b| b.commit()))?);
         bro = Some(fetch("bro", &src.join("bro"), None)?);
     }
-    let commits = Commits { ctx, ctx_app, bro };
+    let tui_now = build_of(&places.tui);
+    // (Checkouts of your own may leave it out; what's installed then stays.)
+    let ctx_tui = match local_checkouts() {
+        Some(from) if !from.join("ctx-tui").is_dir() => None,
+        _ => Some(fetch("ctx-tui", &src.join("ctx-tui"), tui_now.as_ref().map(|b| b.commit()))?),
+    };
+    let commits = Commits { ctx, ctx_app, bro, ctx_tui };
     let running = pieces::running();
     let receipt = std::fs::read(places.receipt())
         .ok()
@@ -316,6 +322,10 @@ fn prepare() -> Result<Prepared, String> {
             same(&b.ctx, &commits.ctx) && commits.ctx_app.as_ref().is_some_and(|c| same(b.commit(), c))
         })
         && app.is_some() == app_now.is_some()
+        && commits.ctx_tui.as_ref().is_none_or(|c| {
+            // A ctx that's only CTX.app's own has no folder to put it in.
+            !places.has_ctx() || tui_now.as_ref().is_some_and(|b| same(&b.ctx, &commits.ctx) && same(b.commit(), c))
+        })
         && running.helper.is_none_or(|h| h == HELPER_VERSION);
     if current {
         return Ok(Prepared::UpToDate);
@@ -325,7 +335,7 @@ fn prepare() -> Result<Prepared, String> {
     let ready = std::fs::read(set.join("set.json")).ok().and_then(|b| serde_json::from_slice::<Commits>(&b).ok());
     if ready.as_ref() != Some(&commits) {
         eprintln!("Building {} (a few minutes the first time)...", words(&commits));
-        build(&dir, &src, app.is_some())?;
+        build(&dir, &src, &commits)?;
         eprintln!("Checking the build...");
         let new = dir.join("ready.new");
         stage(&src, &new, &commits)?;
@@ -337,15 +347,18 @@ fn prepare() -> Result<Prepared, String> {
     Ok(Prepared::Ready { set, commits, restart })
 }
 
-fn build(dir: &Path, src: &Path, app: bool) -> Result<(), String> {
+fn build(dir: &Path, src: &Path, commits: &Commits) -> Result<(), String> {
     let log_path = dir.join("build.log");
     let log = std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let ctx = "cd \"$CTX_UPDATE_SRC/ctx\" && cargo build --release --locked";
-    let script = if app {
-        format!("unset CARGO_TARGET_DIR; (cd \"$CTX_UPDATE_SRC/ctx-app\" && cargo xtask bundle) && {ctx}")
-    } else {
-        format!("unset CARGO_TARGET_DIR; {ctx}")
-    };
+    let mut script = String::from("unset CARGO_TARGET_DIR; ");
+    if commits.ctx_app.is_some() {
+        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-app\" && cargo xtask bundle) && ");
+    }
+    if commits.ctx_tui.is_some() {
+        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-tui\" && cargo build --release) && ");
+    }
+    script.push_str(ctx);
     // In a group of its own, so running out of time ends the compilers too.
     use std::os::unix::process::CommandExt;
     // Your login shell knows where cargo and zig are; this process may have been started without it.
@@ -410,6 +423,11 @@ fn stage(src: &Path, set: &Path, commits: &Commits) -> Result<(), String> {
         Command::new("cp").arg("-R").arg(src.join("ctx/integrations/ctx-skills/skills")).arg(set.join("skills")),
     )?;
     let mut programs = vec![set.join("bin/ctx")];
+    if commits.ctx_tui.is_some() {
+        let tui = set.join("bin/ctx-tui");
+        std::fs::copy(src.join("ctx-tui/target/release/ctx-tui"), &tui).map_err(io)?;
+        programs.push(tui);
+    }
     if commits.ctx_app.is_some() {
         let app = set.join("CTX.app");
         run_quiet(Command::new("/usr/bin/ditto").arg(src.join("ctx-app/target/CTX.app")).arg(&app))?;

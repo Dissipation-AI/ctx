@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub struct Places {
     pub ctx: PathBuf,
     pub launch: PathBuf,
+    /// The same tabs in a terminal (the ctx-tui repository).
+    pub tui: PathBuf,
     pub claude_skills: PathBuf,
     pub codex_skills: PathBuf,
     pub brew_path: PathBuf,
@@ -41,6 +43,7 @@ impl Places {
         Places {
             ctx: at("/usr/local/bin/ctx"),
             launch: at("/usr/local/bin/ctx-launch"),
+            tui: at("/usr/local/bin/ctx-tui"),
             claude_skills: at(if mac {
                 "/Library/Application Support/ClaudeCode/.claude/skills"
             } else {
@@ -74,6 +77,11 @@ impl Places {
             .find(|a| a.join("Contents/MacOS/CTX").is_file())
     }
 
+    /// ctx is installed as a file of its own (not a link into CTX.app, which moves with the app).
+    pub fn has_ctx(&self) -> bool {
+        self.ctx.exists() && !self.ctx.is_symlink()
+    }
+
     pub fn receipt(&self) -> PathBuf {
         self.state.join("installed.json")
     }
@@ -90,6 +98,8 @@ pub struct Commits {
     pub ctx_app: Option<String>,
     #[serde(default)]
     pub bro: Option<String>,
+    #[serde(default)]
+    pub ctx_tui: Option<String>,
 }
 
 /// What a program says about itself with `--version`.
@@ -220,6 +230,9 @@ pub fn installed(places: &Places, home: &Path) -> Installed {
     }
     if let Some(app) = places.app(home) {
         file("CTX.app", &app_program(&app), &app);
+    }
+    if places.tui.is_file() {
+        file("ctx-tui", &places.tui, &places.tui);
     }
     let run = running();
     if run.server_protocol.is_some() {
