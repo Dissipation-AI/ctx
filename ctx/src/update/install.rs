@@ -9,7 +9,7 @@
 //! server ends the tab that `sudo ctx update` may have been typed in.
 
 use super::Set;
-use super::pieces::{self, Commits, Places, Running, app_program, build_of, fence_of, test_root};
+use super::pieces::{self, Commits, Places, Running, app_program, build_of, chat_sessions_of, fence_of, test_root};
 use ctx_protocol::{COMMIT, PROTOCOL_VERSION, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -155,7 +155,7 @@ fn put_back(swaps: &[Swap]) -> Result<(), String> {
 struct Install {
     places: Places,
     owner: Owner,
-    /// The built set: `bin/` (maybe with ctx-tui), `skills/`, maybe `CTX.app`, `fence/` and `set.json`.
+    /// The built set: `bin/` (maybe with ctx-tui and ctx-chat-sessions), `skills/`, maybe `CTX.app`, `fence/` and `set.json`.
     set: PathBuf,
     /// The first install (scripts/install.sh): make what isn't there, leave the app and server be.
     first: bool,
@@ -190,6 +190,10 @@ impl Install {
         self.set.join("bin/ctx-tui").is_file()
     }
 
+    fn has_chat_sessions(&self) -> bool {
+        self.set.join("bin/ctx-chat-sessions").is_file()
+    }
+
     fn items(&self, fence: Option<&Path>) -> Result<Vec<Item>, String> {
         let p = &self.places;
         let bin = |n: &str| Source::File(self.set.join("bin").join(n));
@@ -202,6 +206,9 @@ impl Install {
             if self.has_tui() {
                 v.push(Item::new(bin("ctx-tui"), &p.tui, 0o755));
             }
+        }
+        if self.has_chat_sessions() {
+            v.push(Item::new(bin("ctx-chat-sessions"), &p.chat_sessions, 0o755));
         }
         if self.first || p.claude_skills.join(SKILLS[0]).exists() {
             for skills in [&p.claude_skills, &p.codex_skills] {
@@ -347,6 +354,13 @@ impl Install {
             let b = build_of(&program).ok_or(format!("the installed {what} doesn't run"))?;
             if b.ctx != COMMIT || b.protocol != PROTOCOL_VERSION {
                 return Err(format!("the installed {what} is {} (ctx {}), not the new one", b.version, b.ctx));
+            }
+        }
+        if self.has_chat_sessions() {
+            let new = chat_sessions_of(&self.set.join("bin/ctx-chat-sessions"));
+            let now = chat_sessions_of(&self.places.chat_sessions);
+            if now.is_none() || now != new {
+                return Err(format!("the installed ctx-chat-sessions answers as {now:?}, not {new:?}"));
             }
         }
         if self.set.join("fence").is_dir() {
@@ -537,7 +551,8 @@ fn start(args: &[String]) -> Result<i32, String> {
         return Err("installing needs an administrator: sudo ctx update".into());
     }
     let places = Places::new();
-    if places.updates_fence() && Set::read(&set).is_some_and(|s| s.older()) {
+    let optional = places.updates_fence() || places.chat_sessions.is_file();
+    if optional && Set::read(&set).is_some_and(|s| s.older()) {
         println!("The ctx installed until now didn't know every piece there is; gathering them again.");
         return super::as_root(flag("--without-asking"));
     }

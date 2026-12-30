@@ -31,6 +31,10 @@ const SERVICE: &str = "Library/LaunchDaemons/com.ctx-fence.helper.plist";
 /// A stand-in for the program fence, in a set.
 const FENCE: &str = r#"echo '{"version":"0.2.0+eeeeeeeeeeee","helper":6,"running":6}'"#;
 
+/// ctx-chat-sessions, and a stand-in for the new one in a set.
+const CHATS: &str = "usr/local/bin/ctx-chat-sessions";
+const NEW_CHATS: &str = "echo 'ctx-chat-sessions 0.1.0+dddddddddddd'";
+
 impl Computer {
     fn new(s: &Server, old_protocol: u32) -> Computer {
         let (root, set) = (s.dir.join("root"), s.dir.join("set"));
@@ -50,6 +54,8 @@ impl Computer {
         }
         let me = String::from_utf8(Command::new(ctx_bin()).arg("--version").output().unwrap().stdout).unwrap();
         script(&set.join("bin/ctx-tui"), &format!("echo 'ctx-tui{}'", me.trim().trim_start_matches("ctx")));
+        script(&root.join(CHATS), "echo 'ctx-chat-sessions 0.1.0+cccccccccccc'");
+        script(&set.join("bin/ctx-chat-sessions"), NEW_CHATS);
         for skill in ["using-ctx", "interactive-programs"] {
             script(&set.join("skills").join(skill).join("SKILL.md"), "new");
         }
@@ -123,6 +129,24 @@ fn every_piece_changes_and_open_tabs_stay() {
     let (said, code) = c.ctx(&s, &["status"], &[]);
     assert!(code == 0 && said.contains("ctx-tui: ") && said.contains("They match."), "{said}");
     assert!(!MAC || said.contains("fence: 0.2.0+eeeeeeeeeeee"), "{said}");
+    assert!(said.contains("ctx-chat-sessions: 0.1.0+dddddddddddd"), "{said}");
+}
+
+/// A set without ctx-chat-sessions (its repository can't be read from here) leaves it as it is, and
+/// one whose ctx-chat-sessions doesn't run installs nothing.
+#[test]
+fn ctx_chat_sessions_stays_when_there_is_no_new_one_or_a_broken_one() {
+    let s = Server::start("update-chats");
+    let c = Computer::new(&s, PROTOCOL_VERSION);
+    let before = c.files();
+    script(&c.set.join("bin/ctx-chat-sessions"), "exit 1");
+    let (said, code) = c.install(&s, &[], &[]);
+    assert!(code == 1 && said.contains("the installed ctx-chat-sessions answers as None"), "{said}");
+    assert!(c.files() == before);
+    std::fs::remove_file(c.set.join("bin/ctx-chat-sessions")).unwrap();
+    let (said, code) = c.install(&s, &[], &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(c.files()[&c.root.join(CHATS)], before[&c.root.join(CHATS)]);
 }
 
 /// A set without fence (its repository can't be read from here): the rest moves, fence stays, and

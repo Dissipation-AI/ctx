@@ -3,7 +3,7 @@
 // At session start it asks ctx for the session's tab and puts its number in CTX_PARENT_TAB, so a
 // pi that this one spawns (pi's subagent extension runs `pi -p` children) hangs its tabs under it.
 // A pi with no screen of its own (`-p`, `--mode json`) gets a tab showing its transcript; when it
-// saves no session (`--no-session`) this plugin records it where ctx reads it.
+// saves no session (`--no-session`) this plugin records it where ctx-chat-sessions reads it.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -42,7 +42,7 @@ export default function (pi: any) {
       recordTo = reply.record_to;
       try {
         mkdirSync(dirname(recordTo), { recursive: true });
-        // pi's own format, so ctx reads it like any pi session.
+        // pi's own format, so ctx-chat-sessions reads it like any pi session.
         record({ type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd: ctx.cwd });
         const model = ctx.model;
         if (model?.id) record({ type: "model_change", timestamp: new Date().toISOString(), provider: model.provider, modelId: model.id });

@@ -54,7 +54,7 @@ cargo test
 sudo scripts/install.sh "$USER"
 ```
 
-To update everything that's installed (ctx, CTX.app, [ctx-tui](https://github.com/Dissipation-AI/ctx-tui), and fence where it's installed) to the newest versions that passed CI:
+To update everything that's installed (ctx, CTX.app, [ctx-tui](https://github.com/Dissipation-AI/ctx-tui), and fence and ctx-chat-sessions where they're installed) to the newest versions that passed CI:
 
 ```sh
 sudo ctx update            # all together, or nothing changes; open tabs keep running
@@ -95,6 +95,8 @@ ctx remove hooks for claude                  # undo (also with `at`)
 | Cursor CLI | `~/.cursor/hooks.json` (it has no plugin installer) | the project's `.cursor/hooks.json` |
 | pi | `pi install` | `pi install -l` |
 | opencode | a link in `~/.config/opencode/plugins` | a link in the project's `.opencode/plugins` |
+
+Where the program `ctx-chat-sessions` is installed, the hooks for Claude Code, Antigravity, Codex and pi also have it save the session when a turn ends, and a subagent's tab shows its transcript with it. ctx works without it.
 
 New sessions pick it up. The installed hooks call this `ctx` by its full path, and the ctx server
 must be running (launchd starts it). Agents that sandbox their shell (Antigravity, Codex, Cursor

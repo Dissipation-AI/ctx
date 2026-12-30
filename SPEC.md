@@ -650,7 +650,7 @@ window, arranged as a tree.
   started from the agent's shell is in the session tab already, so it nests there with no help.
 - **Subagents get two kinds of tab.** A subagent that runs inside its parent's process (Claude
   Code's Agent tool, Antigravity's `invoke_subagent`) gets a **session tab** that shows its
-  transcript live (`ctx follow session …`, below), named for the session, its type and its id
+  transcript live (ctx-chat-sessions, below), named for the session, its type and its id
   (`Claude 4db0312f Explore a1b2c3`), under the parent's shell tab. Its shell commands run in its
   own **shell tab** under that (`Claude 4db0312f Explore a1b2c3 shell`), with its own copies when
   busy. A subagent that is its own process with no screen (pi's `pi -p` children) gets the same
@@ -662,9 +662,8 @@ window, arranged as a tree.
     `<session transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`. The PreToolUse hook
     notes the agent id with the call's other options, and the shell wrapper routes the command to
     that subagent's shell tab.
-  - Antigravity CLI 1.5: hooks are `PreToolUse`/`PostToolUse` only. A subagent is a conversation
-    of its own; `~/.gemini/antigravity-cli/conversation_summaries.db` gives its
-    `parent_conversation_id`. The hook looks it up on a conversation's first call.
+  - Antigravity CLI: no hook tells of subagents (1.6.4). A subagent is a conversation of its own;
+    `~/.gemini/antigravity-cli/conversation_summaries.db` gives its `parent_conversation_id`. The hook looks it up on a conversation's first call.
   - pi 1.5: no built-in subagents; its example subagent extension spawns `pi --mode json -p
     --no-session`. ctx's pi plugin is loaded in the child too: it sets `CTX_PARENT_TAB` in the
     parent, and in a child with no screen it records the session itself (Sessions, below), since
@@ -696,52 +695,22 @@ CTX_SHELL=db psql app               # a third terminal, state kept between calls
   CTX_SHELL='npm run dev' <command> runs there, ctx read "…" shows its output)`, so an agent learns
   the mechanism without a skill. The `using-ctx` skill documents it too.
 
-### Sessions: one format for every harness
+### Sessions: ctx-chat-sessions
 
-Every harness keeps its sessions in its own format (Claude and pi: JSONL, Codex: JSONL rollouts,
-Antigravity: protobuf rows in SQLite, opencode: its own store). ctx reads them all into one
-format so they can be listed, watched and compared alike.
+Reading harnesses' sessions, and keeping them, is the job of `ctx-chat-sessions`, a program of its own in the private repository of the same name, whose SPEC.md has the format. It has the sentences ctx had (`list sessions`, `show`, `follow` and `export session`) and writes every session to a .chat file in its project. ctx works without it, and it works without ctx. They meet in three places:
 
-- **Format** (`ctx-session` v1, JSON Lines). The first line is the header:
-  `{"type":"session","format":1,"id","harness","harness_version","models":[…],"params":{…},"cwd",
-  "started","ended","parent":{"session","agent_id"},"agent_type","title","source"}`. `params` holds
-  what the harness recorded about how it ran: effort or thinking level, permission mode, tools
-  offered, temperature, system prompt (as text when recorded). Then one line per event, in order:
-  - `{"type":"message","role":"user"|"assistant"|"system","text","t","model"}`
-  - `{"type":"thinking","text","t"}` (when the harness keeps it)
-  - `{"type":"tool_call","id","tool","name","input","t"}`: `name` is the harness's own,
-    `tool` a common kind: `shell`, `read`, `write`, `edit`, `search`, `web`, `agent`, `todo`,
-    `other`.
-  - `{"type":"tool_result","id","output","error":bool,"t"}`
-  - `{"type":"usage","input_tokens","output_tokens","cache_read_tokens","model"}`
-  - `{"type":"subagent","id","agent_type","session"}`: where a subagent was started, with its own
-    session's id.
-  Fields a harness doesn't record are left out, never guessed.
-- **Sentences:**
-  - `ctx list sessions [by <harness>] [at <folder>] [up to <number>]`: newest first, with harness,
-    model, folder, title, size.
-  - `ctx show session "<id>"`: the transcript, readable (user and assistant text, each tool call
-    and a bounded slice of its output). `ctx follow session "<id>"` keeps printing as it grows;
-    subagent session tabs run this.
-  - `ctx export session "<id>"`: the session in the format above.
-  A session is named by its id, a unique prefix of it, or its file's path (any file in a
-  harness's own layout, wherever it is).
-- **Where sessions are.** Each harness's own folder in the account's home, and the homes Paperclip's
-  runner gives a harness for each of its sessions (agy: `~/.paperclip-runtime/paperclip-runner/
-  sessions/*/filesystem/acpx/acpx/*/antigravity-home/`), so a Paperclip run on CTXOS is listed
-  and read like any other (checked 2026-12-20: the PM's hiring run reads whole, prompt, Paperclip
-  tool calls, reasoning and answer).
-- **Recording sessions that aren't saved.** A harness run with no session file (`pi
-  --no-session`) is recorded by ctx's plugin for it, in ctx's own data folder
-  (`<data>/sessions/<harness>/<id>.jsonl`, already in this format).
+- **Subagents' session tabs** run its `follow session`. Where it isn't installed, the tab says in one line what to install.
+- **Saves.** ctx's hooks start `ctx-chat-sessions save new sessions` at the end of a turn, of a subagent and of a session (Claude Code's `Stop`, `SubagentStop` and `SessionEnd`, Antigravity's and Codex's `Stop`, pi's `agent_end` and `session_shutdown`). The harness waits for its hook, so the save is a process of its own that the hook doesn't wait for. It begins two seconds later, because a harness may write a turn's last lines after its hook. Where the program isn't installed, the hooks do nothing. Its own reader knows no Cursor or opencode sessions, so those have no such hook.
+- **Sessions a harness doesn't save.** ctx's plugin for pi records a run without a session file (`pi --no-session`) in ctx's data folder (`<data>/sessions/pi/<id>.jsonl`, in pi's own format), where ctx-chat-sessions reads it.
+
+The program is found on the hook's PATH, else in `/usr/local/bin` or `/usr/bin`. This repository's CI needs nothing of it: the tests use a stand-in.
 
 ### Proof per harness
 
 Every feature in this section and the shell routing above is proven by an end-to-end test against
 the real program for **claude, agy and pi** (codex and opencode where they can be run): its shell
 calls land in the session tab, `CTX_SHELL` reaches a second tab, a subagent (where the harness
-has them) gets its session and shell tabs in the tree, and its sessions list, show and
-export. The tests live in `ctx/tests/harnesses.rs`, need the programs and their logins, and are
+has them) gets its session and shell tabs in the tree. The tests live in `ctx/tests/harnesses.rs`, need the programs and their logins, and are
 run by hand (`cargo test --test harnesses -- --ignored`), with the results recorded in
 `docs/harnesses.md`.
 
@@ -808,10 +777,11 @@ The skills and the starter instructions explain all three.
 
 **Reopening.** `ctx reopen tabs from last session` reopens every tab that was open when the server last stopped (reboot, crash, restart) and hasn't come back. CTX.app's File menu has "Reopen All Tabs from Last Session". Tests cover close then reopen of one tab, of a whole session, and reopening after the server is killed.
 
-**Updates for everyone**. `sudo ctx update` moves every installed piece together: `ctx` and `ctx-launch`, CTX.app with its own copies, ctx-tui, fence with its root helper on a Mac that has it, and the computer-wide skills. All of them change or none does.
+**Updates for everyone**. `sudo ctx update` moves every installed piece together: `ctx` and `ctx-launch`, CTX.app with its own copies, ctx-tui, fence with its root helper on a Mac that has it, ctx-chat-sessions where it is installed, and the computer-wide skills. All of them change or none does.
 - **Why sudo.** `/usr/local/bin/ctx` and the helpers are root's, so every update needs an administrator, not only the helper's. Asking first also means the password comes before anything starts: a cancelled or forgotten prompt leaves nothing half done. ctx itself never asks for a password. Root runs the installer from the set built in your folder, so a program running as you could change it first; that was as true of `sudo scripts/install.sh`.
 - **Which versions.** The newest `main` commit of ctx, ctx-app and ctx-tui whose CI run passed (GitHub's list of the `ci.yml` workflow's successful runs on `main`). ctx-app's and ctx-tui's CI build against the newest ctx that passed. An installed commit of `main` newer than that is kept, not replaced by an older one.
 - **fence** is optional. Its repository, ctx-fence, is private, so it's read with `gh` as you. Without fence, or without access to its repository, the rest is updated and `ctx update` says so. Its own script (`dist/macos/prepare.sh`) signs the helper and writes its launchd service, and `fence version as json` says which build it is and whether its helper answers as the right one. On Linux it's a package, which updates it.
+- **ctx-chat-sessions** is optional and private too, and handled the same way: it is updated where `/usr/local/bin/ctx-chat-sessions` is there. (Its Linux package puts it in `/usr/bin` and updates it.)
 - **A new repository** joins the set in one update: a set gathered by an older ctx, which didn't know it, is gathered again by the new one before anything is installed.
 - **Fetching and building** run as you, never as root, at low priority, in `~/Library/Caches/ctx/update` (`~/.cache/ctx/update` on Linux). The built set is checked before it counts: every program says it's from the right commit and speaks the same protocol, and the new server opens a tab in a folder of its own. A build that takes over 30 minutes is stopped.
 - `ctx update` without sudo does only that part and says what to run. CTX.app does it a minute after launch and daily, at background priority, and shows a banner when a set is ready. Nothing installs by itself.
@@ -819,7 +789,7 @@ The skills and the starter instructions explain all three.
 - **Open tabs** keep running. A server of the same protocol is left alone and moves to the new build when it next restarts, so a change to how it starts `ctx-launch` or `ctx piped-runner` counts as a protocol change. When the protocol changed, the server has to restart: `ctx update` names the busy tabs and asks first (`without asking` skips that; with nobody to ask it changes nothing). It finishes even when the restart ends the tab it was typed in. CTX.app, if open, closes and opens again.
 - `ctx status` lists the installed pieces with their versions and says whether they match and, if not, what to run.
 - A ctx that came with a system package (`/usr/bin/ctx`, as on CTXOS) is updated by that package.
-- `sudo CTX_UPDATE_FROM=<folder> ctx update` installs the commits checked out in `<folder>/ctx`, `ctx-app` and, if they're there, `ctx-tui` and `ctx-fence` instead: for unmerged work and tests. `CTX_UPDATE_ROOT` gives the installer a pretend root (tests).
+- `sudo CTX_UPDATE_FROM=<folder> ctx update` installs the commits checked out in `<folder>/ctx`, `ctx-app` and, if they're there, `ctx-tui`, `ctx-fence` and `ctx-chat-sessions` instead: for unmerged work and tests. `CTX_UPDATE_ROOT` gives the installer a pretend root (tests).
 
 ## ssh
 
