@@ -97,8 +97,6 @@ pub struct Commits {
     #[serde(default)]
     pub ctx_app: Option<String>,
     #[serde(default)]
-    pub bro: Option<String>,
-    #[serde(default)]
     pub ctx_tui: Option<String>,
 }
 
@@ -143,8 +141,6 @@ pub fn parse_version(line: &str) -> Option<Build> {
 pub fn build_of(program: &Path) -> Option<Build> {
     let mut child = Command::new(program)
         .arg("--version")
-        // An older ctx reads it as a sentence, and would ask a language model what was meant.
-        .env("CTX_ASSIST", "off")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

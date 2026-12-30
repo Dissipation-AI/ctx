@@ -21,7 +21,6 @@ The record is the shared memory of everyone who used this machine's terminals.
 - `ctx find "<command or error>" at <project folder> since 7 days ago`: earlier runs, by anyone, open or closed tabs.
 - `ctx read last 10 commands in "<tab>"`: what was run, exit statuses, times. Add `up to 40 lines` to cap each output.
 - `ctx list closed tabs`, then `ctx reopen tab 40`: same name, folder and environment.
-- `ctx ask "<question>" about tab 212`: an answer with the exact supporting lines, when reading would cost many tokens.
 
 Cite what you found as `tab 212, command 14`, so the user and later agents can open it.
 

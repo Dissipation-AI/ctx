@@ -2,7 +2,7 @@
 //! `ctx mcp` returns it to the agent.
 
 use crate::client::{self, Connection};
-use crate::{ask, instructions, integrations, launchers, update};
+use crate::{instructions, integrations, launchers, update};
 use ctx_cli::parse::{self, Command, Format, Sentence};
 use ctx_cli::render::{self, Style};
 use ctx_cli::{grammar, help};
@@ -140,48 +140,28 @@ pub(crate) fn structured(v: &serde_json::Value, format: Format) -> String {
 fn not_parsed(args: &[String], e: parse::ParseError) -> Out {
     let format = format_in(args);
     let mut out = Out::default();
-    let (explanation, suggestion, by_model) = match &e.suggestion {
-        Some(s) => (None, Some(s.clone()), false),
-        None => match ask::assist(args, &e.message, &open_tab_names()) {
-            Some((explanation, suggestion)) => (Some(explanation), suggestion, true),
-            None => (None, None, false),
-        },
-    };
     match format {
         Format::Json | Format::Toon => {
             let v = with_schema(serde_json::json!({
                 "error": "not_a_valid_command",
                 "message": e.message,
-                "explanation": explanation,
-                "suggestion": suggestion,
+                "suggestion": e.suggestion,
             }));
             out.line(structured(&v, format));
         }
-        Format::Text => {
-            let mut msg = e.message.clone();
-            match (&suggestion, by_model) {
-                (Some(s), false) => {
-                    if !msg.ends_with(':') {
-                        msg.push_str(" Did you mean:");
-                    }
-                    out.err(format!("{msg}\n  {s}"));
+        Format::Text => match &e.suggestion {
+            Some(s) => {
+                let mut msg = e.message.clone();
+                if !msg.ends_with(':') {
+                    msg.push_str(" Did you mean:");
                 }
-                (Some(s), true) => {
-                    out.err(format!("That isn't a valid ctx command. Did you mean something like:\n  {s}\n(Suggested by your language model. Nothing was run.)"));
-                    if let Some(x) = explanation.filter(|x| !x.is_empty()) {
-                        out.err(x);
-                    }
-                }
-                (None, true) => {
-                    out.err(format!("That isn't a valid ctx command. {}", explanation.unwrap_or_default()));
-                    out.err("(Explained by your language model. Nothing was run.) `ctx help` lists every sentence.");
-                }
-                (None, false) => {
-                    out.err(msg);
-                    out.err("`ctx help` lists every sentence.");
-                }
+                out.err(format!("{msg}\n  {s}"));
             }
-        }
+            None => {
+                out.err(e.message);
+                out.err("`ctx help` lists every sentence.");
+            }
+        },
     }
     out.ctx_error = true;
     out.code(1)
@@ -200,22 +180,6 @@ fn completion_tabs() -> Out {
         }
     }
     out
-}
-
-fn open_tab_names() -> Vec<String> {
-    let Ok(mut c) = Connection::open_quiet() else { return Vec::new() };
-    match c.request(&Envelope { sentence: "ctx list tabs".into(), request: Request::ListTabs }) {
-        Ok(Response::Ok(Output::Tabs(list))) => list
-            .windows
-            .iter()
-            .flat_map(|w| w.tabs.iter())
-            .map(|t| match &t.name {
-                Some(n) => format!("tab {} \"{n}\"", t.number),
-                None => format!("tab {}", t.number),
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 /// Print an answer; `of` is the account whose server gave it, when it isn't this one's own.
@@ -328,7 +292,6 @@ fn execute(s: Sentence, caller: Caller) -> Out {
         Command::ListAgents => crate::accounts::list(format),
         Command::Agent(c) => crate::accounts::run(c, s.canonical, caller == Caller::Cli),
         Command::Session(c) => crate::sessions::run(c, format),
-        Command::Ask { question, about, within_ms } => ask::run(&question, about, within_ms, format),
         Command::Mcp => {
             if caller == Caller::Mcp {
                 out.err("Already serving MCP.");

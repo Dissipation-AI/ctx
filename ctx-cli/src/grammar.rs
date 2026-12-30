@@ -38,8 +38,6 @@ pub enum Kind {
     Name,
     /// `"Dev server" is idle`, `"Dev server" shows "text"`, `"Dev server" is quiet for 2 seconds`.
     Condition,
-    /// A tab, or `all tabs`.
-    TabOrAllTabs,
     /// A program path.
     Program,
 }
@@ -64,7 +62,6 @@ impl Kind {
             Kind::Agent => "claude|codex|gemini|antigravity|cursor|pi|opencode|agents",
             Kind::Name => "\"<name>\"",
             Kind::Condition => "\"<tab>\" is idle|shows \"<text>\"|is quiet for <duration>",
-            Kind::TabOrAllTabs => "\"<tab>\" or all tabs",
             Kind::Program => "<program>",
         }
     }
@@ -89,7 +86,6 @@ pub enum P {
     WithoutAsking,
     WithoutWaiting,
     ThenPress,
-    About,
     For,
     Position,
     AllowingAnyArguments,
@@ -274,32 +270,6 @@ pub const VERBS: &[Verb] = &[
             (
                 "ctx find \"deploy\" at ~/code/site by claude since 30 days ago",
                 "…narrowed by folder, by who ran the command, and by date.",
-            ),
-        ],
-        hidden: false,
-    },
-    Verb {
-        name: "ask",
-        group: Group::Seeing,
-        summary: "Have a language model read a tab and answer with the exact lines that support it.",
-        object: Object::Kind(Kind::Text),
-        order: &[
-            O,
-            Ph(ph(P::About, &["about"], Kind::TabOrAllTabs, "which tab, or all tabs")),
-            Ph(ph(P::At, &["at"], Kind::Folder, "with all tabs: only tabs in this folder")),
-            Ph(ph(P::By, &["by"], Kind::Who, "with all tabs: only tabs with commands by me or an agent")),
-            Ph(ph(P::Since, &["since"], Kind::Time, "with all tabs: only tabs active after this time")),
-            Ph(ph(P::Within, &["within"], Kind::Duration, "time limit (default 1 minute)")),
-            Ph(AS),
-        ],
-        examples: &[
-            (
-                "ctx ask \"where did this session discover why the auth test fails?\" about tab 212",
-                "A short answer plus the exact, checked lines that support it.",
-            ),
-            (
-                "ctx ask \"which command fixed the build?\" about all tabs at ~/code/site since 7 days ago",
-                "Ask about several tabs at once.",
             ),
         ],
         hidden: false,

@@ -1,7 +1,6 @@
 //! `ctx`: the CLI (`ctx <sentence>`) and the server (`ctx server`) in one binary.
 
 mod accounts;
-mod ask;
 mod attach;
 mod bridge;
 mod client;

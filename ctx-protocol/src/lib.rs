@@ -26,7 +26,7 @@ use std::io::{self, Read, Write};
 /// Bump it also when the running server and a newly installed `ctx-launch` or `ctx piped-runner`
 /// wouldn't understand each other: after an update a server of the same protocol keeps running and
 /// starts the new ones.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 /// The commit this was built from (12 digits; `unknown` outside a git checkout).
 pub const COMMIT: &str = env!("CTX_COMMIT");
 /// The version and the commit: `0.1.0+7797c961665c`.
@@ -391,15 +391,6 @@ pub enum Request {
         tab: u64,
     },
 
-    /// Full records of commands, for `ctx ask`: every command of the tab with its output lines.
-    Records {
-        tab: TabRef,
-    },
-    /// Several tabs' records at once (`ask about all tabs …`): matching tab numbers.
-    MatchingTabs {
-        filter: Filter,
-        limit: u32,
-    },
     /// From a scoped launcher: who ran the command in the tab that this process belongs to.
     WhoRan {
         pid: i32,
@@ -527,7 +518,6 @@ pub enum Output {
     Records(CommandOutputs),
     History(HistoryLines),
     TabMatches(TabMatches),
-    TabNumbers(Vec<u64>),
     RanBy(RanBy),
     Starters(StarterList),
     Processes(ProcessList),
@@ -1131,7 +1121,6 @@ impl Output {
             Output::Ran(v) => serde_json::to_value(v),
             Output::Waited(v) => serde_json::to_value(v),
             Output::Attached(v) => serde_json::to_value(v),
-            Output::TabNumbers(v) => serde_json::to_value(serde_json::json!({ "tabs": v })),
             Output::RanBy(v) => serde_json::to_value(v),
             Output::History(v) => serde_json::to_value(v),
             Output::TabMatches(v) => serde_json::to_value(v),
@@ -1280,8 +1269,6 @@ mod tests {
             Request::Attach { tab: tab.clone(), columns: 80, rows: 24 },
             Request::Subscribe { tabs: vec![1, 2] },
             Request::Input { tab: 1, input: AppInput::Key { key: "ctrl-c".into(), text: None } },
-            Request::Records { tab: tab.clone() },
-            Request::MatchingTabs { filter, limit: 10 },
             Request::WhoRan { pid: 99 },
             Request::Restart { without_asking: true },
         ];

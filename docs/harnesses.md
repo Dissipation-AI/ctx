@@ -8,10 +8,10 @@ One server per account (3227af0), installed on the Mac: Claude Code, Antigravity
 
 ## 2026-12-05
 
-| Harness | Version | Shell in session tab | `CTX_SHELL` terminal | Subagent tabs | Sessions (list, show, export blind, review) |
+| Harness | Version | Shell in session tab | `CTX_SHELL` terminal | Subagent tabs | Sessions (list, show, export) |
 |---|---|---|---|---|---|
 | Claude Code | 2.1.337, haiku | pass (test) | pass (test) | pass (test): session tab follows the transcript, its own shell tab | pass |
-| Antigravity | 1.5.25 | pass (test) | pass (test) | pass (test): subagent session tab and its shell tab | pass (review: Gemini 3.8 Flash, 12 s) |
+| Antigravity | 1.5.25 | pass (test) | pass (test) | pass (test): subagent session tab and its shell tab | pass |
 | pi | Gemini 3.8 Flash | pass (test) | pass (test) | headless child (`pi -p`, how pi's subagent extension starts children): pass (test) | pass |
 | Codex, opencode | | not run (optional) | | | Codex reader written from the rollout format, not checked on real files |
 
