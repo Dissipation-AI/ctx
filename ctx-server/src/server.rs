@@ -303,12 +303,14 @@ pub fn run() -> Result<(), String> {
 
 fn exec_self(exe: &std::path::Path) -> io::Error {
     use std::os::unix::process::CommandExt;
+    sys::file_limit(false);
     std::process::Command::new(exe).arg("server").exec()
 }
 
 impl Server {
     fn start() -> Result<Server, String> {
         crate::fence::confine_server().map_err(|e| format!("couldn't put the server inside its fences: {e}"))?;
+        sys::raise_file_limit();
         let paths = Paths::resolve(sys::user_temp_dir(), sys::uid(), &sys::home());
         for d in [&paths.data, &paths.runtime, &paths.tabs()] {
             private_folder(d).map_err(|e| format!("couldn't create {}: {e}", d.display()))?;
@@ -3924,9 +3926,12 @@ impl Server {
         {
             use std::os::unix::process::CommandExt;
             // Its own session, as the asker's program was: the server's signals aren't its.
-            // SAFETY: setsid is async-signal-safe.
+            // SAFETY: setsid and setrlimit are async-signal-safe.
             unsafe {
-                cmd.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+                cmd.pre_exec(|| {
+                    sys::file_limit(false);
+                    if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+                });
             }
         }
         match cmd.spawn() {

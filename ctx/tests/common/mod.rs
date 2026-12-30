@@ -82,8 +82,10 @@ impl Server {
     }
 
     pub fn spawn(&mut self) {
-        let mut cmd = Command::new(ctx_bin());
-        cmd.arg("server")
+        // `TEST_FILES`: how many files the server may have open when it starts.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "[ -z \"$TEST_FILES\" ] || ulimit -Sn \"$TEST_FILES\"; exec \"$0\" server"])
+            .arg(ctx_bin())
             .stdout(Stdio::null())
             .stderr(Stdio::from(std::fs::File::create(self.dir.join("server.log")).unwrap()));
         self.envs(&mut cmd);
