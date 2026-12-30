@@ -10,7 +10,8 @@
 # Afterwards `sudo ctx update` moves everything installed to the newest version together, and adds
 # ctx-tui, the same tabs in a terminal for ssh logins.
 # Undo: sudo scripts/install.sh --remove
-# Agents' accounts are fence's, a program of its own (the ctx-fence repository). ctx works without it.
+# Two programs of their own that ctx works without: fence, for agents' accounts (the ctx-fence
+# repository), and ctx-chat-sessions, which reads and keeps agents' sessions.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,7 +37,7 @@ if [ "${1:-}" = --remove ]; then
     echo "Removed ctx."
     exit 0
 fi
-[ $# = 1 ] || { sed -n 2,13p "$0" >&2; exit 2; }
+[ $# = 1 ] || { sed -n 2,14p "$0" >&2; exit 2; }
 owner=$1
 id -u "$owner" >/dev/null
 for b in ctx ctx-launch; do

@@ -11,7 +11,7 @@ use crate::exec::{Caller, Out, message};
 use ctx_cli::parse::Format;
 use ctx_protocol::with_schema;
 use install::Owner;
-use pieces::{Commits, Places, app_program, build_of, fence_of};
+use pieces::{Commits, Places, app_program, build_of, chat_sessions_of, commit_in, fence_of};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -57,13 +57,13 @@ fn cache() -> PathBuf {
 }
 
 /// Checkouts to build from as they are, instead of what passed CI on GitHub: a folder holding
-/// `ctx`, `ctx-app` and maybe `ctx-tui` and `ctx-fence`. For trying unmerged work, and for tests.
+/// `ctx`, `ctx-app` and maybe `ctx-tui`, `ctx-fence` and `ctx-chat-sessions`. For trying unmerged work, and for tests.
 fn local_checkouts() -> Option<PathBuf> {
     std::env::var_os("CTX_UPDATE_FROM").filter(|f| !f.is_empty()).map(PathBuf::from)
 }
 
 /// The repositories this ctx makes a set from.
-const REPOS: &[&str] = &["ctx", "ctx-app", "ctx-tui", "ctx-fence"];
+const REPOS: &[&str] = &["ctx", "ctx-app", "ctx-tui", "ctx-fence", "ctx-chat-sessions"];
 
 /// `set.json`, in a set's folder.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -183,7 +183,9 @@ fn message_value(out: &mut Out, v: serde_json::Value, format: Format) {
 fn words(c: &Commits) -> String {
     let short = |c: &str| c.chars().take(7).collect::<String>();
     let mut w = format!("ctx {}", short(&c.ctx));
-    for (n, c) in [("CTX.app", &c.ctx_app), ("ctx-tui", &c.ctx_tui), ("fence", &c.fence)] {
+    for (n, c) in
+        [("CTX.app", &c.ctx_app), ("ctx-tui", &c.ctx_tui), ("fence", &c.fence), ("ctx-chat-sessions", &c.chat_sessions)]
+    {
         if let Some(c) = c {
             w.push_str(&format!(", {n} {}", short(c)));
         }
@@ -262,15 +264,15 @@ fn in_login_shell(script: &str) -> Command {
     c
 }
 
-/// The repository only those invited can read. gh, logged in as you, asks for it.
-const PRIVATE: &str = "ctx-fence";
+/// The repositories only those invited can read. gh, logged in as you, asks for them.
+const PRIVATE: &[&str] = &["ctx-fence", "ctx-chat-sessions"];
 
 /// The newest commit on the repository's `main` whose CI run passed.
 fn newest_passed(repo: &str) -> Result<String, String> {
     let path = format!(
         "repos/Dissipation-AI/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1"
     );
-    let body = if repo == PRIVATE {
+    let body = if PRIVATE.contains(&repo) {
         // (What a login shell says of its own comes first.)
         run_quiet(in_login_shell("gh api \"$CTX_ASK\"").env("CTX_ASK", &path))
             .map(|said| said[said.find('{').unwrap_or(0)..].to_string())
@@ -304,7 +306,7 @@ fn fetch(repo: &str, folder: &Path, installed: Option<&str>) -> Result<String, S
         let passed = newest_passed(repo)?;
         let url = format!("https://github.com/Dissipation-AI/{repo}.git");
         let main = "+refs/heads/main:refs/remotes/origin/main";
-        let got = if repo == PRIVATE {
+        let got = if PRIVATE.contains(&repo) {
             let gh = "git -c credential.helper= -c credential.helper=\"!gh auth git-credential\"";
             let script = format!("{gh} -C \"$CTX_INTO\" fetch -q \"$CTX_ASK\" \"{main}\"");
             run_quiet(
@@ -329,6 +331,15 @@ fn fetch(repo: &str, folder: &Path, installed: Option<&str>) -> Result<String, S
     git(folder, &["checkout", "-q", "--detach", "-f", &commit])
         .map_err(|e| format!("couldn't check out {repo}: {e}"))?;
     Ok(commit)
+}
+
+/// [`fetch`] a piece the rest works without: when it can't be had, what's installed of it stays.
+fn fetch_optional(name: &str, repo: &str, src: &Path, installed: Option<&str>) -> Option<String> {
+    let got = match local_checkouts() {
+        Some(from) if !from.join(repo).is_dir() => Err(format!("there's no {repo} in {}", from.display())),
+        _ => fetch(repo, &src.join(repo), installed),
+    };
+    got.map_err(|e| eprintln!("{name} stays as it is, and the rest is updated: {e}")).ok()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -379,22 +390,30 @@ fn prepare() -> Result<Prepared, String> {
             eprintln!("fence, which keeps agents' accounts, isn't installed; updating the rest.");
             None
         }
-        Some(from) if !from.join("ctx-fence").is_dir() => {
-            eprintln!("fence stays as it is: there's no ctx-fence in {}.", from.display());
-            None
-        }
-        _ => fetch("ctx-fence", &src.join("ctx-fence"), fence_now.as_ref().map(|f| f.commit()))
-            .map_err(|e| eprintln!("fence stays as it is, and the rest is updated: {e}"))
-            .ok(),
+        _ => fetch_optional("fence", "ctx-fence", &src, fence_now.as_ref().map(|f| f.commit())),
     };
-    let commits = Commits { ctx, ctx_app, ctx_tui, fence };
+    let chats_now = chat_sessions_of(&places.chat_sessions);
+    let chat_sessions = if places.chat_sessions.is_file() {
+        fetch_optional("ctx-chat-sessions", "ctx-chat-sessions", &src, chats_now.as_deref().map(commit_in))
+    } else {
+        // (Its package, on Linux, puts it in /usr/bin and updates it.)
+        if !Path::new("/usr/bin/ctx-chat-sessions").is_file() {
+            eprintln!("ctx-chat-sessions, which keeps agents' sessions, isn't installed; updating the rest.");
+        }
+        None
+    };
+    let commits = Commits { ctx, ctx_app, ctx_tui, fence, chat_sessions };
     let running = pieces::running();
     let receipt = std::fs::read(places.receipt())
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| serde_json::from_value::<Commits>(v["commits"].clone()).ok());
-    // (A fence that can't be fetched is no reason to install the rest again.)
-    let receipt = receipt.map(|r| Commits { fence: commits.fence.as_ref().and(r.fence), ..r });
+    // (An optional piece that can't be fetched is no reason to install the rest again.)
+    let receipt = receipt.map(|r| Commits {
+        fence: commits.fence.as_ref().and(r.fence),
+        chat_sessions: commits.chat_sessions.as_ref().and(r.chat_sessions),
+        ..r
+    });
     let current = receipt.as_ref() == Some(&commits)
         && !places.journal().exists()
         && (!places.ctx.exists() || ctx_now.as_ref().is_some_and(|b| same(&b.ctx, &commits.ctx)))
@@ -408,7 +427,8 @@ fn prepare() -> Result<Prepared, String> {
         })
         && commits.fence.as_ref().is_none_or(|c| {
             fence_now.as_ref().is_some_and(|f| same(f.commit(), c) && f.running.is_none_or(|r| r == f.helper))
-        });
+        })
+        && commits.chat_sessions.as_ref().is_none_or(|c| chats_now.as_deref().is_some_and(|v| same(commit_in(v), c)));
     if current {
         return Ok(Prepared::UpToDate);
     }
@@ -441,6 +461,9 @@ fn build(dir: &Path, src: &Path, commits: &Commits) -> Result<(), String> {
     }
     if commits.fence.is_some() {
         script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-fence\" && cargo build --release --locked) && ");
+    }
+    if commits.chat_sessions.is_some() {
+        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-chat-sessions\" && cargo build --release --locked) && ");
     }
     script.push_str(ctx);
     // In a group of its own, so running out of time ends the compilers too.
@@ -527,6 +550,14 @@ fn stage(src: &Path, set: &Path, commits: &Commits) -> Result<(), String> {
         let f = fence_of(&to.join("fence")).ok_or("the new fence doesn't run")?;
         if !same(f.commit(), commit) {
             return Err(format!("the new fence is {}, not {commit}", f.version));
+        }
+    }
+    if let Some(commit) = &commits.chat_sessions {
+        let to = set.join("bin/ctx-chat-sessions");
+        std::fs::copy(src.join("ctx-chat-sessions/target/release/ctx-chat-sessions"), &to).map_err(io)?;
+        let v = chat_sessions_of(&to).ok_or("the new ctx-chat-sessions doesn't run")?;
+        if !same(commit_in(&v), commit) {
+            return Err(format!("the new ctx-chat-sessions is {v}, not {commit}"));
         }
     }
     let mut protocols = Vec::new();

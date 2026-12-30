@@ -24,6 +24,8 @@ pub struct Places {
     pub old_fence: PathBuf,
     pub helper: PathBuf,
     pub helper_service: PathBuf,
+    /// ctx-chat-sessions, which keeps agents' sessions (its own repository).
+    pub chat_sessions: PathBuf,
     /// Root's notes about the installed set: the receipt, the journal, the log, the lock.
     pub state: PathBuf,
     root: Option<PathBuf>,
@@ -56,6 +58,7 @@ impl Places {
             old_fence: at("/usr/local/bin/ctx-fence"),
             helper: at("/Library/PrivilegedHelperTools/ctx-fence"),
             helper_service: at("/Library/LaunchDaemons/com.ctx-fence.helper.plist"),
+            chat_sessions: at("/usr/local/bin/ctx-chat-sessions"),
             state: at(if mac { "/Library/Application Support/ctx" } else { "/var/lib/ctx" }),
             root,
         }
@@ -108,6 +111,14 @@ pub struct Commits {
     /// None: this computer has no fence, or its repository (private) can't be read from here.
     #[serde(default)]
     pub fence: Option<String>,
+    /// None: likewise.
+    #[serde(default)]
+    pub chat_sessions: Option<String>,
+}
+
+/// The commit in a version: `0.1.0+7797c961665c`.
+pub fn commit_in(version: &str) -> &str {
+    version.split_once('+').map_or("", |v| v.1)
 }
 
 /// What a program says about itself with `--version`.
@@ -132,7 +143,7 @@ pub struct Fence {
 
 impl Fence {
     pub fn commit(&self) -> &str {
-        self.version.split_once('+').map_or("", |v| v.1)
+        commit_in(&self.version)
     }
 }
 
@@ -141,9 +152,16 @@ pub fn fence_of(program: &Path) -> Option<Fence> {
     serde_json::from_slice(&o.stdout).ok()
 }
 
+/// The version in `ctx-chat-sessions --version`: `ctx-chat-sessions 0.1.0+7797c961665c`.
+pub fn chat_sessions_of(program: &Path) -> Option<String> {
+    let o = Command::new(program).arg("--version").stdin(Stdio::null()).output().ok()?;
+    let said = String::from_utf8_lossy(&o.stdout).trim().strip_prefix("ctx-chat-sessions ")?.to_string();
+    said.contains('+').then_some(said)
+}
+
 impl Build {
     pub fn commit(&self) -> &str {
-        self.version.split_once('+').map_or("", |v| v.1)
+        commit_in(&self.version)
     }
 }
 
@@ -274,6 +292,14 @@ pub fn installed(places: &Places, home: &Path) -> Installed {
             version: run.fence.as_ref().map(|f| f.version.clone()),
             protocol: None,
             path: Some(if old_fence { &places.helper } else { &places.fence }.display().to_string()),
+        });
+    }
+    if places.chat_sessions.is_file() {
+        pieces.push(Piece {
+            piece: "ctx-chat-sessions",
+            version: chat_sessions_of(&places.chat_sessions),
+            protocol: None,
+            path: Some(places.chat_sessions.display().to_string()),
         });
     }
     let advice = advice(&files, &run, places.journal().exists(), old_fence);

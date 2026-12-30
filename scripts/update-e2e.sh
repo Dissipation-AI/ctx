@@ -1,7 +1,8 @@
 #!/bin/bash
 # `sudo ctx update` for real: installs an older build, updates it, and checks the versions of ctx,
 # CTX.app (when ../ctx-app is built), ctx-tui (when ../ctx-tui is there), the server, and fence with
-# its root helper (when ../ctx-fence is built; ctx-fence's own CI runs this so); then a commit that
+# its root helper (when ../ctx-fence is built; ctx-fence's own CI runs this so), and
+# ctx-chat-sessions (when ../ctx-chat-sessions is built, as in its own CI); then a commit that
 # doesn't build, a fence whose helper doesn't work, and one that has to restart the server, typed in
 # a tab that the restart ends. For CI's Macs, where sudo needs no password: it replaces the installed
 # ctx, so it refuses to run anywhere else. Build first: cargo build --release (and, for the app,
@@ -30,6 +31,8 @@ tui=""
 if [ -d "$here/../ctx-tui" ]; then tui=1; repos="$repos ctx-tui"; fi
 fence=""
 if [ -x "$here/../ctx-fence/target/release/fence" ]; then fence=1; repos="$repos ctx-fence"; fi
+chats=""
+if [ -x "$here/../ctx-chat-sessions/target/release/ctx-chat-sessions" ]; then chats=1; repos="$repos ctx-chat-sessions"; fi
 for r in $repos; do
     git clone -q "$here/../$r" "$work/$r"
     # The updater's builds start from this checkout's, so each takes less time.
@@ -58,6 +61,7 @@ if [ $fence ]; then
     sudo "$here/../ctx-fence/scripts/install.sh" "$USER"
     signature=$(codesign -d -r- /Library/PrivilegedHelperTools/ctx-fence 2>&1 | grep designated)
 fi
+if [ $chats ]; then sudo "$here/../ctx-chat-sessions/scripts/install.sh"; fi
 if [ $app ]; then
     ditto "$here/../ctx-app/target/CTX.app" /Applications/CTX.app
     open /Applications/CTX.app
@@ -84,7 +88,15 @@ if [ $fence ]; then
     echo >> "$work/ctx-fence/README.md"
     newfence=$(commit ctx-fence "A newer fence")
 fi
+if [ $chats ]; then
+    echo >> "$work/ctx-chat-sessions/README.md"
+    newchats=$(commit ctx-chat-sessions "A newer ctx-chat-sessions")
+fi
 update || die "the update failed"
+if [ $chats ]; then
+    [[ $(ctx-chat-sessions --version) == *"+$newchats" ]] ||
+        die "ctx-chat-sessions isn't $newchats: $(ctx-chat-sessions --version)"
+fi
 if [ $tui ]; then
     # Not installed before: the update adds it.
     [[ $(ctx-tui --version) == *"+$newtui (ctx $new,"* ]] || die "ctx-tui isn't $newtui: $(ctx-tui --version)"
@@ -128,6 +140,15 @@ says=$(fence version as json)
 matches || die "the pieces don't match"
 if [ $app ]; then pgrep -x CTX > /dev/null || die "CTX.app didn't open again"; fi
 git -C "$work/ctx-fence" revert --no-edit HEAD > /dev/null
+fi
+
+if [ $chats ]; then
+step "A ctx-chat-sessions that can't be had: it stays, and the rest is updated"
+mv "$work/ctx-chat-sessions" "$work/away"
+says=$(update 2>&1) || die "the update failed: $says"
+[[ $says == *"ctx-chat-sessions stays as it is"* ]] || die "it didn't say so: $says"
+[[ $(ctx-chat-sessions --version) == *"+$newchats" ]] || die "it's gone: $(ctx-chat-sessions --version)"
+mv "$work/away" "$work/ctx-chat-sessions"
 fi
 
 step "Another protocol: it says the server has to restart, and does so only when told"
