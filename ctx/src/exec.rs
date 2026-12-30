@@ -43,6 +43,8 @@ pub enum Caller {
     Cli,
     /// `ctx mcp`: no terminal, no prompts.
     Mcp,
+    /// `ctx hook claude-shell`, in place of an agent's shell: as for `Mcp`.
+    Shell,
 }
 
 /// The folder this runs in, under the name the shell reached it by (as `pwd` prints it), which is
@@ -227,7 +229,7 @@ fn execute(s: Sentence, caller: Caller) -> Out {
     let mut out = Out::default();
     match s.command {
         Command::RunServer => {
-            if caller == Caller::Mcp {
+            if caller != Caller::Cli {
                 out.err("The server is started by launchd, not by an agent.");
                 return out.code(1);
             }
@@ -260,7 +262,7 @@ fn execute(s: Sentence, caller: Caller) -> Out {
         Command::Update { without_asking } => update::run(without_asking, format, caller),
         Command::Server(req) => server_request(s.canonical, req, format, caller),
         Command::Attach { tab } => {
-            if caller == Caller::Mcp {
+            if caller != Caller::Cli {
                 out.err("attach connects a terminal to a tab; agents use run, type, press and read instead.");
                 return out.code(1);
             }
@@ -292,7 +294,7 @@ fn execute(s: Sentence, caller: Caller) -> Out {
         Command::ListAgents => crate::accounts::list(format),
         Command::Agent(c) => crate::accounts::run(c, s.canonical, caller == Caller::Cli),
         Command::Mcp => {
-            if caller == Caller::Mcp {
+            if caller != Caller::Cli {
                 out.err("Already serving MCP.");
                 return out.code(1);
             }
@@ -312,7 +314,7 @@ fn server_request(sentence: String, mut req: Request, format: Format, caller: Ca
     if let Request::Run { command, .. } = &mut req
         && command.is_empty()
     {
-        if caller == Caller::Mcp || std::io::stdin().is_terminal() {
+        if caller != Caller::Cli || std::io::stdin().is_terminal() {
             out.err("Which command? Put it in quotes: ctx run in \"<tab>\" \"<command>\" (or pipe a script in).");
             return out.code(1);
         }
@@ -324,7 +326,11 @@ fn server_request(sentence: String, mut req: Request, format: Format, caller: Ca
         *command = text.trim_end_matches('\n').to_string();
     }
     let is_restart = matches!(req, Request::Restart { .. });
-    let kind = if caller == Caller::Mcp { ClientKind::Mcp } else { ClientKind::Cli };
+    let kind = match caller {
+        Caller::Cli => ClientKind::Cli,
+        Caller::Mcp => ClientKind::Mcp,
+        Caller::Shell => ClientKind::Shell,
+    };
     let mut conn = match Connection::open(kind) {
         Ok(c) => c,
         Err(client::NoServer(m)) => return no_server(&m, format),

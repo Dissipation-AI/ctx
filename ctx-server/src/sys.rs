@@ -293,6 +293,177 @@ pub struct ProcInfo {
     pub start_us: u64,
 }
 
+/// A process, told apart from a later one that gets the same number.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Process {
+    pub pid: i32,
+    /// When it started, in a form that stays the same however the clock is set.
+    start: String,
+}
+
+/// What can be told about a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Life {
+    Running,
+    /// It has ended; its number may be another process's now.
+    Ended,
+    /// The OS doesn't say.
+    Unknown,
+}
+
+impl Process {
+    pub fn of(pid: i32) -> Option<Process> {
+        start_of(pid).ok().map(|start| Process { pid, start })
+    }
+
+    pub fn life(&self) -> Life {
+        match start_of(self.pid) {
+            Ok(start) if start == self.start => Life::Running,
+            Ok(_) | Err(Life::Ended) => Life::Ended,
+            Err(_) => Life::Unknown,
+        }
+    }
+}
+
+/// On macOS, the time of day recorded when the process started.
+#[cfg(target_os = "macos")]
+fn start_of(pid: i32) -> Result<String, Life> {
+    match proc_info(pid) {
+        Some(p) => Ok(p.start_us.to_string()),
+        // SAFETY: signal 0 only checks.
+        None if unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Err(Life::Ended)
+        }
+        None => Err(Life::Unknown),
+    }
+}
+
+/// On Linux, which boot of the machine, and how long after it the process started.
+#[cfg(target_os = "linux")]
+fn start_of(pid: i32) -> Result<String, Life> {
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let boot = BOOT.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_string()
+    });
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| {
+        // (ESRCH: it ended between the opening and the reading.)
+        let ended = e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH);
+        if ended { Life::Ended } else { Life::Unknown }
+    })?;
+    let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+    match (fields.first(), fields.get(19)) {
+        // Ended, and waiting for its parent to notice.
+        (Some(&("Z" | "X")), _) => Err(Life::Ended),
+        (_, Some(ticks)) => Ok(format!("{boot} {ticks}")),
+        _ => Err(Life::Unknown),
+    }
+}
+
+/// Tells when processes end, any process of this account and not only children: the kernel says so
+/// (kqueue's `NOTE_EXIT`, Linux's pidfd), through one descriptor the [`Poller`] can wait on.
+pub struct Exits {
+    fd: OwnedFd,
+    #[cfg(target_os = "macos")]
+    watched: std::collections::HashSet<i32>,
+    #[cfg(target_os = "linux")]
+    watched: std::collections::HashMap<i32, OwnedFd>,
+}
+
+impl Exits {
+    pub fn new() -> io::Result<Exits> {
+        // SAFETY: plain syscalls; the new descriptor is owned at once.
+        #[cfg(target_os = "macos")]
+        let fd = unsafe { OwnedFd::from_raw_fd(cvt(libc::kqueue())?) };
+        // SAFETY: as above.
+        #[cfg(target_os = "linux")]
+        let fd = unsafe { OwnedFd::from_raw_fd(cvt(libc::epoll_create1(libc::EPOLL_CLOEXEC))?) };
+        set_cloexec_nonblock(fd.as_raw_fd(), false)?;
+        Ok(Exits { fd, watched: Default::default() })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// Watch a process. `Running`: [`Exits::ended`] will name it. `Unknown`: it can't be watched.
+    pub fn watch(&mut self, p: &Process) -> Life {
+        if p.life() == Life::Ended {
+            return Life::Ended;
+        }
+        match self.register(p.pid) {
+            // The number may have changed hands just before.
+            Ok(()) if p.life() == Life::Ended => Life::Ended,
+            Ok(()) => Life::Running,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Life::Ended,
+            Err(_) => Life::Unknown,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn register(&mut self, pid: i32) -> io::Result<()> {
+        if self.watched.contains(&pid) {
+            return Ok(());
+        }
+        // SAFETY: a zeroed kevent is valid.
+        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        ev.ident = pid as usize;
+        ev.filter = libc::EVFILT_PROC;
+        ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        ev.fflags = libc::NOTE_EXIT;
+        // SAFETY: one valid change, no events asked for.
+        cvt(unsafe { libc::kevent(self.fd(), &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) })?;
+        self.watched.insert(pid);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn register(&mut self, pid: i32) -> io::Result<()> {
+        if self.watched.contains_key(&pid) {
+            return Ok(());
+        }
+        // SAFETY: plain syscalls; the new descriptor (close-on-exec by itself) is owned at once.
+        unsafe {
+            let fd = OwnedFd::from_raw_fd(cvt(libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int)?);
+            let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: pid as u64 };
+            cvt(libc::epoll_ctl(self.fd(), libc::EPOLL_CTL_ADD, fd.as_raw_fd(), &mut ev))?;
+            self.watched.insert(pid, fd);
+        }
+        Ok(())
+    }
+
+    /// The watched processes that have ended since the last call. Doesn't wait.
+    pub fn ended(&mut self) -> Vec<i32> {
+        let mut out = Vec::new();
+        loop {
+            #[cfg(target_os = "macos")]
+            // SAFETY: zeroed kevents are valid, and the call fills at most as many as it's given.
+            let got: Vec<i32> = unsafe {
+                let mut evs: [libc::kevent; 16] = std::mem::zeroed();
+                let now: libc::timespec = std::mem::zeroed();
+                let n = libc::kevent(self.fd(), std::ptr::null(), 0, evs.as_mut_ptr(), evs.len() as _, &now);
+                evs[..n.max(0) as usize].iter().map(|e| e.ident as i32).collect()
+            };
+            #[cfg(target_os = "linux")]
+            // SAFETY: as above.
+            let got: Vec<i32> = unsafe {
+                let mut evs: [libc::epoll_event; 16] = std::mem::zeroed();
+                let n = libc::epoll_wait(self.fd(), evs.as_mut_ptr(), evs.len() as _, 0);
+                evs[..n.max(0) as usize].iter().map(|e| e.u64 as i32).collect()
+            };
+            if got.is_empty() {
+                return out;
+            }
+            for pid in got {
+                // (On Linux this closes its pidfd, which takes it out of the epoll.)
+                self.watched.remove(&pid);
+                out.push(pid);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn c_chars(buf: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = buf.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
@@ -438,7 +609,10 @@ pub fn all_processes() -> Vec<ProcInfo> {
 
 /// The processes under `root` (not `root` itself), in tree order with their depth below it.
 pub fn descendants(root: i32) -> Vec<(ProcInfo, usize)> {
-    let all = all_processes();
+    descendants_among(&all_processes(), root)
+}
+
+fn descendants_among(all: &[ProcInfo], root: i32) -> Vec<(ProcInfo, usize)> {
     let mut out = Vec::new();
     fn walk(all: &[ProcInfo], parent: i32, depth: usize, out: &mut Vec<(ProcInfo, usize)>) {
         let mut kids: Vec<&ProcInfo> = all.iter().filter(|p| p.ppid == parent && p.pid != parent).collect();
@@ -450,8 +624,22 @@ pub fn descendants(root: i32) -> Vec<(ProcInfo, usize)> {
             }
         }
     }
-    walk(&all, root, 0, &mut out);
+    walk(all, root, 0, &mut out);
     out
+}
+
+/// What runs in a tab besides its shell: everything under the shell, and everything else in its
+/// terminal session (a job whose parent has ended). `launch` is the tab's `ctx-launch`, the shell's
+/// parent.
+pub fn beside_the_shell(launch: i32) -> Vec<i32> {
+    let all = all_processes();
+    let Some(shell) = all.iter().find(|p| p.ppid == launch).map(|p| p.pid) else { return Vec::new() };
+    let mut pids: Vec<i32> = descendants_among(&all, shell).into_iter().map(|(p, _)| p.pid).collect();
+    // SAFETY: getsid only looks up a number.
+    pids.extend(all.iter().map(|p| p.pid).filter(|p| *p != shell && unsafe { libc::getsid(*p) } == shell));
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 /// The chain of parents from `pid` up to launchd (pid 1 excluded), nearest first.
@@ -759,4 +947,34 @@ unsafe extern "C" {
 pub fn release_free_memory() -> usize {
     // SAFETY: a null zone means all zones; goal 0 means as much as possible.
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_end_of_a_process_is_told_and_its_number_alone_doesnt_name_it() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        let p = Process::of(pid).unwrap();
+        assert_eq!(p.life(), Life::Running);
+        // Another process had this number before: that one has ended.
+        let earlier = Process { pid, start: "earlier".into() };
+        let mut exits = Exits::new().unwrap();
+        assert_eq!((earlier.life(), exits.watch(&earlier)), (Life::Ended, Life::Ended));
+        assert_eq!((exits.watch(&p), exits.watch(&p)), (Life::Running, Life::Running));
+        let mut poller = Poller::new();
+        poller.add(exits.fd(), 7, false);
+        assert!(poller.wait(Duration::from_millis(50)).unwrap().is_empty() && exits.ended().is_empty());
+        child.kill().unwrap();
+        // Known before its parent has noticed (`wait`).
+        assert_eq!(poller.wait(Duration::from_secs(10)).unwrap(), [(7, true, false)]);
+        assert_eq!(exits.ended(), [pid]);
+        assert!(poller.wait(Duration::from_millis(50)).unwrap().is_empty() && exits.ended().is_empty());
+        child.wait().unwrap();
+        assert_eq!((p.life(), exits.watch(&p)), (Life::Ended, Life::Ended));
+        assert_eq!(Process::of(pid), None);
+    }
 }

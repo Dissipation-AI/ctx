@@ -839,10 +839,19 @@ fn claude_subagents_and_ctx_shell_get_their_own_tabs() {
             && at(sub) < at(&format!("{sub} shell")),
         "{names:?}"
     );
-    // SubagentStop: the transcript tab stops following and says so.
+    // SubagentStop: the transcript tab stops following and says so, and closes with the shell tab.
+    let numbers = [tab(sub), tab(&format!("{sub} shell"))].map(|t| t.unwrap()["number"].to_string());
     let stop = serde_json::json!({"hook_event_name": "SubagentStop", "session_id": session, "agent_id": agent, "agent_type": "Explore"});
     s.ctx_with(&env, &["hook", "claude"], Some(&stop.to_string())).ok();
-    screen_shows(&s, sub, "[session finished]");
+    let started = std::time::Instant::now();
+    while tab(sub).is_some() || tab(&format!("{sub} shell")).is_some() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{}", s.ctx(&["list", "tabs"]).stdout);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for (n, text) in numbers.iter().zip(["[session finished]", "from-subagent"]) {
+        let record = s.ctx(&["read", "everything", "in", "tab", n]).ok().stdout.clone();
+        assert!(record.contains(text), "{record}");
+    }
     // Without the program, the tab says what to install.
     if !["/usr/local/bin", "/usr/bin"].iter().any(|d| Path::new(d).join("ctx-chat-sessions").exists()) {
         let mut start = start;

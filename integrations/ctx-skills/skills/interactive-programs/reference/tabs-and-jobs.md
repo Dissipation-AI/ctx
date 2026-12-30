@@ -31,7 +31,7 @@ ctx run in "Fetch - data" 'wait; tail -n 3 $S/fetch-*.log' within 30 minutes
 - Use this for a batch of similar short jobs. Something you or the user will watch, stop or restart (a server, a training run) gets its own tab instead, where its output, exit status and ctrl-c belong to it alone.
 - **Rescuing a job you started in the foreground:** `ctx press ctrl-z in "<tab>"` suspends it and frees the prompt, then `ctx run in "<tab>" 'bg; jobs'` lets it carry on in the background. If the line was a list (`a; b`), zsh runs `b` straight away once `a` is suspended.
 - `kill %1` stops job 1; `fg` brings it back to the front (then the tab is busy again).
-- `nohup` and `disown` are rarely needed: the tab's shell doesn't end with your session. Jobs started with `&` do end when the tab is closed.
+- `nohup` and `disown` are rarely needed: when your session ends, a tab stays open until what runs in it has ended, jobs started with `&` included. Closing the tab yourself (`ctx close`) ends them.
 
 ## Several terminals at once
 

@@ -20,11 +20,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub mod sessions;
+use sessions::{Session, Sessions};
+
 const LISTENER: usize = 0;
 const SIGNALS: usize = 1;
 const TAB_KEY_BASE: usize = 1 << 40;
 /// The socket another account connects to (see `Paths::drive_socket`).
 const DRIVE_LISTENER: usize = TAB_KEY_BASE - 1;
+/// Processes that ended (`sessions.rs`).
+const EXITS: usize = TAB_KEY_BASE - 2;
 /// How long a viewer has to do what an agent handed it.
 const HAND_WITHIN: Duration = Duration::from_secs(30);
 const ZSHENV: &str = include_str!("../../shell/zsh/.zshenv");
@@ -131,6 +136,8 @@ struct Client {
     out_fds: Vec<(usize, OwnedFd)>,
     hello: Option<Hello>,
     identity: Identity,
+    /// The agent's session it acts for, if it does.
+    session: Option<sys::Process>,
     mode: Mode,
     /// A reply is pending (run, wait).
     waiting: bool,
@@ -198,6 +205,9 @@ struct LastSession {
     tabs: Vec<u64>,
     /// Their windows: number, name and tab order.
     windows: Vec<(u64, Option<String>, Vec<u64>)>,
+    /// The agents' sessions they belonged to.
+    #[serde(default)]
+    sessions: BTreeMap<u64, Session>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -258,6 +268,8 @@ pub struct Server {
     relieved_at: i64,
     /// `ctx type` log lines waiting to see the text on screen before it's logged.
     unconfirmed: Vec<Unconfirmed>,
+    /// Closes agents' tabs when their sessions end.
+    sessions: Sessions,
 }
 
 /// Text an agent typed, logged once it shows on screen. Text that never shows (a password
@@ -347,6 +359,9 @@ impl Server {
         poller.add(listener.as_raw_fd(), LISTENER, false);
         poller.add(sig_r.as_raw_fd(), SIGNALS, false);
 
+        let sessions = Sessions::new().map_err(|e| format!("couldn't watch for processes that end: {e}"))?;
+        poller.add(sessions.fd(), EXITS, false);
+
         let index = Index::open(&paths.index()).map_err(|e| format!("couldn't open the index: {e}"))?;
         let activity = ActivityLog::open(&paths.activity_log());
 
@@ -395,6 +410,7 @@ impl Server {
             piping: None,
             relieved_at: 0,
             unconfirmed: Vec::new(),
+            sessions,
         };
         server.make_folders();
         server.listen_for_others();
@@ -429,6 +445,11 @@ impl Server {
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
         }
+        // Tabs whose agent's session ended while no server ran would have closed: they stay closed.
+        let sessions = self.recorded_sessions();
+        let stays_closed = |n: &u64| self.config.close_tabs_of_ended_agents && sessions.get(n).is_some_and(|s| s.over);
+        state.reopen.retain(|n| !stays_closed(n));
+        state.last_open.retain(|n| !stays_closed(n));
         let boot = sys::boot_time_secs() * 1000;
         let mut interrupted: Vec<(u64, i64)> = Vec::new();
         for t in self.index.open_tabs().unwrap_or_default() {
@@ -443,7 +464,9 @@ impl Server {
                     let _ = self.index.finish_command(t.number, c.number, None, at.max(c.started_ms));
                 }
             }
-            interrupted.push((t.number, at));
+            if !stays_closed(&t.number) {
+                interrupted.push((t.number, at));
+            }
         }
         // The last session: what was open when the server stopped, however it stopped.
         let mut last: Vec<u64> = state.last_open.clone();
@@ -456,6 +479,7 @@ impl Server {
                 .filter(|(_, _, tabs)| tabs.iter().any(|t| last.contains(t)))
                 .cloned()
                 .collect(),
+            sessions: sessions.iter().filter(|(n, _)| last.contains(n)).map(|(n, s)| (*n, s.clone())).collect(),
         };
         if let Ok(b) = serde_json::to_vec(&session) {
             let _ = std::fs::write(self.paths.last_session(), b);
@@ -485,9 +509,11 @@ impl Server {
                 }
                 None => self.new_window(None),
             };
+            self.sessions.opening = sessions.get(&n).cloned();
             if let Err(e) = self.reopen_tab(n, window, Some(reason), "you") {
                 eprintln!("ctx server: couldn't reopen tab {n}: {}", e.message);
             }
+            self.sessions.opening = None;
         }
         // Places of other accounts' tabs: their servers kept running, or will say they're gone.
         for (w, name, tabs) in &state.windows {
@@ -532,6 +558,8 @@ impl Server {
                     LISTENER => self.accept(Reach::Own),
                     DRIVE_LISTENER => self.accept(Reach::Drive),
                     SIGNALS => self.on_signal(),
+                    // Read below, in `close_ended_sessions`.
+                    EXITS => {}
                     k if k >= TAB_KEY_BASE => {
                         let n = (k - TAB_KEY_BASE) as u64;
                         if readable {
@@ -552,6 +580,7 @@ impl Server {
                 }
             }
             self.timers();
+            self.close_ended_sessions();
             self.send_screen_updates();
             self.flush_all_clients();
         }
@@ -795,6 +824,7 @@ impl Server {
                             out_fds: Vec::new(),
                             hello: None,
                             identity: Identity::unknown(),
+                            session: None,
                             mode: Mode::Requests,
                             waiting: false,
                             close_after_flush: false,
@@ -1048,12 +1078,14 @@ impl Server {
                 identity.is_agent |= !identity.person;
                 identity.principal = Some(name);
             }
+            let session = self.session_of(pid, hello.kind, &identity);
             let app = hello.kind == ClientKind::App;
             // CTX.app is the person at the keyboard, whoever launched it; an agent's account can't
             // claim to be it.
             let is_app = app && (identity.principal.is_none() || identity.person);
             if let Some(c) = self.clients.get_mut(&key) {
                 c.identity = identity;
+                c.session = session;
                 c.identity.is_app = is_app;
                 if is_app {
                     c.identity.is_agent = false;
@@ -1242,6 +1274,7 @@ impl Server {
                 Request::ListCommands { .. }
                     | Request::Read { .. }
                     | Request::CloseTab { .. }
+                    | Request::SessionOver { .. }
                     // CTX.app's own traffic is answered in order, never held.
                     | Request::Input { .. }
                     | Request::SetLook { .. }
@@ -1272,7 +1305,10 @@ impl Server {
         if let Some(c) = self.clients.get_mut(&key) {
             c.waiting = true;
         }
+        self.note_use(key, target, &env.request);
+        self.sessions.opening = self.clients.get(&key).and_then(|c| c.session.clone()).map(Session::of);
         let handled = self.handle(key, env.request);
+        self.sessions.opening = None;
         match handled {
             Handled::Reply(r) => self.reply(key, r),
             Handled::Deferred => {}
@@ -1291,6 +1327,8 @@ impl Server {
             | Request::Run { tab, .. }
             | Request::Type { tab, .. }
             | Request::Press { tab, .. }
+            | Request::Follow { tab, .. }
+            | Request::SessionOver { tab }
             | Request::Wait { tab, .. }
             | Request::Show { tab }
             | Request::Attach { tab, .. } => tab,
@@ -1310,11 +1348,19 @@ impl Server {
         }
         let me = sys::username();
         // These act as this account outside any tab, or arrange its own windows.
-        matches!(r, Request::RunPiped { .. } | Request::Piped { .. } | Request::Place { .. } | Request::Hand { .. })
-            .then(|| {
-                let m = format!("Only programs of the account \"{me}\" itself may ask its ctx server for that.");
-                ErrorReply::new(ErrorKind::NotAllowed, m)
-            })
+        matches!(
+            r,
+            Request::RunPiped { .. }
+                | Request::Piped { .. }
+                | Request::Place { .. }
+                | Request::Hand { .. }
+                | Request::Follow { .. }
+                | Request::SessionOver { .. }
+        )
+        .then(|| {
+            let m = format!("Only programs of the account \"{me}\" itself may ask its ctx server for that.");
+            ErrorReply::new(ErrorKind::NotAllowed, m)
+        })
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1517,6 +1563,8 @@ impl Server {
             }
             Request::Type { tab, text, then_press } => self.type_text(key, &tab, &text, then_press),
             Request::Press { tab, keys } => self.press(key, &tab, &keys),
+            Request::Follow { tab, command } => self.follow(key, &tab, command),
+            Request::SessionOver { tab } => self.session_over(key, &tab),
             Request::Wait { tab, until, within_ms } => self.wait(key, &tab, until, within_ms),
             Request::Show { tab } => self.show(key, &tab),
             Request::Attach { tab, columns, rows } => self.attach(key, &tab, columns, rows),
@@ -2270,6 +2318,8 @@ impl Server {
             location: format!("{}@{}", sys::username(), sys::hostname()),
             opened_by: reopen.as_ref().map(|r| r.opened_by.clone()).unwrap_or_else(|| opened_by.to_string()),
             parent: reopen.as_ref().and_then(|r| r.parent),
+            session: None,
+            upkeep: Default::default(),
             opened_ms: reopen.as_ref().map(|r| r.opened_ms).unwrap_or(now),
             master,
             launch_pid: pid,
@@ -2359,6 +2409,9 @@ impl Server {
         let _ = tab.log.flush();
         self.poller.add(tab.fd(), TAB_KEY_BASE + number as usize, false);
         self.tabs.insert(number, tab);
+        if piping.is_none() {
+            self.begin_session(number);
+        }
         if let Some(w) = self.windows.iter_mut().find(|w| w.number == window) {
             w.tabs.push(number);
         }
@@ -2782,6 +2835,12 @@ impl Server {
             if self.tabs.contains_key(&n) || !self.paths.tab_log(n).exists() {
                 continue;
             }
+            // Back to the agent it was, unless that has ended since: then it would only close again.
+            let of = session.sessions.get(&n).cloned().map(Session::checked);
+            if self.config.close_tabs_of_ended_agents && of.as_ref().is_some_and(|s| s.over) {
+                continue;
+            }
+            self.sessions.opening = of;
             let window = self.reopen_window(key, n, &session);
             match self.reopen_tab(n, window, Some("last session".into()), &by) {
                 Ok(o) => reopened.push(o.tab.unwrap_or(n)),
@@ -3572,6 +3631,9 @@ impl Server {
         match msg {
             StreamIn::Handed { id, result } => self.viewer_answered(key, id, result),
             StreamIn::Bytes(b) => {
+                if !sessions::only_reports(&b) {
+                    self.keep_for_person(n);
+                }
                 let by = self.typist(key);
                 if b.contains(&b'\r') {
                     self.enter_pressed(n);
@@ -3641,6 +3703,9 @@ impl Server {
     }
 
     fn app_input(&mut self, key: usize, n: u64, input: AppInput) -> Handled {
+        if matches!(input, AppInput::Key { .. } | AppInput::Text(_) | AppInput::Paste(_)) {
+            self.keep_for_person(n);
+        }
         let by = self.typist(key);
         let Some(t) = self.tabs.get_mut(&n) else {
             return err(ErrorKind::NoSuchTab, format!("Tab {n} isn't open."));
@@ -3812,6 +3877,7 @@ impl Server {
 
     fn broadcast_tabs(&mut self) {
         self.save_layout();
+        self.save_sessions();
         let apps: Vec<usize> =
             self.clients.iter().filter(|(_, c)| matches!(c.mode, Mode::App(_))).map(|(k, _)| *k).collect();
         // Tabs that end because the server stops aren't closed: an app keeps them until it's back.
@@ -4036,6 +4102,7 @@ impl Server {
         self.release_enter(n, false);
         self.confirm_typed(Some(n));
         if fx.prompt {
+            self.note_first_prompt(n);
             self.replay_starting(false);
         }
         self.flush_tab(n);
@@ -4370,6 +4437,7 @@ impl Server {
     }
 
     fn shutdown(&mut self) {
+        self.sessions_at_stop();
         let state = SavedState {
             reopen: if self.restart { self.tabs.keys().copied().collect() } else { Vec::new() },
             windows: self.windows.iter().map(|w| (w.number, w.name.clone(), w.tabs.clone())).collect(),

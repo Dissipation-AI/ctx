@@ -78,6 +78,10 @@ impl Paths {
     pub fn layout(&self) -> PathBuf {
         self.data.join("layout.json")
     }
+    /// The agents' sessions the open tabs belong to, as of the last change.
+    pub fn tab_sessions(&self) -> PathBuf {
+        self.data.join("tab-sessions.json")
+    }
     /// The tabs that were open when the server last stopped, and their windows.
     pub fn last_session(&self) -> PathBuf {
         self.data.join("last-session.json")
@@ -138,6 +142,8 @@ pub struct Config {
 
     pub run_max_lines: u32,
     pub agent_window_name: String,
+    /// Close an agent's tabs when its session ends (each once nothing runs in it).
+    pub close_tabs_of_ended_agents: bool,
 
     /// Programs that are agents: the activity log names them, and `ctx` called from one counts
     /// as an agent's call.
@@ -222,6 +228,7 @@ impl Default for Config {
             ssh_integration_skip: Vec::new(),
             run_max_lines: 400,
             agent_window_name: "Agents".into(),
+            close_tabs_of_ended_agents: true,
             agent_programs: AGENT_PROGRAMS.iter().map(|s| s.to_string()).collect(),
             folders: Folders::default(),
             app: toml::Table::new(),
@@ -315,6 +322,7 @@ ssh_integration = true
 ssh_integration_skip = []
 run_max_lines = 400
 agent_window_name = "Agents"
+close_tabs_of_ended_agents = true
 "#;
         let c = Config::parse(text).unwrap();
         assert!(c.env_excluded("GITHUB_TOKEN"));

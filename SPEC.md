@@ -654,8 +654,7 @@ window, arranged as a tree.
   (`Claude 4db0312f Explore a1b2c3`), under the parent's shell tab. Its shell commands run in its
   own **shell tab** under that (`Claude 4db0312f Explore a1b2c3 shell`), with its own copies when
   busy. A subagent that is its own process with no screen (pi's `pi -p` children) gets the same
-  pair. A subagent's tabs stay open when it finishes (its session tab says so), to be read later;
-  they're closed like any other tab.
+  pair. A subagent's tabs close when it finishes (below).
 - **How ctx learns about subagents, per harness** (verified 2026-12-05):
   - Claude Code 2.1: `SubagentStart` and `SubagentStop` hooks give `agent_id` and `agent_type`;
     every `PreToolUse` inside a subagent carries the same `agent_id`. The transcript is
@@ -669,6 +668,23 @@ window, arranged as a tree.
     parent, and in a child with no screen it records the session itself (Sessions, below), since
     `--no-session` saves nothing.
 - **CTX.app's overview** (⌘⇧O) draws the same tree: window → tab → child tabs → processes.
+
+### When an agent's session ends
+
+Its tabs close (`close_tabs_of_ended_agents`). An open tab costs a shell, a launcher and two open files, and the record stays without it: `list closed tabs`, `find`, `read` and `reopen` work as for any closed tab. A resumed session gets a new tab of the same name.
+
+- **A tab belongs to the harness process of the session that opened it.** The server finds the harness when a client connects, among the processes that started the client:
+  - For a hook, the nearest ancestor that isn't a shell. Harnesses start hooks directly or through a shell, so no list of names is needed. The harness is then known until it ends, and any `ctx` it starts later is its too.
+  - For a `ctx` command with no hook before it, a program named in `agent_programs`.
+  - In a tab, the session the tab belongs to.
+  - `ctx mcp` stands for itself: it serves one session and ends with it.
+- **The kernel says when the harness has ended**, killed or not: kqueue's `NOTE_EXIT`, Linux's pidfd. A process is known by its number and its start time, so a number used again isn't the harness.
+- **A session can end while its process goes on.** Hooks say so: Claude Code's `SubagentStop` and `SessionEnd` (`/clear`, a resumed other session), pi's `session_shutdown`. The session's tab and those under it are then treated as if the process had ended. Antigravity, Codex, Cursor and opencode have no such hook that ctx uses: their tabs close when the program ends.
+- **A tab closes once nothing runs in it**: no command, and nothing behind the prompt (`server &`). A REPL or an ssh session left open counts as running. What the shell's own startup files left running doesn't count. A transcript shown in a subagent's tab is stopped.
+- **People's tabs stay.** Typing in an agent's tab, or running something in it with `ctx` from outside any agent, makes it the person's. A tab on screen (CTX.app, ctx-tui, `ctx attach`) closes when they look away.
+- **A tab whose harness can't be found or seen never closes this way**: one opened through another account's connection, or by a program the server can't trace. An agent with its own account has its own server, which sees its harness. An agent that works on another machine through ssh has a local tab like any other; a tab it opens in that machine's ctx belongs to no harness there and stays.
+- **Another session that runs something in an ended session's tab takes it over.**
+- **A server that restarts reads whose the tabs were** (`tab-sessions.json`, written as it changes). Tabs whose harness ended meanwhile stay closed, also what ran in them, since the restart stopped it. The rest are watched again.
 
 ### Picking one of your terminals: `CTX_SHELL`
 
@@ -1118,6 +1134,7 @@ ssh_integration_skip = []          # host patterns, e.g. ["router", "*.prod"]
 # agents
 run_max_lines = 400                # run has no default time limit
 agent_window_name = "Agents"
+close_tabs_of_ended_agents = true  # false: an agent's tabs stay open when its session ends
 
 # the CTX folders: made when the server starts, CTX_AGENTS, CTX_CONTEXT and CTX_WORKSPACES in every tab
 [folders]

@@ -234,6 +234,9 @@ pub struct Tab {
     pub opened_by: String,
     /// The tab this one is a child of (`open tab under`).
     pub parent: Option<u64>,
+    /// The agent's session it belongs to and closes with (`server/sessions.rs`). `None`: a person's.
+    pub session: Option<crate::server::sessions::Session>,
+    pub upkeep: crate::server::sessions::Upkeep,
     pub opened_ms: i64,
     pub master: OwnedFd,
     pub launch_pid: i32,
