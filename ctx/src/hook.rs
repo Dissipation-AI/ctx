@@ -79,7 +79,7 @@ pub struct Place {
     /// A subagent of the session: (its session tab's name, its shell tab's name). With no session
     /// tab name for the parent (`tab` empty), the subagent's tabs hang under `under` directly.
     pub subagent: Option<(String, String)>,
-    /// The session a newly opened subagent session tab follows (`ctx follow session …`).
+    /// The session a newly opened subagent session tab follows (`ctx-chat-sessions follow session …`).
     pub follow: Option<String>,
 }
 
@@ -257,9 +257,9 @@ pub fn session_tab_folder(
     None
 }
 
-/// Start `ctx follow session "<session>"` in tab `tab`, without waiting.
+/// Show the transcript of `session` in tab `tab` as it grows, without waiting.
 fn follow_in(conn: &mut Connection, tab: &str, session: &str) {
-    let command = format!("{} follow session {}", ctx_program(), shell_quote(session));
+    let command = crate::chats::follow_command(session);
     let _ = conn.request(&Envelope {
         sentence: format!("ctx run in \"{tab}\" {} without waiting", shell_quote(&command)),
         request: Request::Run {
@@ -349,6 +349,11 @@ pub fn claude() -> Out {
         }
         Some("SubagentStop") => {
             claude_subagent_stop(&input);
+            crate::chats::save_soon();
+            return out;
+        }
+        Some("Stop" | "SessionEnd") => {
+            crate::chats::save_soon();
             return out;
         }
         _ => {}
@@ -713,9 +718,16 @@ fn plugin_place(prefix: &str, session: &str, headless: bool, label: Option<Strin
 
 /// A plugin harness's session starting (`{"event": "start"}`): its tabs, and the number of the tab
 /// its own children hang under (`parent_tab`); for a session the harness doesn't save, where to
-/// record it (`record_to`). Ending (`{"event": "end"}`): a headless session's transcript tab stops
+/// record it (`record_to`). A turn's end (`{"event": "turn_end"}`): what's new is saved. The
+/// session's end (`{"event": "end"}`): that too, and a headless session's transcript tab stops
 /// following.
 fn plugin_event(prefix: &str, harness: &str, input: &Value) -> Value {
+    if matches!(str_at(input, "event"), Some("turn_end" | "end")) {
+        crate::chats::save_soon();
+    }
+    if str_at(input, "event") == Some("turn_end") {
+        return json!({});
+    }
     let session = str_at(input, "session_id").unwrap_or("");
     let headless = input.get("headless").and_then(Value::as_bool).unwrap_or(false);
     let (parent, place) = plugin_place(prefix, session, headless, None);
@@ -808,6 +820,11 @@ fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 pub fn codex() -> Out {
     let mut out = Out::default();
     let input = stdin_json();
+    if str_at(&input, "hook_event_name") == Some("Stop") {
+        crate::chats::save_soon();
+        out.line("{}");
+        return out;
+    }
     let tool_input = &input["tool_input"];
     if str_at(&input, "tool_name") != Some("Bash") {
         return out;
@@ -948,7 +965,21 @@ pub fn rewrite_antigravity(input: &Value, tab: &str, tab_folder: &str) -> Option
 /// approval, so every reply is `ask`: prompt as usual, honouring what they've already allowed.
 const ASK: &str = "ask";
 
-/// Antigravity's PreToolUse hook.
+/// A subagent's conversation in Antigravity: its parent's id and what kind of agent it is, from
+/// Antigravity's own summaries.
+fn antigravity_parent(home: &std::path::Path, conversation: &str) -> Option<(String, String)> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let _ = c.busy_timeout(Duration::from_millis(500));
+    let sql = "select parent_conversation_id, agent_name from conversation_summaries where conversation_id = ?1";
+    let (parent, agent): (String, String) =
+        c.query_row(sql, [conversation], |r| Ok((r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default()))).ok()?;
+    let agent = if agent.is_empty() { "subagent".to_string() } else { agent };
+    (!parent.is_empty()).then_some((parent, agent))
+}
+
+/// Antigravity's PreToolUse and Stop hooks.
 pub fn antigravity() -> Out {
     let mut out = Out::default();
     let mut text = String::new();
@@ -956,6 +987,11 @@ pub fn antigravity() -> Out {
         Ok(_) => serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
         Err(_) => Value::Null,
     };
+    if str_at(&input, "hookEventName") == Some("Stop") {
+        crate::chats::save_soon();
+        out.line(json!({ "decision": "stop" }).to_string());
+        return out;
+    }
     if antigravity_command(&input).is_none() {
         out.line(json!({ "decision": ASK }).to_string());
         return out;
@@ -974,15 +1010,13 @@ pub fn antigravity() -> Out {
     let (label, _) = split_ctx_shell(antigravity_command(&input).unwrap_or(""));
     // A subagent's conversation names its parent in Antigravity's summaries.
     let home = ctx_server::sys::home();
-    let parent = ctx_sessions::antigravity::summary(std::path::Path::new(&home), conversation)
-        .and_then(|s| s.parent.map(|p| (p, s.agent_name)));
-    let (tab, place) = match parent {
+    let (tab, place) = match antigravity_parent(std::path::Path::new(&home), conversation) {
         Some((parent, agent)) => {
             let parent_tab = antigravity_tab_name(&parent);
             let place = Place {
                 label,
                 under: parent_tab_from_env(),
-                subagent: Some(subagent_tabs(&parent_tab, agent.as_deref().unwrap_or("subagent"), conversation)),
+                subagent: Some(subagent_tabs(&parent_tab, &agent, conversation)),
                 follow: Some(conversation.to_string()),
             };
             (parent_tab, place)

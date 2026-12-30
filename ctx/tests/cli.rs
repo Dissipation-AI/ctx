@@ -3,6 +3,8 @@
 mod common;
 
 use common::Server;
+use std::path::Path;
+use std::time::Duration;
 
 #[test]
 fn run_read_wait_and_exit_statuses() {
@@ -700,15 +702,60 @@ fn child_tabs_stay_under_their_parent() {
 
 /// The tree a Claude session makes: its shell tab under the tab Claude runs in, a `CTX_SHELL`
 /// terminal under that, and for a subagent a tab following its transcript with its own shell tab.
+/// A stand-in for ctx-chat-sessions (a program of its own, which ctx's CI doesn't have): it writes
+/// down what it's asked and by which process, and follows a session until ctrl-c. Returns the PATH
+/// it's on, and what it writes.
+fn stand_in_for_chat_sessions(s: &Server) -> (String, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, asked) = (s.home.join("bin"), s.home.join("asked"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("ctx-chat-sessions");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = follow ] || exit 0\ntrap 'echo \"[session finished]\"; exit' INT\necho \"following $3\"\nwhile :; do sleep 0.1; done\n",
+        asked.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (format!("{}:/usr/bin:/bin", dir.display()), asked)
+}
+
+#[test]
+fn the_end_of_a_turn_starts_a_save_and_nobody_waits_for_it() {
+    let s = Server::start("chat-saves");
+    let (path, asked) = stand_in_for_chat_sessions(&s);
+    let claude = |event: &str| serde_json::json!({"hook_event_name": event, "session_id": "abc", "agent_id": "a1"});
+    let calls = [
+        ("claude", claude("Stop"), ""),
+        ("claude", claude("SubagentStop"), ""),
+        ("claude", claude("SessionEnd"), ""),
+        (
+            "antigravity",
+            serde_json::json!({"hookEventName": "Stop", "conversationId": "abc"}),
+            "{\"decision\":\"stop\"}\n",
+        ),
+        ("codex", claude("Stop"), "{}\n"),
+        ("pi", serde_json::json!({"event": "turn_end"}), "{}\n"),
+        ("pi", serde_json::json!({"event": "end", "session_id": "abc"}), "{}\n"),
+    ];
+    for (n, (agent, input, reply)) in calls.iter().enumerate() {
+        let start = std::time::Instant::now();
+        let o = s.ctx_with(&[("PATH", &path)], &["hook", agent], Some(&input.to_string()));
+        assert_eq!(o.ok().stdout, *reply, "{agent} {input}");
+        assert!(start.elapsed() < Duration::from_millis(1500), "{agent} waited {:?}", start.elapsed());
+        let said = || std::fs::read_to_string(&asked).unwrap_or_default();
+        while said().lines().count() <= n && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(said(), "save new sessions\n".repeat(n + 1), "{agent} {input}");
+    }
+}
+
 #[test]
 fn claude_subagents_and_ctx_shell_get_their_own_tabs() {
     let s = Server::start("subagents");
     s.ctx(&["open", "tab", "named", "Where Claude runs"]).ok();
     let session = "abc12345-xyz";
-    let project = s.home.join(".claude/projects/-w");
-    std::fs::create_dir_all(project.join(session).join("subagents")).unwrap();
-    let transcript = project.join(format!("{session}.jsonl"));
-    std::fs::write(&transcript, "").unwrap();
+    let transcript = s.home.join(".claude/projects/-w").join(format!("{session}.jsonl"));
     let env = [("CLAUDE_CODE_SESSION_ID", session), ("CTX_TAB", "1")];
     let cwd_file = s.home.join("claude-cwd");
     let quote = |c: &str| format!("'{}'", c.replace('\'', "'\"'\"'"));
@@ -765,17 +812,17 @@ fn claude_subagents_and_ctx_shell_get_their_own_tabs() {
     assert_eq!(call("pwd -P", None).stdout, format!("{home}\n"), "the session tab kept its own folder");
     // A subagent: SubagentStart opens a tab following its transcript; its commands run in its shell tab.
     let agent = "a1b2c3d4e5";
-    std::fs::write(
-        project.join(session).join("subagents").join(format!("agent-{agent}.jsonl")),
-        format!("{}\n", serde_json::json!({"type":"user","sessionId":session,"agentId":agent,"message":{"role":"user","content":"find the config file"}})),
-    )
-    .unwrap();
+    let (path, asked) = stand_in_for_chat_sessions(&s);
+    let env = [env[0], env[1], ("PATH", path.as_str())];
     let start = serde_json::json!({"hook_event_name": "SubagentStart", "session_id": session, "agent_id": agent,
         "agent_type": "Explore", "transcript_path": transcript, "cwd": "/tmp"});
     s.ctx_with(&env, &["hook", "claude"], Some(&start.to_string())).ok();
     let sub = "Claude abc12345 Explore a1b2c3";
     assert_eq!(parent_name(sub).as_deref(), Some("Claude abc12345"));
-    screen_shows(&s, sub, "user: find the config file");
+    screen_shows(&s, sub, "following ");
+    let subagents = transcript.with_extension("").join("subagents");
+    let follow = format!("follow session {}\n", subagents.join(format!("agent-{agent}.jsonl")).display());
+    assert_eq!(std::fs::read_to_string(&asked).unwrap(), follow);
     assert_eq!(call("echo from-subagent", Some(agent)).stdout, "from-subagent\n");
     assert_eq!(parent_name(&format!("{sub} shell")).as_deref(), Some(sub), "{}", s.ctx(&["list", "tabs"]).stdout);
     // Its tabs follow the session tab in the window: session, its terminal and subagent, then others.
@@ -796,6 +843,13 @@ fn claude_subagents_and_ctx_shell_get_their_own_tabs() {
     let stop = serde_json::json!({"hook_event_name": "SubagentStop", "session_id": session, "agent_id": agent, "agent_type": "Explore"});
     s.ctx_with(&env, &["hook", "claude"], Some(&stop.to_string())).ok();
     screen_shows(&s, sub, "[session finished]");
+    // Without the program, the tab says what to install.
+    if !["/usr/local/bin", "/usr/bin"].iter().any(|d| Path::new(d).join("ctx-chat-sessions").exists()) {
+        let mut start = start;
+        start["agent_id"] = "b1b2c3d4e5".into();
+        s.ctx_with(&[env[0], env[1], ("PATH", "/usr/bin:/bin")], &["hook", "claude"], Some(&start.to_string())).ok();
+        screen_shows(&s, "Claude abc12345 Explore b1b2c3", "install ctx-chat-sessions: https://github.com/");
+    }
 }
 
 #[test]
@@ -1251,14 +1305,6 @@ fn piped_programs_run_under_the_accounts_one_server() {
     s.envs(&mut cmd);
     let out = cmd.output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("already running"), "{out:?}");
-}
-
-#[test]
-fn sessions_come_in_the_same_json_and_toon_as_everything_else() {
-    let s = Server::start("sessionsjson");
-    let v: serde_json::Value = serde_json::from_str(&s.ctx(&["list", "sessions", "as", "json"]).ok().stdout).unwrap();
-    assert_eq!(v, serde_json::json!({ "schema": 1, "sessions": [] }));
-    assert!(s.ctx(&["list", "sessions", "as", "toon"]).ok().stdout.starts_with("schema: 1\n"));
 }
 
 #[test]

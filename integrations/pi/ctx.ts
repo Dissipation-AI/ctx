@@ -56,8 +56,13 @@ export default function (pi: any) {
     record({ type: "message", timestamp: new Date().toISOString(), message: event.message });
   });
 
+  // ctx-chat-sessions, if it's installed, saves what's new when a turn or the session ends.
+  pi.on("agent_end", () => {
+    hook({ event: "turn_end" });
+  });
+
   pi.on("session_shutdown", (_event: any, ctx: any) => {
-    if (headless) hook({ event: "end", session_id: ctx.sessionManager?.getSessionId?.() ?? "", headless });
+    hook({ event: "end", session_id: ctx.sessionManager?.getSessionId?.() ?? "", headless });
   });
 
   pi.on("tool_call", (event: any, ctx: any) => {

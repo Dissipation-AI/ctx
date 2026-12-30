@@ -319,13 +319,6 @@ ctx help ["<text>"]
 - `ctx switch tab 5 to agent "email-agent"`: The agent's tab opens in tab 5's place, and tab 5 closes if nothing is running in it.
 - `ctx set up agent "email-agent"`: Install ctx's hooks and skills for each agent program it can run (again after you add or update one).
 
-## Sessions: every harness's sessions in one format, to read, follow and export
-
-- `ctx list sessions by claude at ~/code/site up to 20`: Agent sessions from every harness (claude, antigravity, pi, codex), newest first.
-- `ctx show session "4db0312f"`: A session as text: the conversation, each tool call and some of its output.
-- `ctx follow session "4db0312f"`: The same, printed as the session goes on (subagent tabs run this).
-- `ctx export session "4db0312f"`: The session in ctx's one format (JSON Lines).
-
 ## Values
 
 - "<tab>"
