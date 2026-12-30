@@ -30,3 +30,14 @@ Antigravity: its print mode (`agy -p`) refuses every call a hook answers with `a
 Run it with `cargo test --test harnesses --no-run`, then `sandbox-exec -f agy.sb target/debug/deps/harnesses-<hash> --ignored --exact antigravity`. It uses the agy login of the account running it; in normal use each agent account signs in to its own agy.
 
 Found while proving it: hooks wrote `ctx run in …`, and a stale `ctx` first on the PATH failed every routed command with a protocol mismatch; hooks now write their own ctx's path. Also: the CTX.app installer reinstalled only Claude's copy of ctx's plugin. Antigravity's copy still called `/usr/local/bin/ctx`, an older protocol, so every hook call failed and agy fell back to its own shell without saying so (agy 1.5 hooks fail open). The installer now refreshes Antigravity's copy too.
+
+## Tabs close when the harness ends (2026-12-30)
+
+By hand on macOS, each in a throwaway home and ctx, ended with `kill -9`. The server had the right process each time, found without its name:
+
+| Harness | How | Result |
+|---|---|---|
+| Antigravity 1.6.6 | a real turn, killed during `sleep 25` | the tab stayed until the command ended, then closed |
+| Codex 0.142.2 | a stand-in for the model on localhost, killed during `sleep 12` | the same; the harness is the native program, not npm's `node` wrapper |
+| pi 1.5.0 | started, no turn, killed | its idle tab closed at once |
+| Claude Code | not run for this; a running one is the direct parent of ctx's shell wrapper | the tests give its hook's and wrapper's calls |
