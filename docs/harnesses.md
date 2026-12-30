@@ -2,6 +2,10 @@
 
 `cargo test --test harnesses -- --ignored --test-threads 1` runs each harness on a short task against a throwaway ctx server: a shell call, a `CTX_SHELL=side` call, and (where the harness has them) a subagent that runs a command. Each test checks the tab tree it left and what ran in each tab.
 
+## 2026-12-30
+
+Sessions are read and saved by ctx-chat-sessions now. Antigravity 1.6.4, by hand, in a throwaway home, ctx and project inside a seatbelt: a turn with a shell call and a subagent left both sessions' .chat files with nobody asking, the subagent's naming its parent, and the subagent's tab followed its transcript. The `Stop` reply `{"decision": "stop"}` logged no complaint. pi's plugin was run without pi, by a script that sends it `agent_end` and `session_shutdown`. Claude Code and Codex: the hooks only, not the programs.
+
 ## 2026-12-28
 
 One server per account (3227af0), installed on the Mac: Claude Code, Antigravity and pi pass again. pi ran on Gemini 3.1 Flash Lite, because 3.8 Flash was overloaded.
