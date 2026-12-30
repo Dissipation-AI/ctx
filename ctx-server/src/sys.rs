@@ -115,6 +115,37 @@ pub fn password_input(master: RawFd) -> bool {
     t.c_lflag & libc::ECHO == 0 && t.c_lflag & libc::ICANON != 0
 }
 
+/// How many files a server may have open: about two for each tab, and one for each client.
+const FILES: libc::rlim_t = 10240;
+
+/// The limit on open files this process was started with. Programs it starts get this one back:
+/// some break with more (`select` can't go past 1024), and it's what they'd have elsewhere.
+static FILES_BEFORE: std::sync::OnceLock<libc::rlimit> = std::sync::OnceLock::new();
+
+/// Raise this process's own limit on open files. macOS starts programs with 256, which a server
+/// with 120 tabs uses up, and then nobody can connect to it.
+pub fn raise_file_limit() {
+    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit fills the struct it's given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } != 0 {
+        return;
+    }
+    FILES_BEFORE.get_or_init(|| l);
+    file_limit(true);
+}
+
+/// This process's limit on open files: raised, or as it was. Async-signal-safe once
+/// [`raise_file_limit`] has run, so it may be called between fork and exec.
+pub fn file_limit(raised: bool) {
+    let Some(before) = FILES_BEFORE.get() else { return };
+    let mut l = *before;
+    if raised {
+        l.rlim_cur = l.rlim_cur.max(FILES.min(l.rlim_max));
+    }
+    // SAFETY: setrlimit reads the struct it's given. The highest limit stays as it was.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) };
+}
+
 type DisclaimFn = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
 type ResponsibleFn = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
 
@@ -193,7 +224,11 @@ pub fn spawn(
                 }
             }
             let mut pid: libc::pid_t = 0;
-            cvt_spawn(libc::posix_spawn(&mut pid, prog.as_ptr(), &actions, &attr, argv.as_ptr(), envp.as_ptr()))?;
+            // posix_spawn has no way to set the limit; what it starts gets this process's.
+            file_limit(false);
+            let r = libc::posix_spawn(&mut pid, prog.as_ptr(), &actions, &attr, argv.as_ptr(), envp.as_ptr());
+            file_limit(true);
+            cvt_spawn(r)?;
             Ok(pid)
         })();
         libc::posix_spawn_file_actions_destroy(&mut actions);

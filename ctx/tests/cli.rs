@@ -38,6 +38,21 @@ fn run_read_wait_and_exit_statuses() {
 }
 
 #[test]
+fn more_tabs_than_the_first_limit_on_open_files_allows() {
+    // A tab takes two files. macOS starts programs with a limit of 256 (here 64, for speed).
+    let s = Server::start_with("files", &[("TEST_FILES", "64")]);
+    for i in 0..40 {
+        s.ctx(&["open", "tab", "named", &format!("T{i}"), "at", "/tmp"]).ok();
+    }
+    assert!(s.ctx(&["list", "tabs"]).ok().stdout.contains("T39"));
+    // What runs in a tab has the limit the server was given, also after the server restarts itself.
+    assert_eq!(s.ctx(&["run", "in", "T39", "ulimit -Sn"]).ok().stdout, "64\n");
+    s.ctx(&["restart", "server", "without", "asking"]).ok();
+    s.ctx(&["open", "tab", "named", "After", "at", "/tmp"]).ok();
+    assert_eq!(s.ctx(&["run", "in", "After", "ulimit -Sn"]).ok().stdout, "64\n");
+}
+
+#[test]
 fn a_line_bash_refuses_ends_the_run() {
     // bash's history expansion refuses a line ("event not found") without running
     // PROMPT_COMMAND, so no command-end mark comes: the new prompt alone has to end the wait.
