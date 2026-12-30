@@ -54,15 +54,16 @@ _ctx_mark_prompt() {
 
 _ctx_precmd() {
     local st=$?
+    # The folder before the end: whoever waited for the command asks where it left the tab.
+    local p=${PWD//\%/%25}
+    p=${p// /%20}
+    _ctx_osc "7;file://${HOST}${p}"
     (( _ctx_first )) || _ctx_osc "133;D;$st"
     local where="${USER:-$USERNAME}@${HOST%%.*}"
     if [[ "$where" != "$_ctx_where" ]]; then
         _ctx_where=$where
         _ctx_osc "6973;where;$where"
     fi
-    local p=${PWD//\%/%25}
-    p=${p// /%20}
-    _ctx_osc "7;file://${HOST}${p}"
     _ctx_report_env
     _ctx_mark_prompt
     # An agent's open, pbcopy and pbpaste reach your session through ctx: its bridges stay first.

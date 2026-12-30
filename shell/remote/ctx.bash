@@ -5,12 +5,13 @@ __ctx_first=1
 __ctx_running=0
 __ctx_prompt() {
     local st=$?
+    # The folder before the end: whoever waited for the command asks where it left the tab.
+    local p=${PWD//%/%25}
+    __ctx_osc "7;file://${HOSTNAME}${p// /%20}"
     [ "$__ctx_first" = 1 ] || __ctx_osc "133;D;$st"
     __ctx_first=0
     __ctx_running=0
     __ctx_osc "6973;where;${USER:-$(id -un)}@${HOSTNAME%%.*}"
-    local p=${PWD//%/%25}
-    __ctx_osc "7;file://${HOSTNAME}${p// /%20}"
     # The marks go back to the ends each time: the terminal starts a new line at a prompt mark, so
     # anything put in front of it (conda's "(base) ") would sit on a line of its own. The patterns
     # are escaped by hand: bash 3.2 doesn't match backslashes in a quoted "$pattern".

@@ -216,6 +216,26 @@ fn a_call_right_after_a_command_waits_for_the_prompt() {
 }
 
 #[test]
+fn a_command_has_ended_only_when_its_folder_is_known() {
+    // Whoever waits for `cd` asks for the tab's folder next (Claude's shell wrapper does). Here the
+    // shell takes its time to say each thing at the prompt.
+    for (shell, slow) in [
+        ("/bin/zsh", "functions[now]=$functions[_ctx_osc]; _ctx_osc() { sleep 0.2; now $1 }"),
+        ("/bin/bash", "eval \"now() $(declare -f __ctx_osc | tail -n +2)\"; __ctx_osc() { sleep 0.2; now \"$1\"; }"),
+    ] {
+        let s = Server::start_shell(&format!("folder-{}", &shell[5..]), shell, &[]);
+        s.ctx(&["open", "tab", "named", "F", "at", "/tmp"]).ok();
+        s.ctx(&["run", "in", "F", slow]).ok();
+        for folder in ["/usr", "/", "/usr"] {
+            s.ctx(&["run", "in", "F", &format!("cd {folder}")]).ok();
+            let list: serde_json::Value =
+                serde_json::from_str(&s.ctx(&["list", "tabs", "as", "json"]).ok().stdout).unwrap();
+            assert_eq!(list["windows"][0]["tabs"][0]["folder"], folder, "{shell}");
+        }
+    }
+}
+
+#[test]
 fn run_right_after_a_command_waits_for_the_prompt() {
     // The same gap for `ctx run`: held until the prompt, not refused as busy.
     let s = Server::start("run-gap");
