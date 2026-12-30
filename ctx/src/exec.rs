@@ -291,7 +291,6 @@ fn execute(s: Sentence, caller: Caller) -> Out {
         Command::ListLaunchers => launchers::list(format),
         Command::ListAgents => crate::accounts::list(format),
         Command::Agent(c) => crate::accounts::run(c, s.canonical, caller == Caller::Cli),
-        Command::Session(c) => crate::sessions::run(c, format),
         Command::Mcp => {
             if caller == Caller::Mcp {
                 out.err("Already serving MCP.");

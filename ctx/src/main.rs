@@ -3,6 +3,7 @@
 mod accounts;
 mod attach;
 mod bridge;
+mod chats;
 mod client;
 mod exec;
 mod hook;
@@ -10,7 +11,6 @@ mod instructions;
 mod integrations;
 mod launchers;
 mod piped;
-mod sessions;
 mod update;
 
 use std::io::Write;

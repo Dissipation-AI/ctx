@@ -218,9 +218,9 @@ dependencies = [
  "ctx-mcp",
  "ctx-protocol",
  "ctx-server",
- "ctx-sessions",
  "ctx-store",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
@@ -271,15 +271,6 @@ dependencies = [
  "ghostty-vt",
  "libc",
  "lz4_flex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ctx-sessions"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
  "serde",
  "serde_json",
 ]

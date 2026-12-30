@@ -131,8 +131,6 @@ pub enum Command {
     Mcp,
     /// Agents' accounts: switching to one, setting one up.
     Agent(crate::agent_sentences::AgentCommand),
-    /// Agent sessions: listing, showing, following, exporting.
-    Session(crate::session_sentences::SessionCommand),
 }
 
 /// A parsed sentence.
@@ -188,9 +186,6 @@ fn parse_tokens(tokens: &[Token], ctx: &Context) -> Result<Sentence, ParseError>
     };
     if let Some(r) = crate::agent_sentences::parse(tokens) {
         return r.and_then(|p| sentence(Command::Agent(p.command), p.format, p.canonical));
-    }
-    if let Some(r) = crate::session_sentences::parse(tokens, ctx) {
-        return r.and_then(|p| sentence(Command::Session(p.command), p.format, p.canonical));
     }
     let verb_word = first.lower();
     let Some(verb) = grammar::verb(&verb_word) else {
