@@ -53,17 +53,19 @@ fn from_entry(pw: &libc::passwd) -> Account {
     Account { name: text(pw.pw_name), uid: pw.pw_uid, home: PathBuf::from(text(pw.pw_dir)) }
 }
 
-fn look_up(
-    f: impl Fn(*mut libc::passwd, *mut libc::c_char, usize, *mut *mut libc::passwd) -> libc::c_int,
-) -> Option<Account> {
+/// `read` of the entry `f` finds in the account or group database.
+fn entry<E, T>(
+    read: impl Fn(&E) -> T,
+    f: impl Fn(*mut E, *mut libc::c_char, usize, *mut *mut E) -> libc::c_int,
+) -> Option<T> {
     let mut buf = vec![0 as libc::c_char; 4096];
     loop {
-        let mut pw = MaybeUninit::<libc::passwd>::uninit();
+        let mut e = MaybeUninit::<E>::uninit();
         let mut found = std::ptr::null_mut();
-        match f(pw.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut found) {
+        match f(e.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut found) {
             libc::ERANGE if buf.len() < 1 << 20 => buf.resize(buf.len() * 4, 0),
-            // SAFETY: a non-null result means `pw` was filled in.
-            0 if !found.is_null() => return Some(from_entry(unsafe { pw.assume_init_ref() })),
+            // SAFETY: a non-null result means `e` was filled in, with pointers into `buf`.
+            0 if !found.is_null() => return Some(read(unsafe { e.assume_init_ref() })),
             _ => return None,
         }
     }
@@ -72,12 +74,43 @@ fn look_up(
 pub fn account_named(name: &str) -> Option<Account> {
     let n = CString::new(name).ok()?;
     // SAFETY: valid pointers and the buffer's own length.
-    look_up(|pw, buf, len, out| unsafe { libc::getpwnam_r(n.as_ptr(), pw, buf, len, out) })
+    entry(from_entry, |pw, buf, len, out| unsafe { libc::getpwnam_r(n.as_ptr(), pw, buf, len, out) })
 }
 
 pub fn account_of(uid: u32) -> Option<Account> {
     // SAFETY: as above.
-    look_up(|pw, buf, len, out| unsafe { libc::getpwuid_r(uid, pw, buf, len, out) })
+    entry(from_entry, |pw, buf, len, out| unsafe { libc::getpwuid_r(uid, pw, buf, len, out) })
+}
+
+/// Whether the account is in the group, as the OS's account and group databases have it now.
+pub fn in_group(name: &str, group: &str) -> bool {
+    let (Ok(n), Ok(g)) = (CString::new(name), CString::new(group)) else { return false };
+    // SAFETY: valid pointers and the buffer's own length.
+    let own_gid = entry(
+        |e: &libc::passwd| e.pw_gid,
+        |pw, buf, len, out| unsafe { libc::getpwnam_r(n.as_ptr(), pw, buf, len, out) },
+    );
+    entry(
+        |e: &libc::group| {
+            let mut member = e.gr_mem;
+            // SAFETY: a filled-in group's member list ends with a null; each may be unaligned on macOS.
+            unsafe {
+                loop {
+                    let m = member.read_unaligned();
+                    if m.is_null() {
+                        return own_gid == Some(e.gr_gid);
+                    }
+                    if CStr::from_ptr(m) == n.as_c_str() {
+                        return true;
+                    }
+                    member = member.add(1);
+                }
+            }
+        },
+        // SAFETY: as above.
+        |gr, buf, len, out| unsafe { libc::getgrnam_r(g.as_ptr(), gr, buf, len, out) },
+    )
+    .unwrap_or(false)
 }
 
 /// The other accounts whose server this one may connect to, whether it runs or not. The file
@@ -404,6 +437,17 @@ mod tests {
     use super::*;
     use crate::{StreamOut, encode};
     use std::io::{Read, Write};
+
+    #[test]
+    fn group_members_are_the_os_databases() {
+        let me = account_of(own_uid()).unwrap().name;
+        let primary = std::process::Command::new("id").arg("-gn").output().unwrap();
+        let primary = String::from_utf8(primary.stdout).unwrap();
+        assert!(in_group(&me, primary.trim()), "{me} in its own group {primary}");
+        assert!(!in_group(&me, "no-such-group") && !in_group("no-such-account", primary.trim()));
+        // Listed as a member of a group that isn't its primary one.
+        assert!(!cfg!(target_os = "macos") || in_group("root", "admin"));
+    }
 
     #[test]
     fn places_hold_an_account_and_a_number() {

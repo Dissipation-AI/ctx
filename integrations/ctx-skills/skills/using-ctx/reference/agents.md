@@ -1,6 +1,6 @@
 # Agents and their accounts
 
-An agent is an OS account in the group `ctx-agents`. What it may read and write is the OS's answer: file permissions and access lists. `ctx-fence` keeps the accounts; `ctx` is only the terminal.
+An agent is an OS account in the group `ctx-agents`. What it may read and write is the OS's answer: file permissions and access lists. `fence` keeps the accounts; `ctx` is only the terminal.
 
 ## Who you are
 
@@ -10,8 +10,8 @@ An agent is an OS account in the group `ctx-agents`. What it may read and write 
 
 ## What you can reach
 
-- Your home, and the spaces and projects you're in: folders in `$CTX_SPACES` for the agents working on the same thing. `ctx-fence list spaces` says which. Put what others need there, not in your home.
-- What the person shared with you: `ctx-fence show agent "<you>"` lists it. Anything else is refused by the OS ("Permission denied"). Ask the person; they run `ctx-fence allow agent "<you>" to read "<path>"`, or `… to write space "<space>"`. Tabs opened after that can use a new space.
+- Your home, and the spaces and projects you're in: folders in `$CTX_SPACES` for the agents working on the same thing. `fence list spaces` says which. Put what others need there, not in your home.
+- What the person shared with you: `fence show agent "<you>"` lists it. Anything else is refused by the OS ("Permission denied"). Ask the person; they run `fence allow agent "<you>" to read "<path>"`, or `… to write space "<space>"`. Tabs opened after that can use a new space.
 
 ## Tabs
 
@@ -25,10 +25,10 @@ An agent is an OS account in the group `ctx-agents`. What it may read and write 
 ## Sentences
 
 ```
-ctx-fence show agent "<you>"                 what you may reach, and your limits
-ctx-fence list agents
-ctx-fence list spaces                        spaces and projects, and who's in them
+fence show agent "<you>"                 what you may reach, and your limits
+fence list agents
+fence list spaces                        spaces and projects, and who's in them
 ctx list tabs                                yours
 ```
 
-Making, removing and limiting agents and making spaces is the person's, or an agent's in the group `hire`, which gives only groups it is in itself: `ctx-fence help` lists the sentences. Sharing files is the person's.
+Making, removing and limiting agents and making spaces is the person's, or an agent's in the group `hire`, which gives only groups it is in itself: `fence help` lists the sentences. Sharing files is the person's.

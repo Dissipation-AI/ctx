@@ -726,7 +726,7 @@ impl Server {
 
     /// Listen for other accounts, or listen anew when a socket or its folder's access entries
     /// changed. Who may connect is up to the entries the socket takes from its folder
-    /// (`ctx-fence` puts them there), so nobody is checked here.
+    /// (`fence` puts them there), so nobody is checked here.
     fn listen_for_others(&mut self) {
         let path = self.paths.drive_socket();
         let Some(folder) = path.parent() else { return };

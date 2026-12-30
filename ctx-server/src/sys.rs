@@ -20,7 +20,7 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
 ///
 /// Linux: the account's runtime folder, found from the account rather than the environment, so
 /// every way into an account (a login, the door, `su`, `sudo -u`) finds its one server: the one
-/// ctx-fence's door gives a fenced account (it lasts until shutdown, and the door's fences allow
+/// fence's door gives a fenced account (it lasts until shutdown, and the door's fences allow
 /// it), else logind's `/run/user/<uid>`, whichever exists and is the account's; only then
 /// `$XDG_RUNTIME_DIR`, then the temporary folder.
 #[cfg(target_os = "linux")]
@@ -28,9 +28,11 @@ pub fn user_temp_dir() -> PathBuf {
     use std::os::unix::fs::MetadataExt;
     let uid = uid();
     let ours = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid);
-    let fenced = ctx_fence::door::runtime_dir(&ctx_fence::caller::login_name());
-    if ours(&fenced) {
-        return fenced;
+    if let Some(me) = ctx_protocol::peer::account_of(uid) {
+        let fenced = PathBuf::from("/run/ctx-fence/run").join(me.name);
+        if ours(&fenced) {
+            return fenced;
+        }
     }
     let logind = PathBuf::from(format!("/run/user/{uid}"));
     if ours(&logind) {

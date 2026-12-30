@@ -1,6 +1,6 @@
-//! Agents: the principals other than you. Each is an account in `ctx-agents` (see
-//! `ctx-accounts`); the activity log names it, and it sees and drives only the tabs the OS lets
-//! its account reach.
+//! Agents: the principals other than you. Each is an account in the group
+//! `ctx-agents`; the activity log names it, and it sees and drives only the tabs the OS lets its
+//! account reach.
 
 use std::path::{Path, PathBuf};
 

@@ -109,7 +109,7 @@ impl Connection {
     }
 
     /// Connect to the server of the account called `name`; this one's own if that's its name.
-    /// `start` starts it if it isn't running (ctx-fence's helper does, for an agent you may use).
+    /// `start` starts it if it isn't running (fence's helper does, for an agent you may use).
     pub fn open_of(name: &str, kind: ClientKind, start: bool) -> Result<Connection, NoServer> {
         let account = peer::account_named(name)
             .ok_or_else(|| NoServer(format!("There's no account \"{name}\". `ctx list agents` shows the agents.")))?;
@@ -196,7 +196,7 @@ pub fn no_link(a: &Account, e: &NoLink) -> String {
             "The ctx server of \"{name}\" isn't running, so it has no open tabs. `ctx switch to agent \"{name}\"` starts it."
         ),
         NoLink::Denied => format!(
-            "The operating system doesn't let this account ({}) use the tabs of \"{name}\": permission denied. Whoever administers \"{name}\" can allow it with ctx-fence.",
+            "The operating system doesn't let this account ({}) use the tabs of \"{name}\": permission denied. Whoever administers \"{name}\" can allow it with fence.",
             ctx_server::sys::username()
         ),
         NoLink::Wrong(why) => format!("The ctx server of \"{name}\" can't be used: {why}."),
@@ -211,20 +211,24 @@ fn older_account(a: &Account, protocol: u32, busy: &[u64]) -> String {
     )
 }
 
-/// Have ctx-fence's helper start an agent's server: only root can start a program as another
+/// Have fence's helper start an agent's server: only root can start a program as another
 /// account, and the helper does it only for those who may use that account.
 fn start_server_of(a: &Account) -> Result<(), NoServer> {
     let no = |e: String| NoServer(format!("Couldn't start the ctx server of \"{}\": {e}", a.name));
-    if !ctx_server::fence::present() {
-        return Err(no("this machine has no ctx-fence, which keeps agents' accounts".into()));
+    let Some(fence) = ctx_server::fence::program() else {
+        return Err(no("this machine has no fence, which keeps agents' accounts".into()));
+    };
+    let o = std::process::Command::new(fence)
+        .args(["start", "server", "in", "agent", &a.name, "with"])
+        .arg(shared_program())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| no(format!("fence: {e}")))?;
+    if o.status.success() {
+        return Ok(());
     }
-    ctx_fence::start::request(&ctx_fence::start::Start {
-        account: a.name.clone(),
-        ctx: shared_program().display().to_string(),
-        env: std::env::vars().filter(|(k, _)| ctx_fence::start::passed_on(k)).collect(),
-    })
-    .map(|_| ())
-    .map_err(no)
+    let why = String::from_utf8_lossy(&o.stderr);
+    Err(no(why.trim().trim_start_matches("fence: ").to_string()))
 }
 
 /// The ctx another account's server runs: the one installed for the computer, which every account

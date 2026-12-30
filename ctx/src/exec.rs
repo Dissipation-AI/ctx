@@ -100,7 +100,7 @@ pub fn run(args: &[String], caller: Caller) -> Out {
     if caller == Caller::Cli && args.first().is_some_and(|a| a == "bridge") {
         return crate::bridge::run(&args[1..]);
     }
-    // A program on pipes, shown in a piped tab (ctx-fence's door runs SSH commands this way); not a
+    // A program on pipes, shown in a piped tab (fence's door runs SSH commands this way); not a
     // sentence.
     if caller == Caller::Cli && args.first().is_some_and(|a| a == "piped") {
         crate::piped::run(&args[1..]);

@@ -1047,7 +1047,7 @@ fn agents_commands_stay_out_of_your_shell_history() {
     assert!(agents.contains("agent-ran-this") && !agents.contains("you-ran-this"), "{agents}");
 }
 
-/// `ctx piped` (what ctx-fence's door runs SSH commands through): the program's pipes pass
+/// `ctx piped` (what fence's door runs SSH commands through): the program's pipes pass
 /// through byte for byte, as without ctx, and a piped tab shows them, can't be typed into, and
 /// records the run as a command with its exit status.
 #[test]

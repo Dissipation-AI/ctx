@@ -9,10 +9,10 @@ pub mod pieces;
 
 use crate::exec::{Caller, Out, message};
 use ctx_cli::parse::Format;
-use ctx_fence::helper::HELPER_VERSION;
 use ctx_protocol::with_schema;
 use install::Owner;
-use pieces::{Commits, Places, app_program, build_of};
+use pieces::{Commits, Places, app_program, build_of, fence_of};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -57,9 +57,37 @@ fn cache() -> PathBuf {
 }
 
 /// Checkouts to build from as they are, instead of what passed CI on GitHub: a folder holding
-/// `ctx`, `ctx-app` and maybe `ctx-tui`. For trying unmerged work, and for tests.
+/// `ctx`, `ctx-app` and maybe `ctx-tui` and `ctx-fence`. For trying unmerged work, and for tests.
 fn local_checkouts() -> Option<PathBuf> {
     std::env::var_os("CTX_UPDATE_FROM").filter(|f| !f.is_empty()).map(PathBuf::from)
+}
+
+/// The repositories this ctx makes a set from.
+const REPOS: &[&str] = &["ctx", "ctx-app", "ctx-tui", "ctx-fence"];
+
+/// `set.json`, in a set's folder.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+struct Set {
+    #[serde(flatten)]
+    commits: Commits,
+    /// [`REPOS`] of the ctx that gathered it.
+    #[serde(default)]
+    repos: Vec<String>,
+}
+
+impl Set {
+    fn of(commits: &Commits) -> Set {
+        Set { commits: commits.clone(), repos: REPOS.iter().map(|r| r.to_string()).collect() }
+    }
+
+    fn read(set: &Path) -> Option<Set> {
+        serde_json::from_slice(&std::fs::read(set.join("set.json")).ok()?).ok()
+    }
+
+    /// Whether an older ctx gathered it, which didn't know every repository there is now.
+    fn older(&self) -> bool {
+        REPOS.iter().any(|r| !self.repos.iter().any(|x| x == r))
+    }
 }
 
 enum Prepared {
@@ -155,7 +183,7 @@ fn message_value(out: &mut Out, v: serde_json::Value, format: Format) {
 fn words(c: &Commits) -> String {
     let short = |c: &str| c.chars().take(7).collect::<String>();
     let mut w = format!("ctx {}", short(&c.ctx));
-    for (n, c) in [("CTX.app", &c.ctx_app), ("ctx-tui", &c.ctx_tui)] {
+    for (n, c) in [("CTX.app", &c.ctx_app), ("ctx-tui", &c.ctx_tui), ("fence", &c.fence)] {
         if let Some(c) = c {
             w.push_str(&format!(", {n} {}", short(c)));
         }
@@ -226,13 +254,31 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     run_quiet(Command::new("git").arg("-C").arg(folder).args(args).env("GIT_TERMINAL_PROMPT", "0"))
 }
 
+/// `/bin/sh -c script` from your login shell, which knows where cargo, zig and gh are; this process
+/// may have been started without it. `script` holds no single quote: what varies goes in variables.
+fn in_login_shell(script: &str) -> Command {
+    let mut c = Command::new(login_shell_of(&ctx_server::sys::username()));
+    c.args(["-lc", &format!("/bin/sh -c '{script}'")]);
+    c
+}
+
+/// The repository only those invited can read. gh, logged in as you, asks for it.
+const PRIVATE: &str = "ctx-fence";
+
 /// The newest commit on the repository's `main` whose CI run passed.
 fn newest_passed(repo: &str) -> Result<String, String> {
-    let url = format!(
-        "https://api.github.com/repos/Dissipation-AI/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1"
+    let path = format!(
+        "repos/Dissipation-AI/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1"
     );
-    let body = run_quiet(Command::new("curl").args(["-fsS", "--max-time", "30", "--retry", "2", &url]))
-        .map_err(|e| format!("couldn't ask GitHub which {repo} passed its checks: {e}"))?;
+    let body = if repo == PRIVATE {
+        // (What a login shell says of its own comes first.)
+        run_quiet(in_login_shell("gh api \"$CTX_ASK\"").env("CTX_ASK", &path))
+            .map(|said| said[said.find('{').unwrap_or(0)..].to_string())
+    } else {
+        let url = format!("https://api.github.com/{path}");
+        run_quiet(Command::new("curl").args(["-fsS", "--max-time", "30", "--retry", "2", &url]))
+    };
+    let body = body.map_err(|e| format!("couldn't ask GitHub which {repo} passed its checks: {e}"))?;
     passed_commit(&body).ok_or(format!("GitHub lists no version of {repo} that passed its checks"))
 }
 
@@ -257,8 +303,17 @@ fn fetch(repo: &str, folder: &Path, installed: Option<&str>) -> Result<String, S
     } else {
         let passed = newest_passed(repo)?;
         let url = format!("https://github.com/Dissipation-AI/{repo}.git");
-        git(folder, &["fetch", "-q", &url, "+refs/heads/main:refs/remotes/origin/main"])
-            .map_err(|e| format!("couldn't fetch {repo} from GitHub: {e}"))?;
+        let main = "+refs/heads/main:refs/remotes/origin/main";
+        let got = if repo == PRIVATE {
+            let gh = "git -c credential.helper= -c credential.helper=\"!gh auth git-credential\"";
+            let script = format!("{gh} -C \"$CTX_INTO\" fetch -q \"$CTX_ASK\" \"{main}\"");
+            run_quiet(
+                in_login_shell(&script).env("CTX_INTO", folder).env("CTX_ASK", &url).env("GIT_TERMINAL_PROMPT", "0"),
+            )
+        } else {
+            git(folder, &["fetch", "-q", &url, main])
+        };
+        got.map_err(|e| format!("couldn't fetch {repo} from GitHub: {e}"))?;
         let within = |a: &str, b: &str| git(folder, &["merge-base", "--is-ancestor", a, b]).is_ok();
         if !within(&passed, "refs/remotes/origin/main") {
             return Err(format!("{repo} {passed} passed its checks but isn't on main any more"));
@@ -308,12 +363,38 @@ fn prepare() -> Result<Prepared, String> {
         Some(from) if !from.join("ctx-tui").is_dir() => None,
         _ => Some(fetch("ctx-tui", &src.join("ctx-tui"), tui_now.as_ref().map(|b| b.commit()))?),
     };
-    let commits = Commits { ctx, ctx_app, ctx_tui };
+    let fence_now = fence_of(&places.fence);
+    let fence = match local_checkouts() {
+        _ if !cfg!(target_os = "macos") => {
+            if places.fence.is_file() {
+                eprintln!("fence came as a package, ctx-fence, which updates it; updating the rest.");
+            } else if Path::new("/usr/bin/ctx-fence").is_file() {
+                eprintln!(
+                    "This computer has an older ctx-fence package. Until it's updated, agents' ctx servers won't start."
+                );
+            }
+            None
+        }
+        _ if !places.updates_fence() => {
+            eprintln!("fence, which keeps agents' accounts, isn't installed; updating the rest.");
+            None
+        }
+        Some(from) if !from.join("ctx-fence").is_dir() => {
+            eprintln!("fence stays as it is: there's no ctx-fence in {}.", from.display());
+            None
+        }
+        _ => fetch("ctx-fence", &src.join("ctx-fence"), fence_now.as_ref().map(|f| f.commit()))
+            .map_err(|e| eprintln!("fence stays as it is, and the rest is updated: {e}"))
+            .ok(),
+    };
+    let commits = Commits { ctx, ctx_app, ctx_tui, fence };
     let running = pieces::running();
     let receipt = std::fs::read(places.receipt())
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| serde_json::from_value::<Commits>(v["commits"].clone()).ok());
+    // (A fence that can't be fetched is no reason to install the rest again.)
+    let receipt = receipt.map(|r| Commits { fence: commits.fence.as_ref().and(r.fence), ..r });
     let current = receipt.as_ref() == Some(&commits)
         && !places.journal().exists()
         && (!places.ctx.exists() || ctx_now.as_ref().is_some_and(|b| same(&b.ctx, &commits.ctx)))
@@ -325,14 +406,15 @@ fn prepare() -> Result<Prepared, String> {
             // A ctx that's only CTX.app's own has no folder to put it in.
             !places.has_ctx() || tui_now.as_ref().is_some_and(|b| same(&b.ctx, &commits.ctx) && same(b.commit(), c))
         })
-        && running.helper.is_none_or(|h| h == HELPER_VERSION);
+        && commits.fence.as_ref().is_none_or(|c| {
+            fence_now.as_ref().is_some_and(|f| same(f.commit(), c) && f.running.is_none_or(|r| r == f.helper))
+        });
     if current {
         return Ok(Prepared::UpToDate);
     }
 
     let set = dir.join("ready");
-    let ready = std::fs::read(set.join("set.json")).ok().and_then(|b| serde_json::from_slice::<Commits>(&b).ok());
-    if ready.as_ref() != Some(&commits) {
+    if Set::read(&set).as_ref() != Some(&Set::of(&commits)) {
         eprintln!("Building {} (a few minutes the first time)...", words(&commits));
         build(&dir, &src, &commits)?;
         eprintln!("Checking the build...");
@@ -357,20 +439,23 @@ fn build(dir: &Path, src: &Path, commits: &Commits) -> Result<(), String> {
     if commits.ctx_tui.is_some() {
         script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-tui\" && cargo build --release) && ");
     }
+    if commits.fence.is_some() {
+        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-fence\" && cargo build --release --locked) && ");
+    }
     script.push_str(ctx);
     // In a group of its own, so running out of time ends the compilers too.
     use std::os::unix::process::CommandExt;
-    // Your login shell knows where cargo and zig are; this process may have been started without it.
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             libc::signal(s, stop as *const () as libc::sighandler_t);
         }
     }
+    let build = in_login_shell(&script);
     let mut build = Command::new("nice")
         .args(["-n", "10"])
-        .arg(login_shell_of(&ctx_server::sys::username()))
-        .args(["-lc", &format!("/bin/sh -c '{script}'")])
+        .arg(build.get_program())
+        .args(build.get_args())
         .env("CTX_UPDATE_SRC", src)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -415,7 +500,7 @@ fn stage(src: &Path, set: &Path, commits: &Commits) -> Result<(), String> {
     let io = |e: std::io::Error| format!("couldn't gather the build: {e}");
     std::fs::create_dir_all(set.join("bin")).map_err(io)?;
     let built = src.join("ctx/target/release");
-    for b in ["ctx", "ctx-launch", "ctx-fence"] {
+    for b in ["ctx", "ctx-launch"] {
         std::fs::copy(built.join(b), set.join("bin").join(b)).map_err(io)?;
     }
     run_quiet(
@@ -434,6 +519,16 @@ fn stage(src: &Path, set: &Path, commits: &Commits) -> Result<(), String> {
         programs.push(app.join("Contents/Resources/bin/ctx"));
         programs.push(app_program(&app));
     }
+    if let Some(commit) = &commits.fence {
+        // What goes where, and how the helper is signed, is fence's to say (`dist/macos/prepare.sh`).
+        let (from, to) = (src.join("ctx-fence"), set.join("fence"));
+        run_quiet(Command::new("cp").arg("-R").arg(from.join("dist/macos")).arg(&to))?;
+        std::fs::copy(from.join("target/release/fence"), to.join("fence")).map_err(io)?;
+        let f = fence_of(&to.join("fence")).ok_or("the new fence doesn't run")?;
+        if !same(f.commit(), commit) {
+            return Err(format!("the new fence is {}, not {commit}", f.version));
+        }
+    }
     let mut protocols = Vec::new();
     for p in &programs {
         let b = build_of(p).ok_or(format!("the new {} doesn't say what it is", p.display()))?;
@@ -446,7 +541,8 @@ fn stage(src: &Path, set: &Path, commits: &Commits) -> Result<(), String> {
         return Err(format!("the new pieces speak different protocols: {protocols:?}"));
     }
     try_out(&set.join("bin/ctx"))?;
-    std::fs::write(set.join("set.json"), serde_json::to_vec_pretty(commits).map_err(|e| e.to_string())?).map_err(io)
+    std::fs::write(set.join("set.json"), serde_json::to_vec_pretty(&Set::of(commits)).map_err(|e| e.to_string())?)
+        .map_err(io)
 }
 
 /// Start the new server in a folder of its own, open a tab in it, and stop it.
@@ -521,6 +617,16 @@ mod tests {
         assert_eq!(passed_commit(r#"{"total_count":0,"workflow_runs":[]}"#), None);
         assert_eq!(passed_commit(r#"{"workflow_runs":[{"head_sha":"--upload-pack=x"}]}"#), None);
         assert_eq!(passed_commit("rate limited"), None);
+    }
+
+    #[test]
+    fn a_set_an_older_ctx_gathered_is_told_from_ours() {
+        // As c4a32e8 writes it.
+        let old: Set = serde_json::from_str(r#"{"ctx": "a", "ctx_app": "b", "bro": "c", "ctx_tui": null}"#).unwrap();
+        assert!(old.older() && old.commits.ctx == "a");
+        let ours = Set::of(&old.commits);
+        let back: Set = serde_json::from_slice(&serde_json::to_vec(&ours).unwrap()).unwrap();
+        assert!(!back.older() && back == ours);
     }
 
     #[test]

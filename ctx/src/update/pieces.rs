@@ -1,7 +1,6 @@
 //! The installed pieces of ctx, the build each one is, and whether they work together.
 
 use crate::client;
-use ctx_fence::helper::HELPER_VERSION;
 use ctx_protocol::config::Paths;
 use ctx_protocol::{COMMIT, PROTOCOL_VERSION, VERSION};
 use serde::{Deserialize, Serialize};
@@ -18,9 +17,11 @@ pub struct Places {
     pub claude_skills: PathBuf,
     pub codex_skills: PathBuf,
     pub brew_path: PathBuf,
-    /// ctx-fence, the accounts tool, on a Mac: the command, its root helper, and what has launchd
-    /// start that. (On Linux it's a package, which updates it.)
+    /// fence, the program that keeps agents' accounts (the ctx-fence repository). On a Mac also its
+    /// root helper and what has launchd start that. (On Linux it's a package, which updates it.)
     pub fence: PathBuf,
+    /// What it was called before it had its own repository; an update takes it away.
+    pub old_fence: PathBuf,
     pub helper: PathBuf,
     pub helper_service: PathBuf,
     /// Root's notes about the installed set: the receipt, the journal, the log, the lock.
@@ -51,7 +52,8 @@ impl Places {
             }),
             codex_skills: at("/etc/codex/skills"),
             brew_path: at("/etc/paths.d/ctx-homebrew"),
-            fence: at("/usr/local/bin/ctx-fence"),
+            fence: at(if mac { "/usr/local/bin/fence" } else { "/usr/bin/fence" }),
+            old_fence: at("/usr/local/bin/ctx-fence"),
             helper: at("/Library/PrivilegedHelperTools/ctx-fence"),
             helper_service: at("/Library/LaunchDaemons/com.ctx-fence.helper.plist"),
             state: at(if mac { "/Library/Application Support/ctx" } else { "/var/lib/ctx" }),
@@ -82,6 +84,11 @@ impl Places {
         self.ctx.exists() && !self.ctx.is_symlink()
     }
 
+    /// Whether `ctx update` looks after fence here: a Mac that has it, or what it was before.
+    pub fn updates_fence(&self) -> bool {
+        cfg!(target_os = "macos") && (self.fence.is_file() || self.helper.is_file())
+    }
+
     pub fn receipt(&self) -> PathBuf {
         self.state.join("installed.json")
     }
@@ -98,6 +105,9 @@ pub struct Commits {
     pub ctx_app: Option<String>,
     #[serde(default)]
     pub ctx_tui: Option<String>,
+    /// None: this computer has no fence, or its repository (private) can't be read from here.
+    #[serde(default)]
+    pub fence: Option<String>,
 }
 
 /// What a program says about itself with `--version`.
@@ -108,7 +118,27 @@ pub struct Build {
     /// The ctx commit it was built with (its own, for ctx).
     pub ctx: String,
     pub protocol: u32,
-    pub helper: Option<u32>,
+}
+
+/// What `fence version as json` says.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fence {
+    /// `0.2.0+7797c961665c`.
+    pub version: String,
+    /// The helper it works with, and the one that answers this account.
+    pub helper: u32,
+    pub running: Option<u32>,
+}
+
+impl Fence {
+    pub fn commit(&self) -> &str {
+        self.version.split_once('+').map_or("", |v| v.1)
+    }
+}
+
+pub fn fence_of(program: &Path) -> Option<Fence> {
+    let o = Command::new(program).args(["version", "as", "json"]).stdin(Stdio::null()).output().ok()?;
+    serde_json::from_slice(&o.stdout).ok()
 }
 
 impl Build {
@@ -119,7 +149,7 @@ impl Build {
 
 /// `ctx --version`.
 pub fn version_line() -> String {
-    format!("ctx {VERSION} (ctx {COMMIT}, protocol {PROTOCOL_VERSION}, helper {HELPER_VERSION})")
+    format!("ctx {VERSION} (ctx {COMMIT}, protocol {PROTOCOL_VERSION})")
 }
 
 /// Read a `--version` line: `CTX 0.1.0+c688f19 (ctx 7797c96, protocol 13)`.
@@ -130,7 +160,6 @@ pub fn parse_version(line: &str) -> Option<Build> {
         match part.split_once(' ')? {
             ("ctx", c) => b.ctx = c.into(),
             ("protocol", n) => b.protocol = n.parse().ok()?,
-            ("helper", n) => b.helper = n.parse().ok(),
             _ => {}
         }
     }
@@ -168,7 +197,7 @@ pub struct Running {
     pub server_version: Option<String>,
     pub server_protocol: Option<u32>,
     pub busy: Vec<u64>,
-    pub helper: Option<u32>,
+    pub fence: Option<Fence>,
 }
 
 pub fn running() -> Running {
@@ -177,8 +206,7 @@ pub fn running() -> Running {
         server_version: s.as_ref().map(|s| s.version.clone()),
         server_protocol: s.as_ref().map(|s| s.protocol),
         busy: s.map(|s| s.busy).unwrap_or_default(),
-        // A trial set of pieces (tests) has nothing to do with the helper installed here.
-        helper: if test_root().is_none() { ctx_fence::helper::version() } else { None },
+        fence: fence_of(&Places::new().fence),
     }
 }
 
@@ -207,7 +235,7 @@ const UPDATE: &str = "Run this in a terminal: sudo ctx update";
 /// What `ctx status` says about the installed pieces.
 pub fn installed(places: &Places, home: &Path) -> Installed {
     let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
-    let mine = Build { version: VERSION.into(), ctx: COMMIT.into(), protocol: PROTOCOL_VERSION, helper: None };
+    let mine = Build { version: VERSION.into(), ctx: COMMIT.into(), protocol: PROTOCOL_VERSION };
     let mut pieces = Vec::new();
     // (what to call it, its ctx commit, its protocol)
     let mut files: Vec<(&str, Option<Build>)> = Vec::new();
@@ -239,20 +267,26 @@ pub fn installed(places: &Places, home: &Path) -> Installed {
             path: None,
         });
     }
-    if places.helper.is_file() {
+    let old_fence = !places.fence.is_file() && places.updates_fence();
+    if places.fence.is_file() || old_fence {
         pieces.push(Piece {
-            piece: "ctx-fence",
-            version: run.helper.map(|v| format!("helper {v}")),
+            piece: "fence",
+            version: run.fence.as_ref().map(|f| f.version.clone()),
             protocol: None,
-            path: Some(places.helper.display().to_string()),
+            path: Some(if old_fence { &places.helper } else { &places.fence }.display().to_string()),
         });
     }
-    let advice = advice(&files, &run, places.journal().exists());
+    let advice = advice(&files, &run, places.journal().exists(), old_fence);
     Installed { pieces, match_each_other: advice.as_ref().map_or(Some(true), |a| a.0), advice: advice.map(|a| a.1) }
 }
 
 /// (whether the pieces work together, if that's known; what to say). None when all is well.
-fn advice(files: &[(&str, Option<Build>)], run: &Running, interrupted: bool) -> Option<(Option<bool>, String)> {
+fn advice(
+    files: &[(&str, Option<Build>)],
+    run: &Running,
+    interrupted: bool,
+    old_fence: bool,
+) -> Option<(Option<bool>, String)> {
     if interrupted {
         return Some((Some(false), format!("An update was cut off part way. {UPDATE}")));
     }
@@ -288,13 +322,16 @@ fn advice(files: &[(&str, Option<Build>)], run: &Running, interrupted: bool) -> 
             ),
         ));
     }
-    if let Some(h) = run.helper.filter(|h| b0.helper.unwrap_or(HELPER_VERSION) != *h) {
+    if old_fence {
         return Some((
             Some(false),
-            format!(
-                "The root helper is version {h} and the installed ctx needs {}. {UPDATE}",
-                b0.helper.unwrap_or(HELPER_VERSION)
-            ),
+            format!("This Mac has the older ctx-fence, and ctx needs the program fence to reach agents. {UPDATE}"),
+        ));
+    }
+    if let Some((f, h)) = run.fence.as_ref().and_then(|f| Some((f, f.running.filter(|h| *h != f.helper)?))) {
+        return Some((
+            Some(false),
+            format!("fence's root helper is version {h} and the installed fence needs {}. {UPDATE}", f.helper),
         ));
     }
     let unknown: Vec<&str> = files.iter().filter(|f| f.1.is_none()).map(|f| f.0).collect();
@@ -356,21 +393,21 @@ mod tests {
     use super::*;
 
     fn b(ctx: &str, protocol: u32) -> Option<Build> {
-        Some(Build { version: format!("0.1.0+{ctx}"), ctx: ctx.into(), protocol, helper: Some(HELPER_VERSION) })
+        Some(Build { version: format!("0.1.0+{ctx}"), ctx: ctx.into(), protocol })
     }
     fn server(ctx: &str, protocol: u32) -> Running {
         Running {
             server_version: Some(format!("0.1.0+{ctx}")),
             server_protocol: Some(protocol),
             busy: vec![],
-            helper: Some(HELPER_VERSION),
+            fence: Some(Fence { version: "0.2.0+f".into(), helper: 6, running: Some(6) }),
         }
     }
 
     #[test]
     fn version_lines_read_back() {
         let me = parse_version(&version_line()).unwrap();
-        assert_eq!((me.protocol, me.helper, me.commit()), (PROTOCOL_VERSION, Some(HELPER_VERSION), COMMIT));
+        assert_eq!((me.protocol, me.commit()), (PROTOCOL_VERSION, COMMIT));
         let app = parse_version("CTX 0.1.0+c688f19 (ctx 7797c96, protocol 13)\n").unwrap();
         assert_eq!((app.commit(), app.ctx.as_str(), app.protocol), ("c688f19", "7797c96", 13));
         assert_eq!(parse_version("CTX 0.1.0"), None);
@@ -379,13 +416,13 @@ mod tests {
 
     #[test]
     fn matching_pieces_need_nothing() {
-        assert_eq!(advice(&[("ctx", b("a", 13)), ("CTX.app", b("a", 13))], &server("a", 13), false), None);
-        assert_eq!(advice(&[("ctx", b("a", 13))], &Running::default(), false), None);
+        assert_eq!(advice(&[("ctx", b("a", 13)), ("CTX.app", b("a", 13))], &server("a", 13), false, false), None);
+        assert_eq!(advice(&[("ctx", b("a", 13))], &Running::default(), false, false), None);
     }
 
     #[test]
     fn mismatches_say_what_to_run() {
-        let said = |files: &[(&str, Option<Build>)], run: &Running| advice(files, run, false).unwrap();
+        let said = |files: &[(&str, Option<Build>)], run: &Running| advice(files, run, false, false).unwrap();
         // What happened on 2026-12-27: the command line was behind the app and its server.
         let (ok, a) = said(&[("ctx", b("a", 12)), ("CTX.app", b("b", 13))], &server("b", 13));
         assert!(ok == Some(false) && a.contains("sudo ctx update"), "{a}");
@@ -394,7 +431,8 @@ mod tests {
         // Only the server is behind: a restart is enough.
         let (ok, a) = said(&[("ctx", b("b", 14)), ("CTX.app", b("b", 14))], &server("a", 13));
         assert!(ok == Some(false) && a.ends_with("ctx restart server"), "{a}");
-        let old_helper = Running { helper: Some(3), ..server("a", 13) };
+        let mut old_helper = server("a", 13);
+        old_helper.fence.as_mut().unwrap().running = Some(3);
         let (ok, a) = said(&[("ctx", b("a", 13))], &old_helper);
         assert!(ok == Some(false) && a.contains("helper is version 3"), "{a}");
         // One that can't say what it is proves nothing, unless the others already don't match.
@@ -405,6 +443,8 @@ mod tests {
         // Different builds of one protocol work together.
         assert!(said(&[("ctx", b("a", 13)), ("CTX.app", b("b", 13))], &server("b", 13)).0 == Some(true));
         assert!(said(&[("ctx", b("b", 13))], &server("a", 13)).0 == Some(true));
-        assert_eq!(advice(&[("ctx", b("a", 13))], &server("a", 13), true).unwrap().0, Some(false));
+        assert_eq!(advice(&[("ctx", b("a", 13))], &server("a", 13), true, false).unwrap().0, Some(false));
+        let (ok, a) = advice(&[("ctx", b("a", 13))], &server("a", 13), false, true).unwrap();
+        assert!(ok == Some(false) && a.contains("older ctx-fence") && a.contains("sudo ctx update"), "{a}");
     }
 }

@@ -1,6 +1,6 @@
 //! Sentences about agents' accounts. ctx switches to an agent and sets up its own hooks and skills
 //! inside one; the accounts themselves (making, sharing, limiting, locking) and the spaces they
-//! work in are `ctx-fence`'s, and its sentences typed at ctx are answered with where they go.
+//! work in are `fence`'s, and its sentences typed at ctx are answered with where they go.
 //!
 //! These share verbs with the main grammar (`remove`, `show`, `rename`) but have their own shape,
 //! `<verb> agent "<name>" …`, so they're read here first and fall through to the main grammar when
@@ -15,7 +15,7 @@ pub enum AgentCommand {
     Switch { name: String, tab: Option<u64> },
     /// ctx's hooks and skills for each agent program on its PATH, installed as the agent.
     SetUp { name: String },
-    /// A sentence of ctx-fence's, as it takes it (without the program's name).
+    /// A sentence of fence's, as it takes it (without the program's name).
     Fence { sentence: String },
 }
 
@@ -105,7 +105,7 @@ pub fn parse(tokens: &[Token]) -> Option<Result<Parsed, ParseError>> {
     }))
 }
 
-/// The words as they'd be typed at a shell for ctx-fence (`make agent named "b"` is its
+/// The words as they'd be typed at a shell for fence (`make agent named "b"` is its
 /// `make agent "b"`).
 fn fence_sentence(tokens: &[Token]) -> String {
     let named = |i: usize| i == 2 && tokens[i].text.eq_ignore_ascii_case("named");
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn accounts_are_ctx_fences() {
+    fn accounts_are_fences() {
         for (s, fence) in [
             ("make agent named b", "make agent \"b\""),
             ("allow agent a to read \"~/My notes\"", "allow agent \"a\" to read \"~/My notes\""),

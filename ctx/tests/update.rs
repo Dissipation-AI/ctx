@@ -24,8 +24,12 @@ struct Computer {
     set: PathBuf,
 }
 
-/// The root helper's file. (On Linux ctx-fence is a package, which updates it.)
+/// fence's files on a Mac. (On Linux it's a package, which updates it.)
 const HELPER: &str = "Library/PrivilegedHelperTools/ctx-fence";
+const SERVICE: &str = "Library/LaunchDaemons/com.ctx-fence.helper.plist";
+
+/// A stand-in for the program fence, in a set.
+const FENCE: &str = r#"echo '{"version":"0.2.0+eeeeeeeeeeee","helper":6,"running":6}'"#;
 
 impl Computer {
     fn new(s: &Server, old_protocol: u32) -> Computer {
@@ -40,7 +44,10 @@ impl Computer {
         std::fs::create_dir_all(set.join("bin")).unwrap();
         std::fs::copy(ctx_bin(), set.join("bin/ctx")).unwrap();
         script(&set.join("bin/ctx-launch"), "# new");
-        script(&set.join("bin/ctx-fence"), "# new");
+        if MAC {
+            script(&set.join("fence/fence"), FENCE);
+            script(&set.join("fence/prepare.sh"), "cd \"$1\"; echo new helper >helper; echo new >service.plist");
+        }
         let me = String::from_utf8(Command::new(ctx_bin()).arg("--version").output().unwrap().stdout).unwrap();
         script(&set.join("bin/ctx-tui"), &format!("echo 'ctx-tui{}'", me.trim().trim_start_matches("ctx")));
         for skill in ["using-ctx", "interactive-programs"] {
@@ -101,7 +108,11 @@ fn every_piece_changes_and_open_tabs_stay() {
     assert!(new("usr/local/bin/ctx-launch"));
     // It wasn't installed before: an update adds it.
     assert!(files.contains_key(&c.root.join("usr/local/bin/ctx-tui")));
-    assert!(!MAC || (new(HELPER) && new("usr/local/bin/ctx-fence")));
+    if MAC {
+        assert!(new(HELPER) && new(SERVICE) && files.contains_key(&c.root.join("usr/local/bin/fence")));
+        assert!(!files.contains_key(&c.root.join("usr/local/bin/ctx-fence")), "fence's old name is still there");
+        assert!(!files.keys().any(|p| p.to_string_lossy().contains("fence.new")), "{:?}", files.keys());
+    }
     assert_eq!(files[&c.root.join("usr/local/bin/ctx")], std::fs::read(ctx_bin()).unwrap());
     assert!(
         !files.keys().any(|p| [".ctx-old", ".ctx-new"].iter().any(|e| p.to_string_lossy().contains(e))),
@@ -111,6 +122,24 @@ fn every_piece_changes_and_open_tabs_stay() {
     assert_eq!(shell(), before, "the tab's shell is another one");
     let (said, code) = c.ctx(&s, &["status"], &[]);
     assert!(code == 0 && said.contains("ctx-tui: ") && said.contains("They match."), "{said}");
+    assert!(!MAC || said.contains("fence: 0.2.0+eeeeeeeeeeee"), "{said}");
+}
+
+/// A set without fence (its repository can't be read from here): the rest moves, fence stays, and
+/// `ctx status` says so while it's the one from before ctx-fence had its own repository.
+#[test]
+fn without_a_new_fence_the_old_one_stays() {
+    let s = Server::start("update-no-fence");
+    let c = Computer::new(&s, PROTOCOL_VERSION);
+    let _ = std::fs::remove_dir_all(c.set.join("fence"));
+    let (said, code) = c.install(&s, &[], &[]);
+    assert_eq!(code, 0, "{said}");
+    let (said, code) = c.ctx(&s, &["status"], &[]);
+    assert_eq!(code, 0, "{said}");
+    if MAC {
+        assert_eq!(std::fs::read_to_string(c.root.join(HELPER)).unwrap(), "#!/bin/sh\n# old\n");
+        assert!(said.contains("older ctx-fence") && said.contains("sudo ctx update"), "{said}");
+    }
 }
 
 #[test]
