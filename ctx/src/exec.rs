@@ -224,7 +224,7 @@ fn no_server(msg: &str, format: Format) -> Out {
     out.code(2)
 }
 
-fn execute(s: Sentence, caller: Caller) -> Out {
+pub(crate) fn execute(s: Sentence, caller: Caller) -> Out {
     let format = s.format;
     let mut out = Out::default();
     match s.command {
@@ -292,7 +292,15 @@ fn execute(s: Sentence, caller: Caller) -> Out {
         Command::RemoveLauncher { name } => launchers::remove(&name, format),
         Command::ListLaunchers => launchers::list(format),
         Command::ListAgents => crate::accounts::list(format),
+        Command::ListSettings => settings(format),
         Command::Agent(c) => crate::accounts::run(c, s.canonical, caller == Caller::Cli),
+        Command::View { of, start } => {
+            if caller != Caller::Cli {
+                out.err("view feeds a program that draws tabs; agents use read, wait and find instead.");
+                return out.code(1);
+            }
+            out.code(crate::view::run(of, start, &s.canonical))
+        }
         Command::Mcp => {
             if caller != Caller::Cli {
                 out.err("Already serving MCP.");
@@ -368,6 +376,30 @@ fn server_request(sentence: String, mut req: Request, format: Format, caller: Ca
             }
         }
     }
+}
+
+/// Every setting as ctx reads it, so nothing else has to read the file.
+fn settings(format: Format) -> Out {
+    let mut out = Out::default();
+    let file = client::paths().config;
+    let (settings, problem) = match config::Config::load(&file) {
+        Ok(c) => (c, None),
+        Err(e) => (config::Config::default(), Some(e)),
+    };
+    match format {
+        Format::Text => {
+            if let Some(p) = &problem {
+                out.err(format!("The defaults, because of a mistake in the file. {p}"));
+            }
+            out.line(format!("# {}", file.display()));
+            out.stdout.push_str(&settings.to_toml());
+        }
+        _ => {
+            let v = serde_json::json!({ "file": file, "problem": problem, "settings": settings });
+            out.line(structured(&with_schema(v), format));
+        }
+    }
+    out
 }
 
 /// Whether there's a person to ask.

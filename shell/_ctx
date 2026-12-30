@@ -3,7 +3,7 @@
 
 _ctx() {
   local -a verbs
-  verbs=(list read find status open close rename move clear reopen forget run type press wait show attach install remove mcp make rebuild restart update help)
+  verbs=(list read find status open close rename move clear reopen forget run type press wait show attach install remove mcp make rebuild restart update view help)
   if (( CURRENT == 2 )); then
     compadd -- $verbs
     return
@@ -11,7 +11,7 @@ _ctx() {
   local verb=${words[2]} prev=${words[CURRENT-1]}
   local -A phrase_words tab_after
   phrase_words=(
-    list 'activity agents as by closed commands in launchers since tabs up'
+    list 'activity agents as by closed commands in launchers settings since tabs up'
     read 'as command everything in last up with'
     find 'as at by in since up'
     status 'as'
@@ -35,6 +35,7 @@ _ctx() {
     rebuild 'as launcher'
     restart 'as server without'
     update 'as without'
+    view 'as of without'
     help ''
   )
   tab_after=(
@@ -62,6 +63,7 @@ _ctx() {
     rebuild ''
     restart ''
     update ''
+    view ''
     help ''
   )
   if [[ " ${tab_after[$verb]} " == *" $prev "* ]]; then

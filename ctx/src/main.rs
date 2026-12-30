@@ -12,6 +12,7 @@ mod integrations;
 mod launchers;
 mod piped;
 mod update;
+mod view;
 
 use std::io::Write;
 

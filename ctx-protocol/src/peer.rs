@@ -289,6 +289,11 @@ fn acts(c: char) -> bool {
         || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Whether a character has no place in a row of cells: a terminal would act on it or move.
+pub fn acts_or_breaks(c: char) -> bool {
+    acts(c) || matches!(c, '\n' | '\t')
+}
+
 /// One text without what a terminal would act on; colour sequences (`ESC [ … m`) stay.
 pub fn clean_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
