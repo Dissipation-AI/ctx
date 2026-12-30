@@ -5,10 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+default-run = "ctx"
 
 [dependencies]
 ctx-cli.workspace = true
-ctx-fence.workspace = true
 ctx-mcp.workspace = true
 ctx-protocol.workspace = true
 ctx-server.workspace = true

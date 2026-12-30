@@ -1,6 +1,6 @@
 //! `ctx piped <program> [args…]` (not a sentence): run a program on plain pipes, exactly as if
 //! it had been started without ctx, and show everything that passes through them in a piped tab
-//! of this account's ctx server (SPEC, "Agents run in ctx tabs"). ctx-fence's door runs commands
+//! of this account's ctx server (SPEC, "Agents run in ctx tabs"). fence's door runs commands
 //! that come over SSH this way, so Paperclip's runs are recorded like any tab.
 //!
 //! The account's server runs the program, not this command: this hands the server its standard

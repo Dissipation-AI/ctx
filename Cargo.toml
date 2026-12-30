@@ -8,8 +8,6 @@ members = [
     "ctx-mcp",
     "ctx",
     "ctx-launch",
-    "ctx-accounts",
-    "ctx-fence",
     "ctx-sessions",
 ]
 
@@ -42,8 +40,6 @@ ctx-cli = { path = "ctx-cli" }
 ctx-store = { path = "ctx-store" }
 ctx-server = { path = "ctx-server" }
 ctx-mcp = { path = "ctx-mcp" }
-ctx-accounts = { path = "ctx-accounts" }
-ctx-fence = { path = "ctx-fence" }
 ctx-sessions = { path = "ctx-sessions" }
 
 [profile.release]

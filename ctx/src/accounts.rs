@@ -1,5 +1,5 @@
 //! `ctx switch to agent`, `ctx set up agent` and `ctx list agents`: using agents' accounts. Making
-//! and changing them is ctx-fence's.
+//! and changing them is fence's.
 
 use crate::client::{Connection, NoServer};
 use crate::exec::Out;
@@ -17,7 +17,7 @@ pub fn run(cmd: AgentCommand, canonical: String, interactive: bool) -> Out {
         AgentCommand::SetUp { name } => set_up(&name),
         AgentCommand::Fence { sentence } => Err((
             format!(
-                "ctx-fence keeps the accounts, and ctx doesn't change them. Try: ctx-fence {sentence}\n(`ctx-fence help` lists its sentences.)"
+                "fence keeps the accounts, and ctx doesn't change them. Try: fence {sentence}\n(`fence help` lists its sentences.)"
             ),
             1,
         )),
@@ -150,26 +150,25 @@ fn set_up(name: &str) -> Result<Vec<String>, Failure> {
     }
 }
 
-/// `ctx list agents`: ctx-fence's list, which is the machine's record of them.
+/// `ctx list agents`: fence's list, which is the machine's record of them.
 pub fn list(format: Format) -> Out {
     let mut out = Out::default();
-    let mut cmd = std::process::Command::new("ctx-fence");
+    let refuse = |mut out: Out, why: String| {
+        out.err(why);
+        out.ctx_error = true;
+        out.code(1)
+    };
+    let Some(fence) = ctx_server::fence::program() else {
+        return refuse(out, "There are no agents: fence, which keeps their accounts, isn't installed here.".into());
+    };
+    let mut cmd = std::process::Command::new(fence);
     cmd.args(["list", "agents"]);
     if format != Format::Text {
         cmd.args(["as", "json"]);
     }
     let got = match cmd.output() {
         Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            out.err("There are no agents: ctx-fence, which keeps their accounts, isn't installed here.");
-            out.ctx_error = true;
-            return out.code(1);
-        }
-        Err(e) => {
-            out.err(format!("Couldn't run ctx-fence: {e}"));
-            out.ctx_error = true;
-            return out.code(1);
-        }
+        Err(e) => return refuse(out, format!("Couldn't run fence: {e}")),
     };
     let text = String::from_utf8_lossy(&got.stdout);
     match (format, serde_json::from_str::<serde_json::Value>(&text)) {

@@ -217,7 +217,7 @@ pub const VERBS: &[Verb] = &[
             ("ctx list launchers", "Scoped launchers ctx made, and which tabs are running them now."),
             (
                 "ctx list agents",
-                "The agents, as ctx-fence's record has them: grants, spaces, limits and who sees their tabs.",
+                "The agents, as fence's record has them: grants, spaces, limits and who sees their tabs.",
             ),
         ],
         hidden: false,

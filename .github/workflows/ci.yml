@@ -45,28 +45,17 @@ jobs:
       - name: Budgets (binary size, memory, latency)
         run: scripts/budgets.sh
 
-      - name: Install script (the helper signed by this Mac's certificate, kept across updates)
+      - name: Install script, on a Mac without fence
         run: |
           cargo build --release
-          dr() { codesign -d -r- /Library/PrivilegedHelperTools/ctx-fence 2>&1 | grep designated; }
           sudo scripts/install.sh "$USER"
-          first=$(dr); echo "$first"
-          echo "$first" | grep -q 'identifier "com.ctx-fence.helper" and certificate leaf'
           sudo scripts/install.sh "$USER"
-          [ "$(dr)" = "$first" ]
-          for i in 1 2 3 4 5 6 7 8 9 10; do [ -S /var/run/ctx-fence-helper.sock ] && break; sleep 1; done
-          sudo launchctl print system/com.ctx-fence.helper >/dev/null
-          sudo ctx-fence apply
-      - name: An account's tabs live only in its own server (makes and deletes throwaway accounts)
-        run: CTX_REAL_ACCOUNTS=1 cargo test -p ctx --test real_accounts -- --nocapture
-
-      - name: Uninstall
-        run: |
+          ctx open tab named Installed at /tmp
+          ctx run in Installed 'echo works' | grep -x works
+          ctx list agents 2>&1 | grep "fence, which keeps their accounts, isn't installed"
+          ctx status | grep "They match."
           sudo scripts/install.sh --remove
-          [ ! -e "/Library/Application Support/ctx/signing" ] && [ ! -e /Library/PrivilegedHelperTools/ctx-fence ]
-
-      - name: ctx-fence on a Mac (makes and deletes a throwaway agent with sudo)
-        run: ctx-fence/dist/macos/selftest.sh
+          [ ! -e /usr/local/bin/ctx ]
 
   update:
     runs-on: macos-15
@@ -100,11 +89,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig (for libghostty-vt) and the access-list tools
+      - name: Install Zig (for libghostty-vt) and zsh
         run: |
           curl -sSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | tar xJ -C "$RUNNER_TEMP"
           echo "ZIG=$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
-          sudo apt-get install -y acl zsh
+          sudo apt-get install -y zsh
           # The runner leaves zsh's function folders group-writable, so compinit stops every new
           # tab's zsh at "Ignore insecure directories and continue [y]?" before its first prompt.
           zsh -c 'autoload -Uz compaudit; compaudit' | xargs -r sudo chmod g-w,o-w
@@ -114,19 +103,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Accounts and access lists
+      - name: Tests
         run: |
-          cargo clippy -p ctx-accounts -p ctx-protocol -p ctx-fence --all-targets -- -D warnings
-          cargo test -p ctx-accounts -p ctx-protocol -p ctx-fence
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
 
-      - name: Everything else
-        run: cargo test --all-targets
-
-      - name: An account's tabs live only in its own server (makes and deletes throwaway accounts)
+      - name: Install script, on a machine without fence
         run: |
           cargo build --release
           sudo scripts/install.sh "$USER"
-          sudo ctx-fence apply
-          # A login that has the group the owner was just put in.
-          sg hire -c "CTX_REAL_ACCOUNTS=1 cargo test -p ctx --test real_accounts -- --nocapture"
+          ctx open tab named Installed at /tmp
+          ctx run in Installed 'echo works' | grep -x works
+          ctx list agents 2>&1 | grep "fence, which keeps their accounts, isn't installed"
+
+      - name: An agent's server doesn't start when nothing can fence it
+        run: |
+          sudo groupadd --system ctx-agents
+          sudo useradd -m -G ctx-agents lone-agent
+          if sudo runuser -u lone-agent -- timeout 10 ctx server 2> /tmp/said; then exit 1; fi
+          cat /tmp/said
+          grep "the program fence, which does that, isn't installed" /tmp/said
           sudo scripts/install.sh --remove

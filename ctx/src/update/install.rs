@@ -8,9 +8,8 @@
 //! The work runs in a process of its own, in its own session and deaf to hangups: restarting the
 //! server ends the tab that `sudo ctx update` may have been typed in.
 
-use super::pieces::{self, Commits, Places, Running, app_program, build_of, test_root};
-use ctx_fence::helper::HELPER_VERSION;
-use ctx_fence::sys::{Machine, Observe};
+use super::Set;
+use super::pieces::{self, Commits, Places, Running, app_program, build_of, fence_of, test_root};
 use ctx_protocol::{COMMIT, PROTOCOL_VERSION, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,8 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const SIGN: &str = include_str!("../../../scripts/sign-helper.sh");
-const MAC_SERVICE: &str = include_str!("../../../ctx-fence/dist/macos/com.ctx-fence.helper.plist");
+/// What launchd calls fence's helper.
 const LABEL: &str = "com.ctx-fence.helper";
 const SKILLS: &[&str] = &["using-ctx", "interactive-programs"];
 
@@ -40,14 +38,14 @@ impl Owner {
         Ok(Owner { name: a.name, uid: a.uid, home: a.home })
     }
 
-    /// Whose ctx this is: ctx-fence's record says, else whoever typed `sudo`.
+    /// Whose ctx this is: fence's record says, else whoever typed `sudo`.
     pub fn find() -> Result<Owner, String> {
         if test_root().is_some() {
             let home = PathBuf::from(ctx_server::sys::home());
             return Ok(Owner { name: ctx_server::sys::username(), uid: ctx_server::sys::uid(), home });
         }
-        let recorded = ctx_fence::config::Desired::load(&ctx_fence::config::etc()).ok().map(|d| d.machine.owner);
-        let name = recorded
+        let name = ctx_server::fence::machine()
+            .map(|m| m.owner)
             .or_else(|| std::env::var("SUDO_USER").ok())
             .filter(|n| n != "root")
             .ok_or("can't tell whose ctx this is; run it with sudo from your own account")?;
@@ -79,21 +77,21 @@ enum Source {
     File(PathBuf),
     Folder(PathBuf),
     Text(String),
+    /// Take what's there away.
+    Nothing,
 }
 
 struct Item {
     source: Source,
     dest: PathBuf,
     mode: u32,
-    /// Sign it as this with the Mac's own certificate.
-    sign: Option<&'static str>,
     /// Leave it the owner's (the app); everything else is root's.
     owners: bool,
 }
 
 impl Item {
     fn new(source: Source, dest: &Path, mode: u32) -> Item {
-        Item { source, dest: dest.into(), mode, sign: None, owners: false }
+        Item { source, dest: dest.into(), mode, owners: false }
     }
 }
 
@@ -157,7 +155,7 @@ fn put_back(swaps: &[Swap]) -> Result<(), String> {
 struct Install {
     places: Places,
     owner: Owner,
-    /// The built set: `bin/` (maybe with ctx-tui), `skills/`, maybe `CTX.app` and `set.json`.
+    /// The built set: `bin/` (maybe with ctx-tui), `skills/`, maybe `CTX.app`, `fence/` and `set.json`.
     set: PathBuf,
     /// The first install (scripts/install.sh): make what isn't there, leave the app and server be.
     first: bool,
@@ -170,37 +168,29 @@ impl Install {
         test_root().is_none()
     }
 
-    /// Whether launchd has to be told about the helper. Otherwise it's left alone: it starts the
-    /// helper from its file for each request, and the ones running watch over agents' servers.
-    fn new_service(&self) -> bool {
-        std::fs::read_to_string(&self.places.helper_service).ok() != self.service().ok()
-    }
-
-    /// What has launchd listen for the helper. Only the group `hire` may connect, which the owner
-    /// is in; launchd takes the group by number, so it's made here.
-    fn service(&self) -> Result<String, String> {
-        let group = ctx_fence::config::HIRE;
-        let gid = || Machine.group(group).map(|g| g.gid);
-        if !self.real() {
-            return Ok(MAC_SERVICE.replace("HIRE_GID", "0"));
+    /// fence as it will be installed, in a folder only root can write: fence's own script adds the
+    /// signed helper and what has launchd start it. None when the set has no fence.
+    fn prepare_fence(&self) -> Result<Option<PathBuf>, String> {
+        let dir = self.places.state.join("fence.new");
+        remove(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !self.set.join("fence/fence").is_file() {
+            return Ok(None);
         }
-        let ds = |args: &[&str]| run(Command::new("/usr/sbin/dseditgroup").arg("-o").args(args));
-        if gid().is_none() {
-            ds(&["create", "-r", group, group])?;
-            let _ = Command::new("/usr/bin/dscacheutil").arg("-flushcache").output();
+        run(Command::new("cp").arg("-R").arg(self.set.join("fence")).arg(&dir))?;
+        if self.real() {
+            run(Command::new("chown").args(["-R", "0:0"]).arg(&dir))?;
+            run(Command::new("chmod").args(["-R", "go-w"]).arg(&dir))?;
         }
-        if !Machine.groups_of(&self.owner.name).contains(group) {
-            ds(&["edit", "-a", &self.owner.name, "-t", "user", group])?;
-        }
-        let gid = gid().ok_or(format!("the group {group} wasn't made"))?;
-        Ok(MAC_SERVICE.replace("HIRE_GID", &gid.to_string()))
+        run(Command::new("/bin/sh").arg(dir.join("prepare.sh")).arg(&dir).arg(&self.owner.name))
+            .map_err(|e| format!("couldn't make fence ready: {e}"))?;
+        Ok(Some(dir))
     }
 
     fn has_tui(&self) -> bool {
         self.set.join("bin/ctx-tui").is_file()
     }
 
-    fn items(&self) -> Result<Vec<Item>, String> {
+    fn items(&self, fence: Option<&Path>) -> Result<Vec<Item>, String> {
         let p = &self.places;
         let bin = |n: &str| Source::File(self.set.join("bin").join(n));
         let mac = cfg!(target_os = "macos");
@@ -224,25 +214,25 @@ impl Install {
         if self.first && mac && Path::new("/opt/homebrew/bin").is_dir() {
             v.push(Item::new(Source::Text("/opt/homebrew/bin\n".into()), &p.brew_path, 0o644));
         }
-        if mac && (self.first || p.helper.exists()) {
-            v.push(Item::new(bin("ctx-fence"), &p.fence, 0o755));
-            v.push(Item { sign: Some(LABEL), ..Item::new(bin("ctx-fence"), &p.helper, 0o755) });
-            if self.new_service() {
-                v.push(Item::new(Source::Text(self.service()?), &p.helper_service, 0o644));
+        if let Some(dir) = fence {
+            for (name, dest, mode) in
+                [("fence", &p.fence, 0o755), ("helper", &p.helper, 0o755), ("service.plist", &p.helper_service, 0o644)]
+            {
+                v.push(Item::new(Source::File(dir.join(name)), dest, mode));
+            }
+            if p.old_fence.symlink_metadata().is_ok() {
+                v.push(Item::new(Source::Nothing, &p.old_fence, 0));
             }
         }
         if let Some(app) = &self.app {
             v.push(Item { owners: true, ..Item::new(Source::Folder(self.set.join("CTX.app")), app, 0o755) });
         }
-        let commits: Commits = match std::fs::read(self.set.join("set.json")) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("set.json: {e}"))?,
-            Err(_) => Commits { ctx: COMMIT.into(), ..Commits::default() },
-        };
+        let commits = Set::read(&self.set).map(|s| s.commits);
+        let commits = commits.unwrap_or_else(|| Commits { ctx: COMMIT.into(), ..Commits::default() });
         let receipt = json!({
             "commits": commits,
             "version": VERSION,
             "protocol": PROTOCOL_VERSION,
-            "helper": HELPER_VERSION,
             "installed_at": ctx_protocol::time::iso_utc(ctx_protocol::time::now_ms()),
         });
         v.push(Item::new(Source::Text(format!("{receipt:#}\n")), &p.receipt(), 0o644));
@@ -259,6 +249,7 @@ impl Install {
         remove(&new).map_err(err)?;
         remove(&beside(&i.dest, "old")).map_err(err)?;
         match &i.source {
+            Source::Nothing => return Ok(()),
             Source::File(from) => std::fs::copy(from, &new).map(|_| ()).map_err(err)?,
             Source::Text(t) => std::fs::write(&new, t).map_err(err)?,
             Source::Folder(from) if cfg!(target_os = "macos") => {
@@ -276,11 +267,7 @@ impl Install {
         if self.real() {
             let whose = if i.owners { self.owner.name.clone() } else { "0:0".into() };
             run(Command::new("chown").args(["-R", &whose]).arg(&new))?;
-            if let Some(id) = i.sign {
-                run(Command::new("/bin/sh").args(["-c", SIGN, "sign-helper"]).arg(&new).arg(id))
-                    .map_err(|e| format!("couldn't sign {}: {e}", i.dest.display()))?;
-            }
-            if cfg!(target_os = "macos") && (i.sign.is_some() || i.owners) {
+            if cfg!(target_os = "macos") && (i.owners || i.dest == self.places.helper) {
                 run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new))?;
             }
         }
@@ -297,13 +284,16 @@ impl Install {
             f.sync_all()
         };
         write().map_err(|e| format!("couldn't write {}: {e}", journal.display()))?;
-        for (n, s) in swaps.iter().enumerate() {
-            let r = (|| {
+        for (n, (s, i)) in swaps.iter().zip(items).enumerate() {
+            let r = (|| -> Result<(), String> {
                 if n == swaps.len() / 2 {
                     fail_here("swap")?;
                 }
                 if s.had_old {
                     std::fs::rename(&s.dest, beside(&s.dest, "old")).map_err(|e| e.to_string())?;
+                }
+                if matches!(i.source, Source::Nothing) {
+                    return Ok(());
                 }
                 std::fs::rename(beside(&s.dest, "new"), &s.dest).map_err(|e| e.to_string())
             })();
@@ -359,15 +349,17 @@ impl Install {
                 return Err(format!("the installed {what} is {} (ctx {}), not the new one", b.version, b.ctx));
             }
         }
-        if self.real() && self.places.helper.exists() {
+        if self.set.join("fence").is_dir() {
+            let new = fence_of(&self.set.join("fence/fence")).ok_or("the new fence doesn't run")?;
             let start = Instant::now();
+            // Asked as the owner, whom the helper answers.
             loop {
-                let helper = self.probe()?.helper;
-                if helper == Some(HELPER_VERSION) {
+                let now = self.probe()?.fence;
+                if now.as_ref().is_some_and(|f| f.version == new.version && f.running == Some(new.helper)) {
                     break;
                 }
                 if start.elapsed() > Duration::from_secs(15) {
-                    return Err(format!("the helper answers as {helper:?}, not version {HELPER_VERSION}"));
+                    return Err(format!("the installed fence answers as {now:?}, not {}", new.version));
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -453,11 +445,17 @@ impl Install {
             let swaps: Vec<Swap> = serde_json::from_slice(&b).unwrap_or_default();
             self.undo(&swaps)?;
         }
-        let items = self.items()?;
-        let new_service = self.new_service();
+        let fence = self.prepare_fence()?;
+        let items = self.items(fence.as_deref())?;
+        // launchd starts the helper from its file for each request, so it's told only of a new
+        // service: the helpers that run now watch over agents' servers.
+        let read = |p: &Path| std::fs::read(p).ok();
+        let new_service =
+            fence.as_ref().is_some_and(|d| read(&d.join("service.plist")) != read(&self.places.helper_service));
         let old_server = self.probe()?.server_protocol;
         println!("Copying the new pieces beside the old ones...");
-        let copied = items.iter().try_for_each(|i| self.copy(i)).and_then(|()| fail_here("copy"));
+        let copied: Result<(), String> = items.iter().try_for_each(|i| self.copy(i)).and_then(|()| fail_here("copy"));
+        fence.iter().for_each(|d| drop(remove(d)));
         if let Err(e) = copied {
             items.iter().for_each(|i| drop(remove(&beside(&i.dest, "new"))));
             return Err(e);
@@ -539,6 +537,10 @@ fn start(args: &[String]) -> Result<i32, String> {
         return Err("installing needs an administrator: sudo ctx update".into());
     }
     let places = Places::new();
+    if places.updates_fence() && Set::read(&set).is_some_and(|s| s.older()) {
+        println!("The ctx installed until now didn't know every piece there is; gathering them again.");
+        return super::as_root(flag("--without-asking"));
+    }
     let first = args.iter().position(|a| a == "--first").and_then(|i| args.get(i + 1));
     let owner = match first {
         Some(n) => Owner::named(n)?,

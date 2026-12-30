@@ -23,7 +23,7 @@ ctx list tabs|closed tabs|commands|activity|launchers|agents [in "<tab>"] [by me
 - `ctx list commands in "Dev server"`: Commands run in that tab: where, exit status, start time, duration. No output.
 - `ctx list activity by claude since 1 hour ago`: The activity log: who did what to which tab, newest first.
 - `ctx list launchers`: Scoped launchers ctx made, and which tabs are running them now.
-- `ctx list agents`: The agents, as ctx-fence's record has them: grants, spaces, limits and who sees their tabs.
+- `ctx list agents`: The agents, as fence's record has them: grants, spaces, limits and who sees their tabs.
 
 ### `read`
 

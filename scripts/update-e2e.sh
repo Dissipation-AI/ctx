@@ -1,8 +1,9 @@
 #!/bin/bash
 # `sudo ctx update` for real: installs an older build, updates it, and checks the versions of ctx,
-# CTX.app (when ../ctx-app is built), ctx-tui (when ../ctx-tui is there), the server and the root helper; then a commit that doesn't
-# build, one whose helper doesn't work, and one that has to restart the server, typed in a tab
-# that the restart ends. For CI's Macs, where sudo needs no password: it replaces the installed
+# CTX.app (when ../ctx-app is built), ctx-tui (when ../ctx-tui is there), the server, and fence with
+# its root helper (when ../ctx-fence is built; ctx-fence's own CI runs this so); then a commit that
+# doesn't build, a fence whose helper doesn't work, and one that has to restart the server, typed in
+# a tab that the restart ends. For CI's Macs, where sudo needs no password: it replaces the installed
 # ctx, so it refuses to run anywhere else. Build first: cargo build --release (and, for the app,
 # cargo xtask bundle in ../ctx-app).
 set -euo pipefail
@@ -27,6 +28,8 @@ repos="ctx"
 if [ -d "$here/../ctx-app/target/CTX.app" ]; then app=1; repos="ctx ctx-app"; fi
 tui=""
 if [ -d "$here/../ctx-tui" ]; then tui=1; repos="$repos ctx-tui"; fi
+fence=""
+if [ -x "$here/../ctx-fence/target/release/fence" ]; then fence=1; repos="$repos ctx-fence"; fi
 for r in $repos; do
     git clone -q "$here/../$r" "$work/$r"
     # The updater's builds start from this checkout's, so each takes less time.
@@ -44,13 +47,17 @@ matches() {
         python3 -c 'import json,sys; sys.exit(not json.load(sys.stdin)["installed"]["match_each_other"])'
 }
 app_version() { /Applications/CTX.app/Contents/MacOS/CTX --version; }
-sums() { shasum /usr/local/bin/ctx /usr/local/bin/ctx-launch /Library/PrivilegedHelperTools/ctx-fence /usr/local/bin/ctx-fence; }
+sums() { shasum /usr/local/bin/ctx* /usr/local/bin/fence /Library/PrivilegedHelperTools/ctx-fence 2> /dev/null || true; }
 shell_pid() { ctx run in Kept 'echo $$'; }
 
 step "Installing the older build"
 mkdir -p ~/.config/ctx
 echo 'shell = "/bin/zsh"' > ~/.config/ctx/config.toml
 sudo "$here/scripts/install.sh" "$USER"
+if [ $fence ]; then
+    sudo "$here/../ctx-fence/scripts/install.sh" "$USER"
+    signature=$(codesign -d -r- /Library/PrivilegedHelperTools/ctx-fence 2>&1 | grep designated)
+fi
 if [ $app ]; then
     ditto "$here/../ctx-app/target/CTX.app" /Applications/CTX.app
     open /Applications/CTX.app
@@ -73,6 +80,10 @@ if [ $tui ]; then
     echo >> "$work/ctx-tui/README.md"
     newtui=$(commit ctx-tui "A newer ctx-tui")
 fi
+if [ $fence ]; then
+    echo >> "$work/ctx-fence/README.md"
+    newfence=$(commit ctx-fence "A newer fence")
+fi
 update || die "the update failed"
 if [ $tui ]; then
     # Not installed before: the update adds it.
@@ -81,8 +92,11 @@ fi
 [[ $(ctx --version) == *"+$new "* ]] || die "ctx isn't $new: $(ctx --version)"
 [ "$(shell_pid)" = "$pid" ] || die "the tab's shell is another one"
 matches || die "the pieces don't match"
-signature=$(codesign -d -r- /Library/PrivilegedHelperTools/ctx-fence 2>&1)
-[[ $signature == *"certificate leaf"* ]] || die "the helper lost its signature: $signature"
+if [ $fence ]; then
+    [[ $(fence version) == *"+$newfence "* ]] || die "fence isn't $newfence: $(fence version)"
+    now=$(codesign -d -r- /Library/PrivilegedHelperTools/ctx-fence 2>&1 | grep designated)
+    [[ $now == *"certificate leaf"* && $now == "$signature" ]] || die "the helper's signature changed: $signature, $now"
+fi
 if [ $app ]; then
     [[ $(app_version) == *"+$newapp (ctx $new,"* ]] || die "CTX.app isn't $newapp: $(app_version)"
     [ "$(pgrep -x CTX)" != "$oldapp" ] || die "the old CTX.app still runs"
@@ -100,19 +114,21 @@ if update; then die "a broken build was installed"; fi
 [ "$(sums)" = "$before" ] || die "a failed build changed something"
 git -C "$work/ctx" revert --no-edit HEAD > /dev/null
 
+if [ $fence ]; then
 step "A helper that doesn't work: everything goes back"
 perl -0pi -e 's/\nfn main\(\) \{/\nfn main() {\n    if std::env::args().count() < 9 { std::process::exit(1); }/' \
-    "$work/ctx/ctx-fence/src/main.rs"
-commit ctx "A helper that quits" > /dev/null
+    "$work/ctx-fence/src/main.rs"
+commit ctx-fence "A helper that quits" > /dev/null
 pid=$(shell_pid)
 if update; then die "a helper that quits was installed"; fi
 [ "$(sums)" = "$before" ] || die "the old pieces aren't back"
-probe=$(ctx update-probe)
-[[ $probe =~ \"helper\":[0-9] ]] || die "the old helper doesn't answer: $probe"
+says=$(fence version as json)
+[[ $says =~ \"running\":[0-9] ]] || die "the old helper doesn't answer: $says"
 [ "$(shell_pid)" = "$pid" ] || die "the tab's shell is another one"
 matches || die "the pieces don't match"
 if [ $app ]; then pgrep -x CTX > /dev/null || die "CTX.app didn't open again"; fi
-git -C "$work/ctx" revert --no-edit HEAD > /dev/null
+git -C "$work/ctx-fence" revert --no-edit HEAD > /dev/null
+fi
 
 step "Another protocol: it says the server has to restart, and does so only when told"
 lib=$work/ctx/ctx-protocol/src/lib.rs
