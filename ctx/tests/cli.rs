@@ -932,7 +932,17 @@ fn reopen_tabs_from_last_session_after_a_crash_and_a_clean_stop() {
     s.ctx(&["open", "tab", "named", "Two", "at", "/tmp", "in", "window", "Work"]).ok();
     s.ctx(&["run", "in", "One", "export SESSION_KEEP=yes"]).ok();
     s.ctx(&["run", "in", "One", "true"]).ok();
-    let before = s.ctx(&["list", "tabs"]).ok().stdout.clone();
+    // (A command is over a moment before its shell is back at the prompt.)
+    let list = || s.ctx(&["list", "tabs"]).ok().stdout.clone();
+    let before = (0..50)
+        .map(|_| list())
+        .find(|l| {
+            !l.contains("busy") || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                false
+            }
+        })
+        .expect("every tab idle within 5 seconds");
     // A crash: nothing comes back by itself (reopen_on_launch = ask).
     s.kill_hard();
     s.spawn();

@@ -79,6 +79,13 @@ pub fn is_person(name: &str) -> bool {
     at_start().is_some_and(|m| m.owner == name) || machine().is_none_or(|m| !m.services.iter().any(|s| s == name))
 }
 
+/// Whether an account's file in fence's record says it's a person's. Asked only when the program,
+/// which knows, isn't there; anything unexpected in the file means no.
+#[cfg(any(target_os = "linux", test))]
+fn a_persons(file: &str) -> bool {
+    file.lines().take_while(|l| !l.starts_with('[')).any(|l| l.split_whitespace().eq(["kind", "=", "\"human\""]))
+}
+
 /// What a server starting on Linux does about its account's fences.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, PartialEq)]
@@ -95,7 +102,7 @@ enum Start {
 struct Seen {
     /// The account is in the group `ctx-agents`.
     agent: bool,
-    /// It has a file in fence's record and the OS doesn't say it's a person: a service, maybe.
+    /// It has a file in fence's record that doesn't say it's a person's: a service, maybe.
     maybe_fenced: bool,
     /// The machine has a record.
     record: bool,
@@ -145,9 +152,10 @@ pub fn confine_server() -> Result<(), String> {
     let says = |key: &str, value: &str| status.lines().any(|l| l.split_whitespace().eq([key, value]));
     let seen = Seen {
         agent: peer::in_group(&me, AGENTS),
-        maybe_fenced: Path::new(RECORD).join("agents.d").join(format!("{me}.toml")).exists()
-            && !peer::in_group(&me, "ctx-humans")
-            && !peer::in_group(&me, "hire"),
+        maybe_fenced: match std::fs::read_to_string(Path::new(RECORD).join("agents.d").join(format!("{me}.toml"))) {
+            Ok(file) => !a_persons(&file),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        },
         record: present(),
         came_through: id.as_deref() == Some(std::process::id().to_string().as_str()),
         held: says("NoNewPrivs:", "1") && says("Seccomp:", "2"),
@@ -201,5 +209,8 @@ mod tests {
         assert_eq!(start(Seen { came_through: true, ..person.clone() }), Ok(Start::Go));
         assert_eq!(start(Seen { program: None, ..person.clone() }), Ok(Start::Go));
         assert_eq!(start(Seen { record: false, ..person }), Ok(Start::Go));
+        assert!(a_persons("name = \"you\"\nkind = \"human\"\nuid = 501\n"));
+        assert!(!a_persons("name = \"db\"\nkind = \"service\"\ngroups = [\"hire\"]\n"));
+        assert!(!a_persons(""));
     }
 }
