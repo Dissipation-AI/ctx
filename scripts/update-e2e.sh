@@ -149,6 +149,7 @@ says=$(update 2>&1) || die "the update failed: $says"
 [[ $says == *"ctx-chat-sessions stays as it is"* ]] || die "it didn't say so: $says"
 [[ $(ctx-chat-sessions --version) == *"+$newchats" ]] || die "it's gone: $(ctx-chat-sessions --version)"
 mv "$work/away" "$work/ctx-chat-sessions"
+before=$(sums)
 fi
 
 step "Another protocol: it says the server has to restart, and does so only when told"
