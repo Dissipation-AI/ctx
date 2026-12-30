@@ -40,6 +40,8 @@ pub enum Kind {
     Condition,
     /// A program path.
     Program,
+    /// An account's name, whatever word it is.
+    Account,
 }
 
 impl Kind {
@@ -63,6 +65,7 @@ impl Kind {
             Kind::Name => "\"<name>\"",
             Kind::Condition => "\"<tab>\" is idle|shows \"<text>\"|is quiet for <duration>",
             Kind::Program => "<program>",
+            Kind::Account => "\"<name>\"",
         }
     }
 }
@@ -92,6 +95,8 @@ pub enum P {
     SignedBy,
     Like,
     Under,
+    OfAgent,
+    WithoutStarting,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -190,8 +195,8 @@ pub const VERBS: &[Verb] = &[
     Verb {
         name: "list",
         group: Group::Seeing,
-        summary: "List open tabs, closed tabs, a tab's commands, the activity log, launchers or agents.",
-        object: Object::Noun(&["tabs", "closed tabs", "commands", "activity", "launchers", "agents"]),
+        summary: "List open tabs, closed tabs, a tab's commands, the activity log, launchers, agents or settings.",
+        object: Object::Noun(&["tabs", "closed tabs", "commands", "activity", "launchers", "agents", "settings"]),
         order: &[
             O,
             Ph(ph(P::In, &["in"], Kind::Tab, "which tab (for commands and activity)")),
@@ -218,6 +223,10 @@ pub const VERBS: &[Verb] = &[
             (
                 "ctx list agents",
                 "The agents, as fence's record has them: grants, spaces, limits and who sees their tabs.",
+            ),
+            (
+                "ctx list settings",
+                "Every setting as ctx reads it, defaults included, and what's wrong with the file if anything is.",
             ),
         ],
         hidden: false,
@@ -676,6 +685,25 @@ pub const VERBS: &[Verb] = &[
         hidden: false,
     },
     Verb {
+        name: "view",
+        group: Group::Other,
+        summary: "Show tabs live to a program that draws them: JSON Lines out, JSON Lines in (docs/view.md).",
+        object: Object::None,
+        order: &[
+            Ph(ph(P::OfAgent, &["of", "agent"], Kind::Account, "that account's tabs instead of yours")),
+            Ph(ph(P::WithoutStarting, &["without", "starting"], Kind::Flag, "only if the server is running already")),
+            Ph(ph(P::As, &["as"], Kind::Format, "always json")),
+        ],
+        examples: &[
+            (
+                "ctx view as json",
+                "For viewers such as CTX.app and ctx-tui: tab lists, screens and answers out, keys and requests in.",
+            ),
+            ("ctx view of agent \"email-agent\" as json", "The same for an agent's tabs, if you may use them."),
+        ],
+        hidden: false,
+    },
+    Verb {
         name: "help",
         group: Group::Other,
         summary: "Example sentences for every verb, or one verb in detail.",
@@ -741,6 +769,9 @@ pub const OTHER_WORDS: &[&str] = &[
     "opencode",
 ];
 
+/// Words that stay free for tabs ("Agent", "Settings"): the sentences they're in name no tab.
+const FREE_WORDS: &[&str] = &["view", "settings", "of", "agent", "starting"];
+
 pub fn verb(name: &str) -> Option<&'static Verb> {
     VERBS.iter().find(|v| v.name == name)
 }
@@ -768,6 +799,7 @@ pub fn sentence_words() -> Vec<&'static str> {
     words.extend(TIME_UNITS);
     words.extend(OTHER_WORDS);
     words.extend(["tab", "window", "then", "press"]);
+    words.retain(|w| !FREE_WORDS.contains(w));
     words.sort_unstable();
     words.dedup();
     words
@@ -851,7 +883,9 @@ mod tests {
         for w in ["tab", "window", "in", "this", "last", "all", "the", "everything", "as", "until"] {
             assert!(is_sentence_word(w), "{w}");
         }
-        assert!(!is_sentence_word("Dev"));
+        for w in ["Dev", "Agent", "Settings", "View"] {
+            assert!(!is_sentence_word(w), "{w}");
+        }
     }
 
     #[test]

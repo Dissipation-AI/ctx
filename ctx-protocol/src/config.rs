@@ -3,8 +3,8 @@
 //! `CTX_HOME`, when set, puts everything (data, socket, config) under one folder. It's for tests
 //! and for trying ctx without touching your real tabs.
 
-use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -119,7 +119,7 @@ impl Paths {
 }
 
 /// Everything in `config.toml`, with the documented defaults.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Shell for new tabs. Empty: your login shell.
@@ -158,18 +158,22 @@ pub struct Config {
     /// Settings of things ctx no longer has (a language model's). A config that still sets them
     /// works; they do nothing.
     #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub ask: IgnoredAny,
     #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub review: IgnoredAny,
     #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub assist: IgnoredAny,
     #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub assist_command: IgnoredAny,
 }
 
 /// `[folders]`: the three CTX folders. ctx makes them when the server starts and puts them in
 /// every tab's environment as `CTX_AGENTS`, `CTX_CONTEXT` and `CTX_WORKSPACES`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Folders {
     /// One folder per agent; each is that agent's home.
@@ -266,6 +270,11 @@ impl Config {
         Ok(c)
     }
 
+    /// The settings as a config file has them.
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).unwrap_or_default()
+    }
+
     /// Whether an environment variable name matches a `dont_save_env` pattern (`*` wildcards).
     pub fn env_excluded(&self, name: &str) -> bool {
         self.dont_save_env.iter().any(|p| glob_match(p, name))
@@ -336,6 +345,10 @@ close_tabs_of_ended_agents = true
         assert_eq!(Config::parse(old).unwrap(), Config { run_max_lines: 7, ..Config::default() });
         let with_app = Config::parse("[app]\nfont = \"SF Mono\"\nfont_size = 13\n").unwrap();
         assert_eq!(with_app.app.get("font_size").and_then(|v| v.as_integer()), Some(13));
+        // Written out, the settings read back the same.
+        for c in [Config::default(), with_app] {
+            assert_eq!(Config::parse(&c.to_toml()).unwrap(), c, "{}", c.to_toml());
+        }
     }
 
     #[test]

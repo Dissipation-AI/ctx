@@ -451,21 +451,23 @@ fn prepare() -> Result<Prepared, String> {
 fn build(dir: &Path, src: &Path, commits: &Commits) -> Result<(), String> {
     let log_path = dir.join("build.log");
     let log = std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-    let ctx = "cd \"$CTX_UPDATE_SRC/ctx\" && cargo build --release --locked";
-    let mut script = String::from("unset CARGO_TARGET_DIR; ");
+    // ctx first: CTX.app carries it (`CTX_BIN` says where it is).
+    let mut script = String::from(
+        "unset CARGO_TARGET_DIR; (cd \"$CTX_UPDATE_SRC/ctx\" && cargo build --release --locked) && \
+         export CTX_BIN=\"$CTX_UPDATE_SRC/ctx/target/release/ctx\"",
+    );
     if commits.ctx_app.is_some() {
-        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-app\" && cargo xtask bundle) && ");
+        script.push_str(" && (cd \"$CTX_UPDATE_SRC/ctx-app\" && cargo xtask bundle)");
     }
     if commits.ctx_tui.is_some() {
-        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-tui\" && cargo build --release) && ");
+        script.push_str(" && (cd \"$CTX_UPDATE_SRC/ctx-tui\" && cargo build --release)");
     }
     if commits.fence.is_some() {
-        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-fence\" && cargo build --release --locked) && ");
+        script.push_str(" && (cd \"$CTX_UPDATE_SRC/ctx-fence\" && cargo build --release --locked)");
     }
     if commits.chat_sessions.is_some() {
-        script.push_str("(cd \"$CTX_UPDATE_SRC/ctx-chat-sessions\" && cargo build --release --locked) && ");
+        script.push_str(" && (cd \"$CTX_UPDATE_SRC/ctx-chat-sessions\" && cargo build --release --locked)");
     }
-    script.push_str(ctx);
     // In a group of its own, so running out of time ends the compilers too.
     use std::os::unix::process::CommandExt;
     // SAFETY: the handler only stores to an atomic.

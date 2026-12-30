@@ -165,15 +165,15 @@ pub fn attach(mut conn: Connection, sentence: String, tab: TabRef) -> i32 {
 }
 
 /// Doing what another account's tab hands to this session, and telling its server how it went.
-struct Hands {
+pub struct Hands {
     /// The account; `None` for this one's own server, which has no need to ask.
-    from: Option<String>,
-    to: std::os::unix::net::UnixStream,
+    pub from: Option<String>,
+    pub to: std::os::unix::net::UnixStream,
 }
 
 impl Hands {
     /// On a thread: opening something can take a while, and the tab goes on meanwhile.
-    fn take(&self, id: u64, what: Handed, file: Option<std::os::fd::OwnedFd>) {
+    pub fn take(&self, id: u64, what: Handed, file: Option<std::os::fd::OwnedFd>) {
         let (from, Ok(mut to)) = (self.from.clone(), self.to.try_clone()) else { return };
         std::thread::spawn(move || {
             let result = match from {

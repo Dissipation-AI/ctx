@@ -12,10 +12,10 @@ A tab is its name in quotes, `tab <number>`, or `this tab`. A window is `window 
 
 ### `list`
 
-List open tabs, closed tabs, a tab's commands, the activity log, launchers or agents.
+List open tabs, closed tabs, a tab's commands, the activity log, launchers, agents or settings.
 
 ```
-ctx list tabs|closed tabs|commands|activity|launchers|agents [in "<tab>"] [by me|<agent>] [since <number> minutes|hours|days ago] [up to <number>] [as json|toon]
+ctx list tabs|closed tabs|commands|activity|launchers|agents|settings [in "<tab>"] [by me|<agent>] [since <number> minutes|hours|days ago] [up to <number>] [as json|toon]
 ```
 
 - `ctx list tabs`: Every open window and its tabs: number, name, folder, what's running, idle or busy, unread output. Tabs of the agents you may see are listed with their account.
@@ -24,6 +24,7 @@ ctx list tabs|closed tabs|commands|activity|launchers|agents [in "<tab>"] [by me
 - `ctx list activity by claude since 1 hour ago`: The activity log: who did what to which tab, newest first.
 - `ctx list launchers`: Scoped launchers ctx made, and which tabs are running them now.
 - `ctx list agents`: The agents, as fence's record has them: grants, spaces, limits and who sees their tabs.
+- `ctx list settings`: Every setting as ctx reads it, defaults included, and what's wrong with the file if anything is.
 
 ### `read`
 
@@ -301,6 +302,17 @@ ctx update [without asking] [as json|toon]
 ```
 
 - `ctx update`: Build the newest versions that passed CI and check them, without installing. `sudo ctx update` installs them, all together or not at all.
+
+### `view`
+
+Show tabs live to a program that draws them: JSON Lines out, JSON Lines in (docs/view.md).
+
+```
+ctx view [of agent "<name>"] [without starting] [as json|toon]
+```
+
+- `ctx view as json`: For viewers such as CTX.app and ctx-tui: tab lists, screens and answers out, keys and requests in.
+- `ctx view of agent "email-agent" as json`: The same for an agent's tabs, if you may use them.
 
 ### `help`
 

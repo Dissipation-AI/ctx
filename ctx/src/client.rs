@@ -26,6 +26,18 @@ pub struct Connection {
 pub struct NoServer(pub String);
 
 fn hello(kind: ClientKind) -> Hello {
+    // A viewer is the person at the keyboard: nowhere in particular, whatever started it.
+    if kind == ClientKind::App {
+        return Hello {
+            protocol: PROTOCOL_VERSION,
+            client_version: VERSION.into(),
+            kind,
+            folder: ctx_server::sys::home(),
+            in_tab: None,
+            declared_name: None,
+            interactive: true,
+        };
+    }
     Hello {
         protocol: PROTOCOL_VERSION,
         client_version: VERSION.into(),
@@ -40,6 +52,11 @@ fn hello(kind: ClientKind) -> Hello {
 impl Connection {
     /// Connect, starting the server if it isn't running, and handle a version mismatch.
     pub fn open(kind: ClientKind) -> Result<Connection, NoServer> {
+        Connection::open_own(kind, true)
+    }
+
+    /// The same; without `start`, only a server that is running already.
+    pub fn open_own(kind: ClientKind, start: bool) -> Result<Connection, NoServer> {
         let paths = paths();
         let socket = paths.socket();
         let mut restarted = false;
@@ -64,6 +81,7 @@ impl Connection {
                         ))
                     })?
                 }
+                Err(_) if !start => return Err(NoServer("The ctx server isn't running.".into())),
                 Err(_) => {
                     start_server(&paths)?;
                     wait_for_socket(&socket, Duration::from_secs(5)).map_err(|_| {
@@ -114,7 +132,7 @@ impl Connection {
         let account = peer::account_named(name)
             .ok_or_else(|| NoServer(format!("There's no account \"{name}\". `ctx list agents` shows the agents.")))?;
         if account.uid == peer::own_uid() {
-            return Connection::open(kind);
+            return Connection::open_own(kind, start);
         }
         let mut stream = match peer::connect(&account) {
             Ok(s) => s,

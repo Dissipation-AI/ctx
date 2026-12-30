@@ -183,6 +183,8 @@ the server couldn't be reached, 3 if a time limit ran out. For `run`, the comman
 | `ctx find "deploy" in "Dev server"` | …only in that tab. |
 | `ctx find "deploy" at ~/code/site by claude since 30 days ago` | …narrowed by folder, by who ran the command (an agent, or `by me`), and by date (any combination). |
 | `ctx status` | Installed versions and whether they match; the server's uptime, memory per tab, socket path. |
+| `ctx list settings` | Every setting as ctx reads it, defaults included, and what's wrong with the file if anything is. |
+| `ctx view as json` | For viewers: tabs live as JSON Lines (see Protocol). |
 | `ctx update`, `sudo ctx update` | Build the newest set that passed CI; install it, all or nothing ("Updates for everyone"). |
 
 `read`, `list commands in` and `find` work on closed tabs too, from the saved record.
@@ -755,7 +757,7 @@ An agent is an operating-system account, and what it may reach is the operating 
 - **Starting an agent's server on macOS.** An agent has no login session on the screen, so its server isn't a LaunchAgent. fence's helper starts it, detached, with a macOS identity of its own: it must never inherit the helper's Full Disk Access or the asking terminal's permissions. Your own server is still the LaunchAgent `com.ctx.server`.
 - **Who may connect.** An account's own programs use the socket in its private runtime folder. For another account, each server also listens in its data folder, on `drive/drive.sock`, in a folder of its own whose access-list entries the socket inherits. The file permissions there are the whole rule: the machine's owner alone, who can use every agent's tabs as if logged in as it, from CTX.app. No agent can open another's, whatever groups it is in and whatever files it was given, and no agent can reach yours. The server has no list of its own to check.
 - **Trust runs one way.** An agent controls its own server, so whatever that server sends is untrusted input. A client takes the account's name from the kernel's peer credentials, never from the server, and refuses a socket whose server runs as another account.
-- **A sentence is about your own account's tabs**. `ctx read tab 4` means your own tab 4, and `ctx list tabs` and `ctx find` cover your own server. There is no way to name another account's tab in a sentence: it would be a second `su` that every program running as you could use without a trace of a login. To use an agent's tabs you go to them: CTX.app shows them all, `ctx switch to agent "b"` opens one, and from a script the way in is the system's own, `sudo -Hu b ctx …`. An agent that needs something from another asks it for the work (a ticket).
+- **A sentence is about your own account's tabs**. `ctx read tab 4` means your own tab 4, and `ctx list tabs` and `ctx find` cover your own server. No sentence reads or drives one tab of another account: it would be a second `su` that every program running as you could use without a trace of a login. The one sentence that reaches them is `ctx view of agent "b" as json`, for viewers such as CTX.app; that it started, and which program started it, is in `b`'s activity log. To use an agent's tabs you go to them: CTX.app shows them all, `ctx switch to agent "b"` opens one, and from a script the way in is the system's own, `sudo -Hu b ctx …`. An agent that needs something from another asks it for the work (a ticket).
 - **Windows.** Your server keeps the arrangement of your windows. A place in one can hold a reference to an agent's tab (account and number), so CTX.app can keep it where you put it. A tab an agent opens by itself appears in the Agents window.
 - **Records.** An account's recordings, search index and activity log are in its own home.
 - **Ending.** Restarting or crashing one server ends only that account's tabs. `fence lock` and `fence apply` end that account's server with everything else it runs.
@@ -771,7 +773,7 @@ An agent is an operating-system account, and what it may reach is the operating 
 
 **Which account a tab runs as.** `ctx list tabs` puts `as b` on agents' tabs. CTX.app shows the agent's name and colour on the tab and in the window title. The tab's first line is an event line naming the account.
 
-**Your session's helpers.** An account has no login session on the screen, so its `open`, `pbcopy` and `xdg-open` can't reach yours. In agents' tabs these names run ctx, which hands the request to the agent's own server. That server passes it to a viewer you have connected to it (CTX.app, or `ctx attach`), and the viewer does the work in your session. The viewer applies these rules itself, because it can't trust the agent's server to:
+**Your session's helpers.** An account has no login session on the screen, so its `open`, `pbcopy` and `xdg-open` can't reach yours. In agents' tabs these names run ctx, which hands the request to the agent's own server. That server passes it to a viewer you have connected to it (CTX.app, or `ctx attach`), and the viewer does the work in your session. `ctx view` (or `ctx attach`) applies these rules on your side, because it can't trust the agent's server to:
 - Web and mail links open.
 - A file opens if the agent can read it (it hands over the open file, not a path) and it isn't a program, script or app.
 - `pbcopy` text goes to your clipboard.
@@ -939,9 +941,15 @@ stored naively. So:
   socket 0600. The machine's owner uses `drive.sock` in the account's data folder, where file
   permissions decide who may connect.
 - Length-prefixed messages encoded with `postcard` (compact serde). Types are defined once in
-  `ctx-protocol` and shared by the CLI and CTX.app. The protocol carries a version, and the
-  server refuses mismatched clients with a clear message.
-- Request/response for CLI verbs. CTX.app additionally **subscribes** to the tabs it is showing
+  `ctx-protocol`. The protocol carries a version, and the server refuses mismatched clients with a
+  clear message. It is private to ctx.
+- **Viewers** (CTX.app, ctx-tui, anyone's) don't speak it. They run `ctx view as json`, one process
+  per account they show, which speaks JSON Lines in a documented format with a version of its own
+  ([docs/view.md](docs/view.md)), so a viewer needs no code of ctx's and keeps working when the
+  protocol changes. A viewer that reads slowly gets the newest screen, not a queue of old ones.
+  Measured with `ctx/examples/view_bench.rs` on an M4 Pro: 0.1 ms more from key press to
+  screen at p95, no difference in a flood or idle, 2 MB per process.
+- Request/response for CLI verbs. A viewer additionally **subscribes** to the tabs it is showing
   and receives screen updates: changed rows only (damage tracking from the emulator), as runs of
   `(text, style)`, coalesced to at most one update per display frame (~8 ms on a 120 Hz screen).
   Tabs nobody is looking at cost no rendering work at all.

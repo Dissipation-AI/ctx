@@ -9,11 +9,25 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub text: String,
+    /// Said to be the asker's own text: never one of ctx's words.
+    pub quoted: bool,
+}
+
+/// One word of a sentence that comes from a program rather than a shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Word {
+    Word(String),
+    /// The asker's own text (a name, a folder, what to type), taken as it is.
+    Text(String),
 }
 
 impl Token {
+    pub(crate) fn new(text: impl Into<String>) -> Token {
+        Token { text: text.into(), quoted: false }
+    }
+
     fn is_word(&self, w: &str) -> bool {
-        !self.text.contains(char::is_whitespace) && self.text.eq_ignore_ascii_case(w)
+        !self.quoted && !self.text.contains(char::is_whitespace) && self.text.eq_ignore_ascii_case(w)
     }
 
     fn lower(&self) -> String {
@@ -118,6 +132,14 @@ pub enum Command {
     },
     ListLaunchers,
     ListAgents,
+    ListSettings,
+    /// `ctx view as json`: a viewer's link to a server (docs/view.md).
+    View {
+        /// Another account's tabs; `None`: this one's own.
+        of: Option<String>,
+        /// Start the server if it isn't running.
+        start: bool,
+    },
     Attach {
         tab: TabRef,
     },
@@ -166,8 +188,19 @@ struct Parts {
 
 /// Parse `argv` (without the program name).
 pub fn parse(args: &[String], ctx: &Context) -> Result<Sentence, ParseError> {
-    let tokens: Vec<Token> =
-        args.iter().map(|a| Token { text: a.trim().to_string() }).filter(|t| !t.text.is_empty()).collect();
+    parse_all(args.iter().map(|a| Token::new(a.trim())).filter(|t| !t.text.is_empty()).collect(), ctx)
+}
+
+/// Parse a sentence a program put together.
+pub fn parse_words(words: &[Word], ctx: &Context) -> Result<Sentence, ParseError> {
+    let token = |w: &Word| match w {
+        Word::Word(w) => Token::new(w.trim()),
+        Word::Text(t) => Token { text: t.clone(), quoted: true },
+    };
+    parse_all(words.iter().map(token).filter(|t| t.quoted || !t.text.is_empty()).collect(), ctx)
+}
+
+fn parse_all(tokens: Vec<Token>, ctx: &Context) -> Result<Sentence, ParseError> {
     match parse_tokens(&tokens, ctx) {
         Ok(s) => Ok(s),
         Err(mut e) => {
@@ -270,8 +303,7 @@ fn peel_spans(
 /// A sentence cut into its verb, its object words and its phrases (each phrase's words kept
 /// together), so tests can reorder phrases. `None` if it doesn't parse.
 pub fn chunks(args: &[String], ctx: &Context) -> Option<(String, Vec<String>, Vec<Vec<String>>)> {
-    let tokens: Vec<Token> =
-        args.iter().map(|a| Token { text: a.trim().to_string() }).filter(|t| !t.text.is_empty()).collect();
+    let tokens: Vec<Token> = args.iter().map(|a| Token::new(a.trim())).filter(|t| !t.text.is_empty()).collect();
     let verb = grammar::verb(&tokens.first()?.lower())?;
     let words = drop_fillers(&tokens[1..]);
     let (_, spans) = peel_spans(verb, &words, ctx).ok()?;
@@ -310,6 +342,7 @@ fn describe(kind: Kind) -> &'static str {
         Kind::Name => "a name in quotes",
         Kind::Condition => "a tab and what to wait for, such as \"Dev server\" is idle",
         Kind::Program => "a program's path",
+        Kind::Account => "an account's name",
     }
 }
 
@@ -405,6 +438,7 @@ fn parse_value(kind: Kind, tokens: &[Token], ctx: &Context, p: &Phrase) -> Resul
             }
             Ok((Value::Name(first.text.clone()), 1, quote(&first.text)))
         }
+        Kind::Account => Ok((Value::Name(first.text.clone()), 1, quote(&first.text))),
         Kind::Condition => parse_condition(tokens).map(|(t, c, n, shown)| (Value::Condition(t, c), n, shown)),
     }
 }
@@ -893,6 +927,7 @@ fn to_command(parts: &Parts) -> Result<Command, ParseError> {
             }),
             "launchers" => Command::ListLaunchers,
             "agents" => Command::ListAgents,
+            "settings" => Command::ListSettings,
             _ => unreachable!(),
         },
         "read" => {
@@ -1127,6 +1162,19 @@ fn to_command(parts: &Parts) -> Result<Command, ParseError> {
         }
         "restart" => Command::Restart { without_asking: flag(parts, P::WithoutAsking) },
         "update" => Command::Update { without_asking: flag(parts, P::WithoutAsking) },
+        "view" => {
+            if !matches!(parts.phrases.get(&P::As), Some((Value::Format(Format::Json), _))) {
+                return Err(ParseError {
+                    message: "`ctx view` is for programs and speaks JSON only.".into(),
+                    suggestion: Some("ctx view as json".into()),
+                });
+            }
+            let of = match parts.phrases.get(&P::OfAgent) {
+                Some((Value::Name(n), _)) => Some(n.clone()),
+                _ => None,
+            };
+            Command::View { of, start: !flag(parts, P::WithoutStarting) }
+        }
         "help" => Command::Help(text_of(&parts.object)),
         "server" => Command::RunServer,
         "mcp" => Command::Mcp,
@@ -1261,7 +1309,7 @@ fn close_words<'a>(word: &str, options: impl Iterator<Item = &'a str>) -> Vec<&'
 fn try_replacements(tokens: &[Token], i: usize, options: &[&str], ctx: &Context) -> Option<String> {
     for fixed in options {
         let mut ts = tokens.to_vec();
-        ts[i] = Token { text: fixed.to_string() };
+        ts[i] = Token::new(*fixed);
         if let Ok(s) = parse_tokens(&ts, ctx) {
             return Some(s.canonical);
         }
@@ -1282,7 +1330,7 @@ pub fn repair(tokens: &[Token], ctx: &Context) -> Option<String> {
     if grammar::verb(&first.lower()).is_none() {
         for fixed in close_words(&first.text, VERBS.iter().filter(|v| !v.hidden).map(|v| v.name)) {
             let mut ts = tokens.to_vec();
-            ts[0] = Token { text: fixed.to_string() };
+            ts[0] = Token::new(fixed);
             if let Some(s) = attempt(&ts).or_else(|| repair(&ts, ctx)) {
                 return Some(s);
             }
@@ -1346,7 +1394,7 @@ pub fn repair(tokens: &[Token], ctx: &Context) -> Option<String> {
             }
             let joined = run.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
             let mut ts: Vec<Token> = tokens[..start].to_vec();
-            ts.push(Token { text: joined });
+            ts.push(Token::new(joined));
             ts.extend_from_slice(&tokens[end..]);
             if let Some(s) = attempt(&ts)
                 && !found.contains(&s)
@@ -1370,7 +1418,7 @@ pub fn repair(tokens: &[Token], ctx: &Context) -> Option<String> {
     // 4. A tab given without `in` (`read last 3 commands "Dev server"`).
     for i in 1..tokens.len() {
         let mut ts = tokens.to_vec();
-        ts.insert(i, Token { text: "in".into() });
+        ts.insert(i, Token::new("in"));
         if let Some(s) = attempt(&ts) {
             return Some(s);
         }

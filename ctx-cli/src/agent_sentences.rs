@@ -153,7 +153,7 @@ mod tests {
     use crate::parse::Token;
 
     fn tokens(s: &str) -> Vec<Token> {
-        crate::parse::split_for_tests(s).into_iter().map(|text| Token { text }).collect()
+        crate::parse::split_for_tests(s).into_iter().map(Token::new).collect()
     }
 
     fn p(s: &str) -> Result<Parsed, ParseError> {

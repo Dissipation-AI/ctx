@@ -20,7 +20,8 @@ named, persistent tabs that a person can watch and audit, and every tab is saved
 can be read, searched and reopened later, even after a reboot.
 
 The full design is in [SPEC.md](SPEC.md). Generated references: the grammar
-([docs/grammar.md](docs/grammar.md)), output schemas ([docs/output.md](docs/output.md)) and event
+([docs/grammar.md](docs/grammar.md)), output schemas ([docs/output.md](docs/output.md)), the live format for writing a
+viewer, with a 40-line one ([docs/view.md](docs/view.md)), and event
 lines ([docs/events.md](docs/events.md)). What was measured and decided while building it:
 [docs/phase0.md](docs/phase0.md).
 
