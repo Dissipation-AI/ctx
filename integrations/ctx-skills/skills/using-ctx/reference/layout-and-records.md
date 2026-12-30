@@ -42,7 +42,9 @@ The user sees tabs in CTX.app. Make the layout readable:
 - **`ctx show "<tab>"`** brings a tab to the front and takes the user's focus. Use it only when you want them to look or act: a password prompt, a 2FA code, a confirmation only they can give, a result worth seeing live. Say in your reply what you want them to do there.
 - **Hand-offs**: give the tab's name and number. Terminal users can `ctx attach to tab N` (ctrl-] detaches).
 - **Never type a password or secret** yourself. Ask the user to type it in the tab, then `ctx wait until "<tab>" shows "<text that only appears after login>"`.
-- Close tabs you opened only for a one-off (`ctx close "<tab>" without asking`). Leave long-lived ones (servers, REPLs with data loaded, ssh sessions) open and mention them in your summary.
+- Tabs you opened close by themselves when your session ends, each once nothing runs in it. A server, REPL or ssh session keeps its tab open: mention those in your summary, and quit the ones nobody needs. A tab the user typed in stays.
+- During a long session, close tabs you opened only for a one-off (`ctx close "<tab>" without asking`).
+- The record of a closed tab stays: `ctx find`, `ctx read everything in tab 40` and `ctx reopen tab 40` work.
 - Leave tabs you didn't open alone unless asked.
 
 For REPLs, debuggers, ssh, adb, database shells and sending several commands at once, use the `interactive-programs` skill.

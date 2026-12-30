@@ -79,6 +79,8 @@ pub struct Place {
     /// A subagent of the session: (its session tab's name, its shell tab's name). With no session
     /// tab name for the parent (`tab` empty), the subagent's tabs hang under `under` directly.
     pub subagent: Option<(String, String)>,
+    /// This process stays for the whole session (`ctx mcp`), unlike a hook's: the tabs opened are its.
+    pub serving: bool,
     /// The session a newly opened subagent session tab follows (`ctx-chat-sessions follow session …`).
     pub follow: Option<String>,
 }
@@ -173,7 +175,7 @@ pub fn session_tab_folder(
     background: Option<&str>,
     place: &Place,
 ) -> Option<(String, String)> {
-    let mut conn = Connection::open(ClientKind::Hook).ok()?;
+    let mut conn = Connection::open(if place.serving { ClientKind::Mcp } else { ClientKind::Hook }).ok()?;
     let list = match conn.request(&Envelope { sentence: "ctx list tabs".into(), request: Request::ListTabs }) {
         Ok(Response::Ok(Output::Tabs(list))) => list,
         _ => return None,
@@ -262,15 +264,19 @@ fn follow_in(conn: &mut Connection, tab: &str, session: &str) {
     let command = crate::chats::follow_command(session);
     let _ = conn.request(&Envelope {
         sentence: format!("ctx run in \"{tab}\" {} without waiting", shell_quote(&command)),
-        request: Request::Run {
-            tab: TabRef::Name(tab.to_string()),
-            command,
-            colors: false,
-            max_lines: None,
-            within_ms: None,
-            wait: false,
-        },
+        request: Request::Follow { tab: TabRef::Name(tab.to_string()), command },
     });
+}
+
+/// Tell ctx that the session `tab` is named for has ended: its tabs close once nothing runs in them,
+/// and its transcript tab stops following.
+fn session_over(tab: &str) {
+    if let Ok(mut conn) = Connection::open(ClientKind::Hook) {
+        let _ = conn.request(&Envelope {
+            sentence: format!("ctx close \"{tab}\" (its session ended)"),
+            request: Request::SessionOver { tab: TabRef::Name(tab.to_string()) },
+        });
+    }
 }
 
 /// A subagent's tabs: its session tab (its transcript) and its shell tab, named for the parent
@@ -352,7 +358,13 @@ pub fn claude() -> Out {
             crate::chats::save_soon();
             return out;
         }
-        Some("Stop" | "SessionEnd") => {
+        Some("Stop") => {
+            crate::chats::save_soon();
+            return out;
+        }
+        // Claude may go on with another session (`/clear`).
+        Some("SessionEnd") => {
+            session_over(&tab_name(str_at(&input, "session_id").unwrap_or("")));
             crate::chats::save_soon();
             return out;
         }
@@ -408,25 +420,11 @@ fn claude_subagent_start(input: &Value) {
     let _ = session_tab_folder(&session_tab, str_at(input, "cwd").map(str::to_string), None, &place);
 }
 
-/// Claude Code's `SubagentStop`: the subagent's session tab stops following its transcript (it
-/// prints the end and says the session finished); its tabs stay open to be read.
+/// Claude Code's `SubagentStop`: the subagent's tabs close, though Claude goes on.
 fn claude_subagent_stop(input: &Value) {
     let (Some(session), Some(agent_id)) = (str_at(input, "session_id"), str_at(input, "agent_id")) else { return };
-    let (tab, _) = subagent_tabs(&tab_name(session), str_at(input, "agent_type").unwrap_or("agent"), agent_id);
-    let Ok(mut conn) = Connection::open(ClientKind::Hook) else { return };
-    let following = match conn.request(&Envelope { sentence: "ctx list tabs".into(), request: Request::ListTabs }) {
-        Ok(Response::Ok(Output::Tabs(list))) => list.windows.iter().flat_map(|w| &w.tabs).any(|t| {
-            t.name.as_deref() == Some(tab.as_str())
-                && t.running.as_deref().is_some_and(|r| r.contains(" follow session "))
-        }),
-        _ => false,
-    };
-    if following {
-        let _ = conn.request(&Envelope {
-            sentence: format!("ctx press ctrl-c in \"{tab}\""),
-            request: Request::Press { tab: TabRef::Name(tab.clone()), keys: vec!["ctrl-c".into()] },
-        });
-    }
+    let kind = str_at(input, "agent_type").unwrap_or("agent");
+    session_over(&subagent_tabs(&tab_name(session), kind, agent_id).0);
 }
 
 /// A Bash call's line as Claude Code hands it to its shell wrapper: its own setup, then
@@ -552,6 +550,7 @@ pub fn claude_shell(line: &str) -> Out {
             .as_ref()
             .and_then(|(_, id)| note["transcript"].as_str().and_then(|t| claude_subagent_transcript(t, id))),
         subagent: subagent.map(|(tabs, _)| tabs),
+        ..Default::default()
     };
     let pick = || session_tab_folder(&tab_name(&session), cwd.clone(), background.then_some(command), &place);
     // A `CTX_SHELL` terminal keeps its own folder, and Claude keeps its own.
@@ -573,7 +572,7 @@ pub fn claude_shell(line: &str) -> Out {
             say_where(&running_in.lock().unwrap_or_else(|e| e.into_inner()));
         });
     }
-    let mut out = crate::exec::run(&words[1..], crate::exec::Caller::Mcp);
+    let mut out = crate::exec::run(&words[1..], crate::exec::Caller::Shell);
     // Calls Claude makes at once can pick the same idle tab. The ones that find it taken ran
     // nothing, so each picks again. (A `CTX_SHELL` terminal was named by the agent: that one or none.)
     for _ in 0..50 {
@@ -585,7 +584,7 @@ pub fn claude_shell(line: &str) -> Out {
         let Some(w) = words_for(&t, &f) else { break };
         (tab, words) = (t, w);
         *running_in.lock().unwrap_or_else(|e| e.into_inner()) = tab.clone();
-        out = crate::exec::run(&words[1..], crate::exec::Caller::Mcp);
+        out = crate::exec::run(&words[1..], crate::exec::Caller::Shell);
     }
     // Claude keeps its own idea of the folder: the tab's, after a foreground call.
     let now = if background || labelled { cwd } else { tab_folder(&tab).or(cwd) };
@@ -625,7 +624,7 @@ fn stop_tab_on_signal(tab: Arc<Mutex<String>>) {
             if libc::sigwait(&set, &mut sig) == 0 {
                 let tab = tab.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let words = ["press", "ctrl-c", "in", tab.as_str()].map(String::from);
-                let _ = crate::exec::run(&words, crate::exec::Caller::Mcp);
+                let _ = crate::exec::run(&words, crate::exec::Caller::Shell);
                 std::process::exit(128 + sig);
             }
         });
@@ -709,6 +708,7 @@ fn plugin_place(prefix: &str, session: &str, headless: bool, label: Option<Strin
             under,
             subagent: Some((tab.clone(), format!("{tab} shell"))),
             follow: (!session.is_empty()).then(|| session.to_string()),
+            ..Default::default()
         };
         (String::new(), place)
     } else {
@@ -719,8 +719,7 @@ fn plugin_place(prefix: &str, session: &str, headless: bool, label: Option<Strin
 /// A plugin harness's session starting (`{"event": "start"}`): its tabs, and the number of the tab
 /// its own children hang under (`parent_tab`); for a session the harness doesn't save, where to
 /// record it (`record_to`). A turn's end (`{"event": "turn_end"}`): what's new is saved. The
-/// session's end (`{"event": "end"}`): that too, and a headless session's transcript tab stops
-/// following.
+/// session's end (`{"event": "end"}`): that too, and its tabs close.
 fn plugin_event(prefix: &str, harness: &str, input: &Value) -> Value {
     if matches!(str_at(input, "event"), Some("turn_end" | "end")) {
         crate::chats::save_soon();
@@ -732,14 +731,7 @@ fn plugin_event(prefix: &str, harness: &str, input: &Value) -> Value {
     let headless = input.get("headless").and_then(Value::as_bool).unwrap_or(false);
     let (parent, place) = plugin_place(prefix, session, headless, None);
     if str_at(input, "event") == Some("end") {
-        if let Some((tab, _)) = &place.subagent
-            && let Ok(mut conn) = Connection::open(ClientKind::Hook)
-        {
-            let _ = conn.request(&Envelope {
-                sentence: format!("ctx press ctrl-c in \"{tab}\""),
-                request: Request::Press { tab: TabRef::Name(tab.clone()), keys: vec!["ctrl-c".into()] },
-            });
-        }
+        session_over(place.subagent.as_ref().map_or(&parent, |(tab, _)| tab));
         return json!({});
     }
     let mut reply = json!({});
@@ -784,7 +776,7 @@ pub fn mcp(call: &ctx_mcp::Call, session: &str, folder: &str) -> Out {
         }
     } else {
         let (label, rest) = split_ctx_shell(command);
-        let place = Place { label, under: parent_tab_from_env(), ..Default::default() };
+        let place = Place { label, under: parent_tab_from_env(), serving: true, ..Default::default() };
         let Some((tab, _)) = session_tab_folder(
             &session_tab(&client_prefix(call.client), session),
             Some(folder.to_string()),
@@ -1018,6 +1010,7 @@ pub fn antigravity() -> Out {
                 under: parent_tab_from_env(),
                 subagent: Some(subagent_tabs(&parent_tab, &agent, conversation)),
                 follow: Some(conversation.to_string()),
+                ..Default::default()
             };
             (parent_tab, place)
         }

@@ -6,6 +6,9 @@
 //! cargo test --test harnesses -- --ignored --test-threads 1
 //! ```
 //!
+//! The tabs are kept (`close_tabs_of_ended_agents = false`) until they've been looked at; then they
+//! must close, since the harness has ended.
+//!
 //! Results go in `docs/harnesses.md`.
 
 mod common;
@@ -28,6 +31,19 @@ fn run(s: &Server, program: &str, args: &[&str]) -> String {
     }
     let out = cmd.args(args).current_dir(&s.home).output().unwrap_or_else(|e| panic!("{program}: {e}"));
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The setting that keeps an ended agent's tabs.
+fn keep_tabs(s: &Server, keep: bool) {
+    let config = format!("shell = \"/bin/zsh\"\nclose_tabs_of_ended_agents = {}\n", !keep);
+    std::fs::write(s.path("config.toml"), config).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(4)); // the server looks every 2 seconds
+}
+
+/// Every tab was the harness's, and closes now that it has ended.
+fn all_close(s: &Server) {
+    keep_tabs(s, false);
+    assert!(tabs(s).is_empty(), "still open: {:?}", tabs(s));
 }
 
 fn tabs(s: &Server) -> Vec<(String, Option<String>)> {
@@ -73,24 +89,29 @@ fn check(s: &Server, prefix: &str, reply: &str, sub: bool) {
 #[ignore = "runs Claude Code (haiku); costs tokens"]
 fn claude() {
     let s = Server::start("h-claude");
+    keep_tabs(&s, true);
     let task = format!("{TASK}{SUBAGENT}");
     let reply = run(&s, "claude", &["-p", "--model", "haiku", "--allowedTools", "Bash,Agent", "--", &task]);
     check(&s, "Claude", &reply, true);
+    all_close(&s);
 }
 
 #[test]
 #[ignore = "runs Antigravity with --dangerously-skip-permissions (its print mode denies every ask); costs tokens"]
 fn antigravity() {
     let s = Server::start("h-agy");
+    keep_tabs(&s, true);
     let task = format!("{TASK}{SUBAGENT}");
     let reply = run(&s, "agy", &["--dangerously-skip-permissions", "--print-timeout", "5m", "-p", &task]);
     check(&s, "Antigravity", &reply, true);
+    all_close(&s);
 }
 
 #[test]
 #[ignore = "runs pi on Gemini (GEMINI_API_KEY); costs tokens"]
 fn pi() {
     let s = Server::start("h-pi");
+    keep_tabs(&s, true);
     let reply = run(&s, "pi", &["--model", "google/gemini-3.8-flash", "-p", TASK]);
     // Print mode is headless: the session gets a transcript tab, and its shell tab is "<tab> shell".
     let t = tabs(&s);
@@ -100,4 +121,5 @@ fn pi() {
     assert!(t.iter().any(|(n, p)| *n == side && p.as_deref() == Some(shell.0.as_str())), "{t:?}");
     assert!(s.ctx(&["read", "last", "command", "in", &side]).stdout.contains("side-hello"));
     assert!(reply.contains("side-hello"), "{reply}");
+    all_close(&s);
 }

@@ -26,7 +26,7 @@ use std::io::{self, Read, Write};
 /// Bump it also when the running server and a newly installed `ctx-launch` or `ctx piped-runner`
 /// wouldn't understand each other: after an update a server of the same protocol keeps running and
 /// starts the new ones.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 /// The commit this was built from (12 digits; `unknown` outside a git checkout).
 pub const COMMIT: &str = env!("CTX_COMMIT");
 /// The version and the commit: `0.1.0+7797c961665c`.
@@ -147,6 +147,8 @@ pub enum ClientKind {
     Launcher,
     /// An agent integration's hook (`ctx hook claude`), running a tool call in a tab.
     Hook,
+    /// Stands in for an agent's shell (`ctx hook claude-shell`), running its command in a tab.
+    Shell,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -341,6 +343,18 @@ pub enum Request {
     Press {
         tab: TabRef,
         keys: Vec<String>,
+    },
+    /// From a hook: show a session's transcript in its tab. Runs `command` there without waiting,
+    /// like `Run`, and stops it when the session ends.
+    Follow {
+        tab: TabRef,
+        command: String,
+    },
+    /// From a hook: the session this tab is named for has ended, though its program may go on (a
+    /// subagent, `/clear`). The tab, and those under it of the same program, close as they would if
+    /// the program had ended.
+    SessionOver {
+        tab: TabRef,
     },
     Wait {
         tab: TabRef,
