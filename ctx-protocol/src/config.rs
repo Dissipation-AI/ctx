@@ -4,6 +4,7 @@
 //! and for trying ctx without touching your real tabs.
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -68,9 +69,6 @@ impl Paths {
     }
     pub fn launchers(&self) -> PathBuf {
         self.data.join("launchers")
-    }
-    pub fn ask_cache(&self) -> PathBuf {
-        self.data.join("ask-cache")
     }
     /// Server state between runs (open tabs at shutdown, for "reopen N tabs from last time").
     pub fn state(&self) -> PathBuf {
@@ -141,14 +139,6 @@ pub struct Config {
     pub run_max_lines: u32,
     pub agent_window_name: String,
 
-    pub assist: bool,
-    pub assist_command: String,
-
-    pub ask: AskConfig,
-
-    /// `ctx review session`: the model that reviews sessions blind.
-    pub review: ReviewConfig,
-
     /// Programs that are agents: the activity log names them, and `ctx` called from one counts
     /// as an agent's call.
     pub agent_programs: Vec<String>,
@@ -158,6 +148,17 @@ pub struct Config {
 
     /// CTX.app's own settings. The server ignores them; the app reads them.
     pub app: toml::Table,
+
+    /// Settings of things ctx no longer has (a language model's). A config that still sets them
+    /// works; they do nothing.
+    #[doc(hidden)]
+    pub ask: IgnoredAny,
+    #[doc(hidden)]
+    pub review: IgnoredAny,
+    #[doc(hidden)]
+    pub assist: IgnoredAny,
+    #[doc(hidden)]
+    pub assist_command: IgnoredAny,
 }
 
 /// `[folders]`: the three CTX folders. ctx makes them when the server starts and puts them in
@@ -200,54 +201,8 @@ impl Folders {
 }
 
 /// Programs ctx treats as agents unless `agent_programs` says otherwise.
-pub const AGENT_PROGRAMS: &[&str] = &[
-    "claude",
-    "codex",
-    "gemini",
-    "agy",
-    "antigravity",
-    "cursor-agent",
-    "aider",
-    "opencode",
-    "goose",
-    "pi",
-    "ctx-harness",
-];
-
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct AskConfig {
-    pub endpoint: String,
-    pub model: String,
-    pub api_key_env: String,
-    pub max_context_tokens: u32,
-    pub max_model_calls: u32,
-    pub time_limit: String,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ReviewConfig {
-    /// Any OpenAI-compatible endpoint; empty: the `[ask]` endpoint.
-    pub endpoint: String,
-    pub model: String,
-    pub api_key_env: String,
-    /// The most of a session sent at once (tool outputs are cut to fit, the conversation never is).
-    pub max_context_tokens: u32,
-    pub time_limit: String,
-}
-
-impl Default for ReviewConfig {
-    fn default() -> Self {
-        ReviewConfig {
-            endpoint: String::new(),
-            model: String::new(),
-            api_key_env: String::new(),
-            max_context_tokens: 200_000,
-            time_limit: "5 minutes".into(),
-        }
-    }
-}
+pub const AGENT_PROGRAMS: &[&str] =
+    &["claude", "codex", "gemini", "agy", "antigravity", "cursor-agent", "aider", "opencode", "goose", "pi"];
 
 impl Default for Config {
     fn default() -> Self {
@@ -267,26 +222,13 @@ impl Default for Config {
             ssh_integration_skip: Vec::new(),
             run_max_lines: 400,
             agent_window_name: "Agents".into(),
-            assist: true,
-            assist_command: "bro".into(),
-            ask: AskConfig::default(),
-            review: ReviewConfig::default(),
             agent_programs: AGENT_PROGRAMS.iter().map(|s| s.to_string()).collect(),
             folders: Folders::default(),
             app: toml::Table::new(),
-        }
-    }
-}
-
-impl Default for AskConfig {
-    fn default() -> Self {
-        AskConfig {
-            endpoint: String::new(),
-            model: String::new(),
-            api_key_env: String::new(),
-            max_context_tokens: 32_000,
-            max_model_calls: 20,
-            time_limit: "1 minute".into(),
+            ask: IgnoredAny,
+            review: IgnoredAny,
+            assist: IgnoredAny,
+            assist_command: IgnoredAny,
         }
     }
 }
@@ -373,16 +315,6 @@ ssh_integration = true
 ssh_integration_skip = []
 run_max_lines = 400
 agent_window_name = "Agents"
-assist = true
-assist_command = "bro"
-
-[ask]
-endpoint = ""
-model = ""
-api_key_env = ""
-max_context_tokens = 32000
-max_model_calls = 20
-time_limit = "1 minute"
 "#;
         let c = Config::parse(text).unwrap();
         assert!(c.env_excluded("GITHUB_TOKEN"));
@@ -390,6 +322,10 @@ time_limit = "1 minute"
         assert!(!c.env_excluded("PATH"));
         assert_eq!(Config::parse("").unwrap(), Config::default());
         assert!(Config::parse("nonsense = 1").is_err());
+        // Settings of what ctx no longer has don't cost you the others.
+        let old =
+            "run_max_lines = 7\nassist = true\nassist_command = \"x\"\n[ask]\nmodel = \"m\"\n[review]\nmodel = \"m\"\n";
+        assert_eq!(Config::parse(old).unwrap(), Config { run_max_lines: 7, ..Config::default() });
         let with_app = Config::parse("[app]\nfont = \"SF Mono\"\nfont_size = 13\n").unwrap();
         assert_eq!(with_app.app.get("font_size").and_then(|v| v.as_integer()), Some(13));
     }

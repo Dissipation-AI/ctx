@@ -319,7 +319,6 @@ pub fn render(o: &Output, st: &Style) -> Printed {
             }
         }
         Output::Attached(_) => {}
-        Output::TabNumbers(v) => p.line(v.iter().map(|n| tab_words(*n, &None)).collect::<Vec<_>>().join(", ")),
         Output::RanBy(r) => p.line(&r.ran_by),
         // CTX.app-only replies; the CLI never asks for them.
         Output::History(h) => {

@@ -906,7 +906,6 @@ pub fn run(agent: &str) -> Option<Out> {
         "cursor" => cursor(),
         "pi" => plugin("Pi"),
         "opencode" => plugin("OpenCode"),
-        "ctx-harness" => plugin("Harness"),
         _ => return None,
     })
 }

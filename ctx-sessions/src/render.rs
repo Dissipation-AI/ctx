@@ -1,4 +1,4 @@
-//! Sessions as text a person (or a reviewer model) reads: the conversation, each tool call on one
+//! Sessions as text a person reads: the conversation, each tool call on one
 //! line, and a bounded slice of each output.
 
 use crate::{Event, Header, Role, Session, Tool};
@@ -129,11 +129,6 @@ pub fn session(s: &Session, l: &Limits) -> String {
     out
 }
 
-/// The session with every line numbered, for a reviewer to cite.
-pub fn numbered(s: &Session, l: &Limits) -> String {
-    session(s, l).lines().enumerate().map(|(i, line)| format!("{:>5}  {line}\n", i + 1)).collect()
-}
-
 /// A tool call on one line: `shell: cargo test`, `read: src/main.rs`, or the name and arguments.
 fn call_line(tool: Tool, name: Option<&str>, input: &Value, width: usize) -> String {
     let field = |keys: &[&str]| -> Option<String> {
@@ -217,6 +212,5 @@ mod tests {
         assert!(text.contains("  > shell: seq 100"), "{text}");
         assert!(text.contains("  | … 88 more lines …"), "{text}");
         assert!(text.contains("  | 100\n"), "{text}");
-        assert!(numbered(&s, &Limits::default()).starts_with("    1  session s · pi"));
     }
 }

@@ -1127,7 +1127,6 @@ impl Server {
             Request::Read { .. }
                 | Request::ListCommands { .. }
                 | Request::Find { .. }
-                | Request::Records { .. }
                 | Request::ListTabs
                 | Request::ListClosedTabs { .. }
                 | Request::ListActivity { .. }
@@ -1240,7 +1239,6 @@ impl Server {
                 env.request,
                 Request::ListCommands { .. }
                     | Request::Read { .. }
-                    | Request::Records { .. }
                     | Request::CloseTab { .. }
                     // CTX.app's own traffic is answered in order, never held.
                     | Request::Input { .. }
@@ -1293,8 +1291,7 @@ impl Server {
             | Request::Press { tab, .. }
             | Request::Wait { tab, .. }
             | Request::Show { tab }
-            | Request::Attach { tab, .. }
-            | Request::Records { tab } => tab,
+            | Request::Attach { tab, .. } => tab,
             Request::OpenTab { like: Some(tab), .. } => tab,
             Request::Reopen { tab } | Request::Forget { tab, .. } => return Some(*tab),
             Request::Input { tab, .. } => return Some(*tab),
@@ -1526,12 +1523,10 @@ impl Server {
             Request::History { tab, from, count } => self.history(tab, from, count),
             Request::SearchTab { tab, text, limit } => self.search_tab(tab, &text, limit),
             Request::SavedTab { tab } => {
-                let commands = self.command_records(tab, None, true, usize::MAX, true);
+                let commands = self.command_records(tab, None, true, usize::MAX);
                 ok(Output::Records(CommandOutputs { tab, tab_name: self.tab_name(tab), commands }))
             }
             Request::Input { tab, input } => self.app_input(key, tab, input),
-            Request::Records { tab } => self.records(key, &tab),
-            Request::MatchingTabs { filter, limit } => self.matching_tabs(key, filter, limit),
             Request::WhoRan { pid } => self.who_ran(pid),
             Request::Restart { without_asking } => self.restart_request(without_asking),
         }
@@ -3179,35 +3174,6 @@ impl Server {
         done(format!("Showing {} in CTX.app.", place_words(n)))
     }
 
-    fn records(&mut self, key: usize, tab: &TabRef) -> Handled {
-        let n = match self.resolve_any(key, tab) {
-            Ok(n) => n,
-            Err(e) => return Handled::Reply(Response::Error(e)),
-        };
-        let commands = self.command_records(n, None, false, usize::MAX, false);
-        ok(Output::Records(CommandOutputs { tab: n, tab_name: self.tab_name(n), commands }))
-    }
-
-    fn matching_tabs(&mut self, key: usize, filter: Filter, limit: u32) -> Handled {
-        let tab = match &filter.tab {
-            Some(t) => match self.resolve_any(key, t) {
-                Ok(n) => Some(n),
-                Err(e) => return Handled::Reply(Response::Error(e)),
-            },
-            None => None,
-        };
-        let narrow = Narrow { tab, folder: filter.folder, by: filter.by, since_ms: filter.since.map(|s| s * 1000) };
-        let tabs: Vec<u64> = self
-            .index
-            .candidate_tabs(&narrow)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| t.number)
-            .take(limit as usize)
-            .collect();
-        ok(Output::TabNumbers(tabs))
-    }
-
     fn who_ran(&self, pid: i32) -> Handled {
         // The tab whose process tree contains this pid.
         let chain = sys::ancestors(pid);
@@ -3310,7 +3276,7 @@ impl Server {
             }
             ReadWhat::LastCommands(k) => {
                 let max = max_lines.unwrap_or(self.config.run_max_lines) as usize;
-                let commands = self.command_records(n, Some(k as usize), colors, max, true);
+                let commands = self.command_records(n, Some(k as usize), colors, max);
                 if commands.is_empty() {
                     return err(
                         ErrorKind::NoSuchTab,
@@ -3328,7 +3294,7 @@ impl Server {
             }
             ReadWhat::Command(c) => {
                 let max = max_lines.unwrap_or(self.config.run_max_lines) as usize;
-                let all = self.command_records(n, None, colors, max, true);
+                let all = self.command_records(n, None, colors, max);
                 match all.into_iter().find(|r| r.number == c) {
                     Some(r) => {
                         ok(Output::CommandsWithOutput(CommandOutputs { tab: n, tab_name: name, commands: vec![r] }))
@@ -3344,14 +3310,7 @@ impl Server {
 
     /// Commands with their outputs: from the record on disk, plus whatever is running now.
     /// `last`: only the last N. Outputs longer than `max` lines are cut to head and tail.
-    fn command_records(
-        &mut self,
-        n: u64,
-        last: Option<usize>,
-        colors: bool,
-        max: usize,
-        events: bool,
-    ) -> Vec<CommandRecord> {
+    fn command_records(&mut self, n: u64, last: Option<usize>, colors: bool, max: usize) -> Vec<CommandRecord> {
         if let Some(t) = self.tabs.get_mut(&n) {
             t.flush(now_ms());
         }
@@ -3377,8 +3336,8 @@ impl Server {
                 output.extend(t.live_rows(true));
             }
             let total = output.iter().filter(|l| !l.starts_with(EVENT_MARK)).count() as u64;
-            let raw: Vec<String> = output.into_iter().filter(|l| events || !l.starts_with(EVENT_MARK)).collect();
-            let (raw, mut note) = cap_lines(raw, Some(max), &format!("ctx read command {} in {tab_words}", c.number));
+            let (raw, mut note) =
+                cap_lines(output, Some(max), &format!("ctx read command {} in {tab_words}", c.number));
             let (shown, event_lines) = present(raw, colors);
             if c.dropped_lines > 0 {
                 let extra = format!(

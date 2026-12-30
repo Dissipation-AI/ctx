@@ -1,13 +1,12 @@
 //! Agent sessions from every harness in one format (SPEC.md § Sessions): reading them, listing
-//! them, showing and following them, and the blind form a reviewer model sees.
+//! them, showing and following them.
 //!
 //! Each harness keeps its own records; a module per harness reads them into [`Session`]:
 //! [`claude`] (Claude Code JSONL), [`pi`] (pi JSONL), [`antigravity`] (Antigravity CLI's SQLite and
 //! protobuf), [`codex`] (Codex rollouts) and [`native`] (files already in this format: ctx's own
-//! recordings and ctx-harness).
+//! recordings).
 
 pub mod antigravity;
-pub mod blind;
 pub mod claude;
 pub mod codex;
 pub mod native;
@@ -229,7 +228,7 @@ pub struct Found {
     /// Set for a subagent: the parent session's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// Already in this format (ctx's recordings, ctx-harness), whatever the harness.
+    /// Already in this format (ctx's recordings), whatever the harness.
     #[serde(skip)]
     pub native: bool,
 }
@@ -255,7 +254,6 @@ pub fn find_all(roots: &Roots) -> Vec<Found> {
     all.extend(pi::find(&roots.home));
     all.extend(antigravity::find(&roots.home));
     all.extend(codex::find(&roots.home));
-    all.extend(native::find_flat(&roots.home.join(".ctx-harness/sessions"), "ctx-harness"));
     if let Some(d) = &roots.data {
         all.extend(native::find(&d.join("sessions")));
     }

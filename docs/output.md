@@ -16,8 +16,8 @@ Errors have the same shape everywhere:
 ```
 
 `error` is one of: `not_a_valid_command`, `no_such_tab`, `no_such_window`, `not_allowed`, `busy`, `someone_typing`,
-`needs_confirmation`, `time_limit`, `unsupported`, `failed`. A sentence that doesn't parse also carries `suggestion` and
-`explanation`.
+`needs_confirmation`, `time_limit`, `unsupported`, `failed`. A sentence that doesn't parse also carries `suggestion`
+(null when no valid sentence is close).
 
 ## `ctx list tabs`
 
@@ -431,7 +431,7 @@ Fields: `schema` (number), `version` (text), `protocol` (number), `pid` (number)
 {
   "schema": 1,
   "version": "0.1.0",
-  "protocol": 14,
+  "protocol": 15,
   "pid": 81200,
   "uptime_seconds": 3600,
   "socket": "/var/folders/xx/T/ctx-501/server.sock",
@@ -451,7 +451,7 @@ Fields: `schema` (number), `version` (text), `protocol` (number), `pid` (number)
 ```
 schema: 1
 version: "0.1.0"
-protocol: 14
+protocol: 15
 pid: 81200
 uptime_seconds: 3600
 socket: /var/folders/xx/T/ctx-501/server.sock

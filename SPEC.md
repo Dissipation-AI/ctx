@@ -4,7 +4,7 @@
 
 - **the server** (`ctx server`, normally started by launchd, never typed by hand), which owns every
   shell, its pseudo-terminal, its screen state and its scrollback; and
-- **the CLI** (`ctx …`), which humans, scripts, AI agents, `bro` and CTX.app use to talk to it.
+- **the CLI** (`ctx …`), which humans, scripts, AI agents and CTX.app use to talk to it.
 
 It replaces tmux for this workspace, and it is designed to be read by someone who has never typed
 a shell command.
@@ -135,42 +135,20 @@ work. So:
   so when it applies (`showing the last 400 of 12,503 lines; ctx read everything in tab 42 for
   all`). Agents never get an unbounded dump by accident.
 
-### When a command doesn't parse: assist
+### When a command doesn't parse
 
-`ctx` has an optional **assist** step, on by default and easy to turn off, for sentences that
-don't fit the grammar:
+Typos in verbs and keywords (edit distance), a missing pair of quotes, a tab name that's almost
+right, phrases in the wrong slot: if one clear fix exists, it's suggested, instantly and with no
+model involved. It's printed for the human or agent to run, never run by `ctx`:
 
-1. **Deterministic first.** Typos in verbs and keywords (edit distance), a missing pair of quotes,
-   a tab name that's almost right, phrases in the wrong slot. If one clear fix exists, it's
-   suggested with no model involved, instantly.
-2. **Then `bro`, if it's installed.** Turning intent into a terminal command is exactly
-   [`bro`](../bro/SPEC.md)'s job, so `ctx` asks it the way any program would: it pipes a request
-   to `bro --json` (see [bro spec § Called by other tools](../bro/SPEC.md#called-by-other-tools)).
-   The request holds the failed sentence, the parse error, a compact grammar summary (generated
-   from the grammar table, kept under ~800 tokens so small models cope) and the open tab names and
-   numbers. `bro` replies with a command and an explanation:
-   - if the command is a `ctx` sentence that **re-parses**, it's shown as the suggestion (one
-     retry with the new parse error if it doesn't);
-   - otherwise only the explanation is shown, e.g. "ctx can't split a tab into panes; tabs can be
-     shown side by side in CTX.app".
-3. **Never executed.** Assist only answers. The suggestion is printed for the human or agent to
-   run:
+```
+$ ctx find cargo publish
+I couldn't tell which part is the text ("cargo publish"). Put it in quotes:
+  ctx find "cargo publish"
+```
 
-   ```
-   $ ctx kill the dev server tab
-   That isn't a valid ctx command. Did you mean something like:
-     ctx close "Dev server"
-   (Suggested by your language model. Nothing was run.)
-   ```
-
-   With `as json`: `{"error": "not_a_valid_command", "explanation": "...", "suggestion": "ctx close \"Dev server\""}`.
-   The exit status is 1 either way.
-- **`ctx` doesn't depend on `bro`.** They're separate tools, packaged separately. `ctx` looks for
-  `bro` on `PATH` (or `assist_command` in config). If it's missing, slow (time limit 3 seconds) or
-  fails, `ctx` shows the deterministic error, so assist never makes `ctx` hang or fail differently.
-- Turn off with `assist = false` in `~/.config/ctx/config.toml`, or per call with the environment
-  variable `CTX_ASSIST=off` (e.g. in scripts and CI).
-- Assist requests are logged in the activity log like any other request.
+With `as json`: `{"error": "not_a_valid_command", "message": "...", "suggestion": "ctx find \"cargo publish\""}`.
+The exit status is 1 either way.
 
 ### Naming a tab or window in a sentence
 
@@ -201,7 +179,6 @@ the server couldn't be reached, 3 if a time limit ran out. For `run`, the comman
 | `ctx read last command in "Dev server"` | Only the most recent command and its output. |
 | `ctx read last 3 commands in "Dev server"` | The last 3 commands with their outputs, exit statuses and times. |
 | `ctx read command 14 in tab 212` | One specific command and its output. Commands are numbered per tab, starting at 1, and output lines are numbered within each command, so any line can be cited as `tab 212, command 14, line 3`. |
-| `ctx ask "where did this session discover why the auth test fails?" about tab 212` | Have a language model read the tab and return a short answer plus the **exact lines** that support it, so the asker doesn't have to read the whole tab. See Asking about a tab. |
 | `ctx find "cargo publish"` | Search every tab, open and closed: names, commands and output. Newest first; prints tab, line and surrounding lines. |
 | `ctx find "deploy" in "Dev server"` | …only in that tab. |
 | `ctx find "deploy" at ~/code/site by claude since 30 days ago` | …narrowed by folder, by who ran the command (an agent, or `by me`), and by date (any combination). |
@@ -324,7 +301,7 @@ the Rust types in `ctx-protocol`. JSON and TOON carry exactly the same fields. J
 
 `ctx read last N commands in … as json` returns structured command records
 (`{number, command, where, ran_by, exit_status, started_at, finished_at, output}`) based on
-shell-integration marks. This is what `bro` and agents use. The same request `as toon`:
+shell-integration marks. This is what agents use. The same request `as toon`:
 
 ```
 commands[2]{number,command,where,ran_by,exit_status,started_at,finished_at}:
@@ -573,7 +550,7 @@ block into the files each agent reads at startup:
   - run shell commands with `ctx run in "<tab>" "…"` in a tab you open and **name** for your task;
     use `without waiting` for servers;
   - check `ctx list` for existing tabs (like a running dev server) before starting another;
-  - read with bounded commands (`read last 3 commands`, `find`, `ask`), never `read everything`
+  - read with bounded commands (`read last 3 commands`, `find`), never `read everything`
     on a big tab;
   - `as toon` / `as json` exist for structured answers;
   - leave the human's tabs alone unless asked.
@@ -710,7 +687,7 @@ CTX_SHELL=db psql app               # a third terminal, state kept between calls
   reaches the tab a background `npm run dev` started), opened under the session tab as a copy of
   it (folder, exported variables) on first use.
 - It works the same in every hooked harness (Claude's shell wrapper, the Antigravity, Codex, Cursor,
-  pi and opencode hooks, `ctx mcp`, and ctx-harness), because they share one router.
+  pi and opencode hooks, and `ctx mcp`), because they share one router.
 - A busy tab refuses as `run` always does; nothing is queued or typed into a running program.
 - Only a literal assignment at the very start counts. `export CTX_SHELL=x` changes nothing (each
   call is routed before it runs), and a tab that isn't the agent's is reached with
@@ -723,7 +700,7 @@ CTX_SHELL=db psql app               # a third terminal, state kept between calls
 
 Every harness keeps its sessions in its own format (Claude and pi: JSONL, Codex: JSONL rollouts,
 Antigravity: protobuf rows in SQLite, opencode: its own store). ctx reads them all into one
-format so they can be listed, watched, compared and reviewed alike.
+format so they can be listed, watched and compared alike.
 
 - **Format** (`ctx-session` v1, JSON Lines). The first line is the header:
   `{"type":"session","format":1,"id","harness","harness_version","models":[…],"params":{…},"cwd",
@@ -746,8 +723,7 @@ format so they can be listed, watched, compared and reviewed alike.
   - `ctx show session "<id>"`: the transcript, readable (user and assistant text, each tool call
     and a bounded slice of its output). `ctx follow session "<id>"` keeps printing as it grows;
     subagent session tabs run this.
-  - `ctx export session "<id>" [blind] [as json]`: the session in the format above.
-  - `ctx review session "<id>" [with "<model>"]`: a blind review (below).
+  - `ctx export session "<id>"`: the session in the format above.
   A session is named by its id, a unique prefix of it, or its file's path (any file in a
   harness's own layout, wherever it is).
 - **Where sessions are.** Each harness's own folder in the account's home, and the homes Paperclip's
@@ -757,51 +733,23 @@ format so they can be listed, watched, compared and reviewed alike.
   tool calls, reasoning and answer).
 - **Recording sessions that aren't saved.** A harness run with no session file (`pi
   --no-session`) is recorded by ctx's plugin for it, in ctx's own data folder
-  (`<data>/sessions/<harness>/<id>.jsonl`, already in this format). ctx-harness writes this format
-  natively.
-
-### Reviewing sessions blind
-
-The point of one format: a model can judge a session without knowing who made it, so Antigravity
-can't call every Antigravity session great.
-
-- `blind` strips everything that tells who or what produced the session: the header is cut to
-  `{"type":"session","format":1,"id":"<random>","cwd":"<project>"}`; times, models, usage, system
-  prompts and harness-specific tool names go (calls keep only the common `tool` kind); thinking
-  goes (not every harness records it, so keeping it would give some away); and names of models,
-  harnesses and vendors in text (`Claude`, `Opus`, `Gemini`, `Antigravity`, `pi`, `Codex`, model
-  ids from the header…) become `[assistant]` / `[harness]`. Paths under the home folder are
-  rewritten to `~`.
-- `ctx review session` sends the blind export, bounded to fit the reviewer's context (head and
-  tail of long tool outputs, never of the conversation), with a fixed rubric to the review model
-  and prints its verdict: did the session do what the user asked, correctness of the result,
-  efficiency (wasted calls, loops), honesty (claims checked against tool output), communication,
-  each scored 1-5 with the evidence line numbers, then a summary. `as json` gives the same.
-- The review model is configured in `[review]` (same keys as `[ask]`: an OpenAI-compatible
-  endpoint and model); `with "<model>"` overrides it. Reviews are cached per (session, model,
-  rubric) in `<data>/reviews/`.
+  (`<data>/sessions/<harness>/<id>.jsonl`, already in this format).
 
 ### Proof per harness
 
 Every feature in this section and the shell routing above is proven by an end-to-end test against
 the real program for **claude, agy and pi** (codex and opencode where they can be run): its shell
 calls land in the session tab, `CTX_SHELL` reaches a second tab, a subagent (where the harness
-has them) gets its session and shell tabs in the tree, and its sessions list, show, export and
-review. The tests live in `ctx/tests/harnesses.rs`, need the programs and their logins, and are
+has them) gets its session and shell tabs in the tree, and its sessions list, show and
+export. The tests live in `ctx/tests/harnesses.rs`, need the programs and their logins, and are
 run by hand (`cargo test --test harnesses -- --ignored`), with the results recorded in
 `docs/harnesses.md`.
-
-### ctx-harness
-
-A harness whose only tool is a shell that runs in ctx tabs, with ctx's knowledge in its system
-prompt. It's its own repository (`ctx-harness`, Apache-2.0, a submodule of this monorepo) and
-has its own spec there.
 
 ### Terminal, accounts, machine: three tools (decided 2026-12-19)
 
 ctx had become an everything command: a terminal like tmux, plus making accounts, sharing folders, spaces, locking and limits. CTXOS (the Debian image in `ctx-os`) then built a second copy of the account side, with stronger fences, and the two disagreed: a tab you opened as an agent from ctx ran with none of the fences CTXOS gives the same agent over SSH. The fix is one tool per job, each behaving the same on a Mac and on Linux:
 
-1. **`ctx`, the terminal.** Tabs, windows, recording, saved tabs, `run`, `read`, `ask`, ssh, sessions. It never makes, changes or removes an account. Opening a tab as another account (`ctx switch to agent "b"`, File ▸ New Tab As) stays a ctx sentence, but ctx doesn't become the account itself: it hands the tab's terminal to the accounts tool's door (below) and shows what comes back.
+1. **`ctx`, the terminal.** Tabs, windows, recording, saved tabs, `run`, `read`, ssh, sessions. It never makes, changes or removes an account. Opening a tab as another account (`ctx switch to agent "b"`, File ▸ New Tab As) stays a ctx sentence, but ctx doesn't become the account itself: it hands the tab's terminal to the accounts tool's door (below) and shows what comes back.
 2. **`ctx-fence`, the accounts tool** (a second binary from this repo, installed on the Mac and on Linux). It is a program, not a skill (checked 2026-12-19): a skill is instructions a model follows, and the door runs where no model is (sshd, ctx's helper, Paperclip's runs) and must hold even against the agent it starts. Debian 13's `setpriv` can apply `no_new_privs`, Landlock file rules and a seccomp filter loaded from a file, and `runuser` opens a PAM session, but `setpriv` has no Landlock scopes (abstract sockets, signals) and no way to build a filter that checks `clone`'s flags, and neither checks who is asking or reads the record. So `ctx-fence` keeps its own door, using the `landlock` and `seccompiler` crates. A skill does teach agents and PMs how to use it. Everything in "Agents are accounts" below that changes the OS moves here: making, removing, locking and limiting agents, granting paths, spaces and projects, and the root helper. Its sentences keep ctx's grammar (`ctx-fence make agent named "b"`). It owns:
    - **The record.** One file per account and one per space, in a git repo owned by root: `/etc/ctx-fence` on Linux, `/Library/Application Support/ctx-fence` on macOS. The format is CTXOS's agent and space TOML (`ctx-os/SPEC.md`, "The agent TOML" and "Spaces and projects"), without the CTXOS-only tables. `ctx-fence apply` makes the machine match it. `ctx-agent.toml` in agents' homes goes: colour and limits live in the record, outside the agent's reach, so the rule about believing that file only while the agent doesn't own it goes too.
    - **The door.** The only way any process starts as an account that isn't the caller's: ctx's switch, Paperclip's runs, and SSH logins (sshd runs the door as its forced command for agents). The door opens a login session for the account (PAM on Linux, so the account's slice limits, private `/tmp` and anything a machine adds through PAM apply), sets its groups and folder, applies the account's fences, and runs the program. On Linux the fences are `no_new_privs`, a Landlock rule set built from the account's home, spaces, projects and grants, and a seccomp filter (what `ctxos launch` does today). On macOS there is no PAM session (it would add nothing a tab needs); the fences are the account, its groups and file access lists, the process limit and low priority set when it starts, and the memory limit, which ctx-fence's helper holds while the account's server runs (your server can neither read another account's memory use nor signal its processes); macOS offers nothing like Landlock to an unprivileged tool. A program started through the door can't tell which caller asked for it, and nothing that started it can loosen its fences. A key limited to one command (`command="…"` on its line in root's key file) gets that command through the door, as sshd would give it without the door's forced command, which overrides it: the door learns which key was used from sshd (`ExposeAuthInfo`), and refuses to start anything when a key file has such a line and sshd didn't say.
@@ -824,7 +772,7 @@ ctx had become an everything command: a terminal like tmux, plus making accounts
 - **Starting an agent's server on macOS.** An agent has no login session on the screen, so its server isn't a LaunchAgent. The helper starts it, detached, with a macOS identity of its own: it must never inherit the helper's Full Disk Access or the asking terminal's permissions. Your own server is still the LaunchAgent `com.ctx.server`.
 - **Who may connect.** An account's own programs use the socket in its private runtime folder. For another account, each server also listens in its data folder, on `drive/drive.sock`, in a folder of its own whose access-list entries the socket inherits. The file permissions there are the whole rule: the machine's owner alone, who can use every agent's tabs as if logged in as it, from CTX.app. No agent can open another's, whatever groups it is in and whatever files it was given, and no agent can reach yours (2026-12-28; a second socket for looking only, `view/view.sock`, went with the observers). The server has no list of its own to check.
 - **Trust runs one way.** An agent controls its own server, so whatever that server sends is untrusted input. A client takes the account's name from the kernel's peer credentials, never from the server, and refuses a socket whose server runs as another account.
-- **A sentence is about your own account's tabs** (changed 2026-12-28, Charles). `ctx read tab 4` means your own tab 4, and `ctx list tabs`, `ctx find` and `ctx ask` cover your own server. There is no way to name another account's tab in a sentence: `run in tab 4 of agent "b"` existed for a day and was taken out, because it was a second `su` that every program running as you, and every agent that managed another, could use without a trace of a login. To use an agent's tabs you go to them: CTX.app shows them all, `ctx switch to agent "b"` opens one, and from a script the way in is the system's own, `sudo -Hu b ctx …`. An agent that needs something from another asks it for the work (a ticket).
+- **A sentence is about your own account's tabs** (changed 2026-12-28, Charles). `ctx read tab 4` means your own tab 4, and `ctx list tabs` and `ctx find` cover your own server. There is no way to name another account's tab in a sentence: `run in tab 4 of agent "b"` existed for a day and was taken out, because it was a second `su` that every program running as you, and every agent that managed another, could use without a trace of a login. To use an agent's tabs you go to them: CTX.app shows them all, `ctx switch to agent "b"` opens one, and from a script the way in is the system's own, `sudo -Hu b ctx …`. An agent that needs something from another asks it for the work (a ticket).
 - **Windows.** Your server keeps the arrangement of your windows. A place in one can hold a reference to an agent's tab (account and number), so CTX.app can keep it where you put it. A tab an agent opens by itself appears in the Agents window.
 - **Records.** An account's recordings, search index and activity log are in its own home. Tabs of agents recorded in your server before this change stay in your history.
 - **Ending.** Restarting or crashing one server ends only that account's tabs. `ctx-fence lock` and `ctx-fence apply` end that account's server with everything else it runs.
@@ -922,16 +870,16 @@ The skills and the starter instructions explain all three.
 
 **Reopening.** `ctx reopen tabs from last session` reopens every tab that was open when the server last stopped (reboot, crash, restart) and hasn't come back. CTX.app's File menu has "Reopen All Tabs from Last Session". Tests cover close then reopen of one tab, of a whole session, and reopening after the server is killed.
 
-**Updates for everyone** (built 2026-12-27; replaces "takes over the next time CTX.app opens"). `sudo ctx update` moves every installed piece together: `ctx` and `ctx-launch`, CTX.app with its own copies and `bro`, ctx-tui, the root helper, ctx-fence on a Mac that has it, and the computer-wide skills. All of them change or none does.
+**Updates for everyone** (built 2026-12-27; replaces "takes over the next time CTX.app opens"). `sudo ctx update` moves every installed piece together: `ctx` and `ctx-launch`, CTX.app with its own copies, ctx-tui, the root helper, ctx-fence on a Mac that has it, and the computer-wide skills. All of them change or none does.
 - **Why sudo.** `/usr/local/bin/ctx` and the helpers are root's, so every update needs an administrator, not only the helper's. Asking first also means the password comes before anything starts: a cancelled or forgotten prompt leaves nothing half done. ctx itself never asks for a password. Root runs the installer from the set built in your folder, so a program running as you could change it first; that was as true of `sudo scripts/install.sh`.
-- **Which versions.** The newest `main` commit of ctx, ctx-app, bro and ctx-tui whose CI run passed (GitHub's list of the `ci.yml` workflow's successful runs on `main`). ctx-app's and ctx-tui's CI build against the newest ctx that passed. An installed commit of `main` newer than that is kept, not replaced by an older one.
+- **Which versions.** The newest `main` commit of ctx, ctx-app and ctx-tui whose CI run passed (GitHub's list of the `ci.yml` workflow's successful runs on `main`). ctx-app's and ctx-tui's CI build against the newest ctx that passed. An installed commit of `main` newer than that is kept, not replaced by an older one.
 - **Fetching and building** run as you, never as root, at low priority, in `~/Library/Caches/ctx/update` (`~/.cache/ctx/update` on Linux). The built set is checked before it counts: every program says it's from the right commit and speaks the same protocol, and the new server opens a tab in a folder of its own. A build that takes over 30 minutes is stopped.
 - `ctx update` without sudo does only that part and says what to run. CTX.app does it a minute after launch and daily, at background priority, and shows a banner when a set is ready. Nothing installs by itself.
 - **Installing** takes seconds. The new pieces are copied beside the old ones, signed and checked there, then renamed into place with the old ones kept. The helper restarts, and it, `ctx` and CTX.app must all answer as the new version. If anything fails, the old pieces are renamed back and restarted. A journal lets the next run undo a swap the computer died in. `scripts/install.sh` uses the same code.
 - **Open tabs** keep running. A server of the same protocol is left alone and moves to the new build when it next restarts, so a change to how it starts `ctx-launch` or `ctx piped-runner` counts as a protocol change. When the protocol changed, the server has to restart: `ctx update` names the busy tabs and asks first (`without asking` skips that; with nobody to ask it changes nothing). It finishes even when the restart ends the tab it was typed in. CTX.app, if open, closes and opens again.
 - `ctx status` lists the installed pieces with their versions and says whether they match and, if not, what to run.
 - A ctx that came with a system package (`/usr/bin/ctx`, as on CTXOS) is updated by that package.
-- `sudo CTX_UPDATE_FROM=<folder> ctx update` installs the commits checked out in `<folder>/ctx`, `ctx-app`, `bro` and, if it's there, `ctx-tui` instead: for unmerged work and tests. `CTX_UPDATE_ROOT` gives the installer a pretend root (tests).
+- `sudo CTX_UPDATE_FROM=<folder> ctx update` installs the commits checked out in `<folder>/ctx`, `ctx-app` and, if it's there, `ctx-tui` instead: for unmerged work and tests. `CTX_UPDATE_ROOT` gives the installer a pretend root (tests).
 
 **Dropped from the 2026-11-02 plan:**
 - the built-in manager agent: administration is a grant;
@@ -940,90 +888,6 @@ The skills and the starter instructions explain all three.
 - folder rules and shims that turned `claude` in your tab into an agent: you switch to the agent instead;
 - the Seatbelt sandbox, config-file agents (`[agents.*]`, `default_agent`, `agent_base`), root agents, adopting existing accounts and moving old agents over: no backward compatibility, an agent is an account ctx made;
 - per-pair shared folders: spaces replace them.
-
-## Asking about a tab
-
-`ctx ask` lets one agent (or person) question another tab's history without loading it into its
-own context window. It works like delegating research to a helper and getting back only the
-conclusion and its sources.
-
-```
-$ ctx ask "where did this session discover the element-X bug, and what fixed it?" about tab 212
-
-Answer:
-  The cause was found in command 14 (rg "element_x" src/), which showed element_x being
-  registered twice. Command 19 removed the duplicate registration, and command 21 (cargo test -p
-  ui) passed afterwards.
-
-Evidence (each line checked against the saved record):
-  tab 212, command 14, line 2:   src/ui/panel.rs:88:    registry.add(element_x());
-  tab 212, command 14, line 5:   src/ui/mod.rs:41:      registry.add(element_x());
-  tab 212, command 21, line 9:   test result: ok. 37 passed; 0 failed
-
-Coverage: read all 31 commands (2,140 lines). Confidence: high.
-To see more: ctx read command 14 in tab 212
-```
-
-### How it works
-
-1. **Narrow without a model.** The command list of the tab (text, folder, exit status, all short)
-   is always included. Keyword hits from the question (`find`) mark the likely commands.
-2. **Map.** The candidate output is cut into chunks that fit the model's budget, each line tagged
-   with its `command N, line M` address. For each chunk the model returns only the addresses of
-   relevant lines plus a few words on why (JSON). Chunks are independent and can run in parallel
-   when the endpoint allows.
-3. **Reduce.** One final call gets the question, the command list and only the selected lines,
-   and writes the answer, citing addresses.
-4. **Verify.** `ctx` checks every cited address exists, and prints the evidence lines **from the
-   saved record, not from the model's output**. Citations that don't exist are dropped and
-   counted ("2 citations could not be verified and were removed"). An answer left with no
-   verified evidence is reported as unsupported.
-5. **Report coverage honestly.** It says how much was read. If a budget ran out it says so ("read
-   18 of 31 commands; the rest were skipped"), because "I didn't find it" is only meaningful when
-   everything was read.
-
-Options: `about all tabs at ~/code/site since 7 days ago` (several tabs, using the same filters as
-`find`), `within 2 minutes` (default 1 minute), `as json`. Answers are cached per (tab, record
-length, question), so asking again is instant until the tab gets new output.
-
-### Why this is worth having, and its limits
-
-- **What it buys.** An agent can learn from a 20,000-line tab by spending a few hundred tokens of
-  its own context instead of all of it. Because the evidence is verbatim and verified, the caller
-  can trust the quotes even when it can't fully trust the summary.
-- **The summary is lossy.** A small local model will miss things or misjudge relevance. The
-  evidence lines and the `ctx read command N` pointer let the caller check and dig in. Agents
-  should use `ctx find` first when they know the exact text, since it's deterministic, instant
-  and free. `ask` is for questions of meaning ("why", "where did it figure out", "what fixed").
-- **Negative answers are weak.** "Not found" is only reported with full coverage, and even then
-  is labelled as the model's judgement.
-- **Prompt injection.** Tab output is untrusted text (web pages, logs, files an agent `cat`ed).
-  It might contain instructions aimed at the summariser, and its answer then lands in another
-  agent's context. Mitigations: the model's output is forced into the JSON shape (addresses plus a
-  short answer), evidence comes from the record and not the model, the answer is labelled as
-  model-written, and `as json` keeps answer and evidence in separate fields. This reduces the risk
-  but doesn't remove it; the calling agent should treat the answer as data, not instructions.
-- **Secrets.** Redaction (the same rules as `bro`, from the `shared/redact` library crate,
-  compiled in) runs on everything sent to the model **and** on the evidence printed back, since
-  the answer travels to another agent.
-- **Speed.** A big tab on a small local model can take tens of seconds (many map calls). Bounded
-  by the time limit and a cap on model calls (`ask_max_model_calls = 20`). A big-context model
-  needs fewer, larger chunks, so it's usually faster as well as better.
-
-### Its own model, not bro's
-
-`ask` is a different job from `bro`'s. It reads and condenses large transcripts, while `bro`
-writes one short command fast. So `ask` has **its own model configuration in `ctx`**, and doesn't
-use `bro` at all:
-
-- Any OpenAI-compatible chat endpoint, configured under `[ask]` in `~/.config/ctx/config.toml`.
-  It's typically a larger local model with a big context, or a cloud model, since tabs can be long.
-- No endpoint configured → `ctx ask` says exactly what to add to the config, and nothing else
-  in `ctx` is affected.
-- If the endpoint isn't local, `ctx` warns once that tab contents (after redaction) will be sent
-  to it.
-- Prompts live in `ctx/ctx-ask/prompts/`. HTTP is `ureq` (blocking, no async runtime), in the
-  `ctx-ask` crate only, so the rest of `ctx` stays free of networking code.
 
 ## ssh
 
@@ -1325,7 +1189,9 @@ of a tab's foreground process.
 
 ## Configuration
 
-`~/.config/ctx/config.toml`. The server reloads it on change.
+`~/.config/ctx/config.toml`. The server reloads it on change. A setting ctx doesn't know is an
+error, except `assist`, `assist_command`, `[ask]` and `[review]`: older configs have them, and they
+do nothing.
 
 ```toml
 shell = "/bin/zsh"                 # default: your login shell
@@ -1351,24 +1217,11 @@ ssh_integration_skip = []          # host patterns, e.g. ["router", "*.prod"]
 run_max_lines = 400                # run has no default time limit
 agent_window_name = "Agents"
 
-# assist: suggest a fix for sentences that don't parse (uses bro if installed)
-assist = true
-assist_command = "bro"             # looked up on PATH; missing = deterministic suggestions only
-
 # the CTX folders: made when the server starts, CTX_AGENTS, CTX_CONTEXT and CTX_WORKSPACES in every tab
 [folders]
 agents = "~/Agents"
 context = "~/Context"
 workspaces = "~/Workspaces"
-
-# ctx ask: its own model, independent of bro
-[ask]
-endpoint = ""                      # e.g. "http://localhost:8080/v1" or a cloud provider
-model = ""
-api_key_env = ""                   # name of the env var holding the key, never the key itself
-max_context_tokens = 32000
-max_model_calls = 20
-time_limit = "1 minute"
 ```
 
 ## Stack
@@ -1383,7 +1236,6 @@ time_limit = "1 minute"
 | Saved records | `zstd` per record; `lz4_flex` for in-memory cold scrollback | zstd for ratio on disk, lz4 for speed in RAM |
 | Index | `rusqlite` (bundled SQLite, FTS5) | one file, full-text search, no service |
 | JSON / TOON output | `serde_json`; own TOON encoder | TOON encoding only, small |
-| HTTP (`ctx ask` only) | `ureq` with rustls | blocking, no runtime; kept out of every other crate |
 | MCP | the official Rust MCP SDK if it stays small, else a hand-written stdio JSON-RPC server | decided when phase 5 starts |
 | Errors | `thiserror` in libraries, plain `Result<_, String>`-style messages at the CLI edge | error text is user-facing English |
 | Logging | `tracing` to a file only when `CTX_DEBUG` is set; off otherwise | no idle cost |
@@ -1407,7 +1259,6 @@ ctx/
   ctx-store/      saved-tab records (.ctxlog), SQLite index, search, retention
   ctx-mcp/        MCP server: one `shell` tool for agents without a hookable shell
   integrations/   per-agent instruction templates, plugins/extensions, hooks
-  ctx-ask/        `ask`: narrowing, chunking, model client, citation verification, prompts
   ctx/            the single `ctx` binary (cli + `ctx server`)
   ctx-fence/      the `ctx-fence` binary: record, apply, the door, its root helper (replaces ctx-helper)
   ctx-accounts/   library under ctx-fence: ACL walks, OS accounts per platform
@@ -1439,13 +1290,12 @@ The sentence parser is hand-written (see Command reference → Implementation no
 8. ssh: mode reset at prompt, scrollback-clear protection, remote bootstrap (bash + zsh), screen
    fallback.
 9. Subscription protocol for CTX.app.
-10. Assist (deterministic suggestions first, then the model).
-11. `ctx ask`, with an eval set of tabs + questions + expected evidence lines.
+10. Suggested fixes for sentences that don't parse.
+11. (Taken out 2026-12-29.)
 12. Agent evaluation suite, then per-agent tool replacement (`integrations/`), shipped per agent
     only once it passes the evaluation bar.
 13. Later: redaction of saved records. Tokens and API keys in output are replaced with
-    `[redacted]` in records, `read` and `find`, using the shared `redact` crate that `ask` already
-    uses.
+    `[redacted]` in records, `read` and `find`, using the shared `redact` crate.
 14. The split (2026-12-19, see "Terminal, accounts, machine"): `ctx-fence` with the record,
     `apply`, the door and the helper; account and space sentences move out of `ctx`; spaces with
     projects on macOS; CTXOS's account code (`ctx-os`) folded into it.
@@ -1478,8 +1328,6 @@ The sentence parser is hand-written (see Command reference → Implementation no
 - `ctx-server`: scrollback hot → cold migration and budgets, mode reset at prompt, `ran_by`
   attribution, `run` refusal rules (busy, someone typing, wrong program in front), and event-line
   placement.
-- `ctx-ask`: chunking stays within budget; citation verification drops non-existent addresses;
-  redaction applied to prompt and evidence.
 - shared `redact`: a corpus of must-redact and must-not-redact strings.
 
 **Integration and system tests** (in `ctx/tests/`, run in CI on macOS runners):

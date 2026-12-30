@@ -73,7 +73,6 @@ impl Server {
     pub fn envs(&self, cmd: &mut Command) {
         cmd.env("CTX_HOME", &self.dir)
             .env("HOME", &self.home)
-            .env("CTX_ASSIST", "off")
             .env("CTX_AGENT_NAME", "test agent")
             .env_remove("CTX_TAB")
             .env_remove("CTX_PARENT_TAB")

@@ -214,7 +214,6 @@ dependencies = [
 name = "ctx"
 version = "0.1.0"
 dependencies = [
- "ctx-ask",
  "ctx-cli",
  "ctx-fence",
  "ctx-mcp",
@@ -223,7 +222,6 @@ dependencies = [
  "ctx-sessions",
  "ctx-store",
  "libc",
- "redact",
  "serde",
  "serde_json",
 ]
@@ -234,16 +232,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
-]
-
-[[package]]
-name = "ctx-ask"
-version = "0.1.0"
-dependencies = [
- "redact",
- "serde",
- "serde_json",
- "ureq",
 ]
 
 [[package]]
@@ -943,11 +931,6 @@ checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core",
 ]
-
-[[package]]
-name = "redact"
-version = "0.1.0"
-source = "git+https://github.com/Dissipation-AI/redact?tag=v0.1.0#60a8eed4b4ea5bbbe2f5f97c51a2f7cf5c961b72"
 
 [[package]]
 name = "redox_users"

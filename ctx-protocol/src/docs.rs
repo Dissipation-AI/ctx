@@ -267,8 +267,8 @@ Every sentence can answer `as json` or `as toon`; both carry exactly the same fi
 and comes first in every answer. Field names are whole words; times are ISO 8601 in UTC; a value that doesn't apply is `null`.\n\n\
 Errors have the same shape everywhere:\n\n```json\n{}\n```\n\n\
 `error` is one of: `not_a_valid_command`, `no_such_tab`, `no_such_window`, `not_allowed`, `busy`, `someone_typing`,\n\
-`needs_confirmation`, `time_limit`, `unsupported`, `failed`. A sentence that doesn't parse also carries `suggestion` and\n\
-`explanation`.\n\n",
+`needs_confirmation`, `time_limit`, `unsupported`, `failed`. A sentence that doesn't parse also carries `suggestion`\n\
+(null when no valid sentence is close).\n\n",
         serde_json::to_string_pretty(
             &ErrorReply::new(ErrorKind::NoSuchTab, "There is no tab 9. Open tabs are 41, 42 and 43.").to_json()
         )

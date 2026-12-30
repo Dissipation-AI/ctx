@@ -207,7 +207,7 @@ fn no_network_and_a_failed_build_change_nothing() {
     assert!(said.contains("Nothing was changed") && said.contains("Could not resolve host"), "{said}");
     // A commit that doesn't build.
     let from = s.dir.join("checkouts");
-    for repo in ["ctx", "ctx-app", "bro"] {
+    for repo in ["ctx", "ctx-app"] {
         let r = from.join(repo);
         std::fs::create_dir_all(&r).unwrap();
         std::fs::write(r.join("Cargo.toml"), "not a manifest").unwrap();

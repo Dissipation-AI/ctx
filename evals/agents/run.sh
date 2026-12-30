@@ -32,7 +32,7 @@ print "config,task,run,success,seconds,input_tokens,output_tokens,turns,cost_usd
 
 for cfg in $configs; do for task in $tasks; do for n in $(seq 1 $repeat); do
   work=$(mktemp -d /tmp/ctx-eval.XXXXXX)
-  export CTX_HOME=$work/.ctx CTX_ASSIST=off
+  export CTX_HOME=$work/.ctx
   mkdir -p $work/bin $CTX_HOME
   # A ctx on PATH that records each call and its exit status, then runs the real one.
   cat > $work/bin/ctx <<SHIM

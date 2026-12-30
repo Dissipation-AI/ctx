@@ -37,7 +37,7 @@ pub fn page() -> String {
 }
 
 /// The help section for agent sessions.
-const SESSIONS_TITLE: &str = "Sessions: every harness's sessions in one format, to read, follow and review blind";
+const SESSIONS_TITLE: &str = "Sessions: every harness's sessions in one format, to read, follow and export";
 
 /// The help section for agents' accounts (`ctx help agents`).
 const AGENTS_TITLE: &str = "Agents: each is its own account; the OS's file permissions decide what it reaches";
@@ -187,7 +187,7 @@ pub fn zsh_completion() -> String {
         for slot in v.order {
             if let Slot::Phrase(p) = slot {
                 w.push(p.words[0].to_string());
-                if matches!(p.kind, Kind::Tab | Kind::TabOrAllTabs | Kind::Condition) {
+                if matches!(p.kind, Kind::Tab | Kind::Condition) {
                     slots.push(p.words[p.words.len() - 1]);
                 }
             }
@@ -237,18 +237,6 @@ compdef _ctx ctx 2>/dev/null
     )
 }
 
-/// A compact grammar for assist (kept under ~800 tokens so small models cope): each verb's
-/// sentence shape and one example.
-pub fn assist_summary() -> String {
-    let mut out = String::new();
-    for v in VERBS.iter().filter(|v| !v.hidden && v.name != "mcp" && v.name != "help") {
-        let example = v.examples.first().map(|(s, _)| *s).unwrap_or("");
-        out.push_str(&format!("{example}  ({})\n", v.summary.trim_end_matches('.')));
-    }
-    out.push_str("Tabs: \"<name>\" or tab <number>. Phrases (in, at, by, since, within, up to, as json) go in any order. No dashed flags.\n");
-    out
-}
-
 /// The instruction block written into agents' instruction files. Kept short: it's paid for in
 /// every session.
 pub fn agent_instructions() -> String {
@@ -258,7 +246,7 @@ Run shell commands in a persistent, named ctx tab instead of a throwaway shell, 
 - Open a tab named for your task: `ctx open tab named \"Claude - <task>\"` (prints its number).\n\
 - Run: `ctx run in \"Claude - <task>\" \"cargo test\"`. It waits, prints the output and exits with the command's exit status. For long commands, add `within 10 minutes`; the command keeps running if you stop waiting.\n\
 - Servers and watchers: `ctx run in \"Dev server\" \"npm run dev\" without waiting`, then `ctx wait until \"Dev server\" shows \"ready\"`.\n\
-- Read with bounded commands: `ctx read last 3 commands in \"<tab>\"`, `ctx find \"<text>\"`, `ctx ask \"<question>\" about tab <n>`. Never `read everything` on a big tab.\n\
+- Read with bounded commands: `ctx read last 3 commands in \"<tab>\"`, `ctx find \"<text>\"`. Never `read everything` on a big tab.\n\
 - Interactive programs: `ctx type \"…\" into \"<tab>\" then press enter`, `ctx press ctrl-c in \"<tab>\"`.\n\
 - Add `as toon` or `as json` for structured answers. `ctx help` lists every sentence.\n\
 - Leave tabs you didn't open alone unless asked.\n"
@@ -276,11 +264,6 @@ mod tests {
             assert!(p.contains(&format!("ctx {}", v.name)), "{}", v.name);
             assert!(verb(v.name).is_some());
         }
-    }
-
-    #[test]
-    fn assist_summary_stays_small() {
-        assert!(assist_summary().len() < 3200, "{}", assist_summary().len());
     }
 
     #[test]

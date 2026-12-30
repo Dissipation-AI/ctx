@@ -32,7 +32,6 @@ lines ([docs/events.md](docs/events.md)). What was measured and decided while bu
 | `ctx-protocol` | Messages, `as json` / `as toon` schemas, config and paths |
 | `ctx-server` | Event loop, tabs, libghostty-vt emulation, scrollback store, activity log, CTX.app updates |
 | `ctx-store` | Saved tabs (`.ctxlog` records), SQLite index, search |
-| `ctx-ask` | `ctx ask` (map, reduce, verified evidence) and assist through `bro` |
 | `ctx-mcp` | `ctx mcp`: one `shell` tool, for agents whose shell can't be hooked |
 | `ctx-launch` | Starts each tab's shell under its own macOS identity |
 | `launchers/` | The reviewed template for `ctx make launcher` |

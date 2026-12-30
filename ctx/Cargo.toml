@@ -7,7 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ctx-ask.workspace = true
 ctx-cli.workspace = true
 ctx-fence.workspace = true
 ctx-mcp.workspace = true
@@ -16,7 +15,6 @@ ctx-server.workspace = true
 ctx-store.workspace = true
 ctx-sessions.workspace = true
 libc.workspace = true
-redact.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -24,7 +24,7 @@ git config --global user.name > /dev/null || git config --global user.name ci
 
 app=""
 repos="ctx"
-if [ -d "$here/../ctx-app/target/CTX.app" ]; then app=1; repos="ctx ctx-app bro"; fi
+if [ -d "$here/../ctx-app/target/CTX.app" ]; then app=1; repos="ctx ctx-app"; fi
 tui=""
 if [ -d "$here/../ctx-tui" ]; then tui=1; repos="$repos ctx-tui"; fi
 for r in $repos; do

@@ -57,7 +57,6 @@ pub enum Value {
     Agent(String),
     Name(String),
     Condition(TabRef, WaitCondition),
-    AllTabs,
     Program(String),
     Noun(String),
     Read(ReadWhat),
@@ -119,11 +118,6 @@ pub enum Command {
     },
     ListLaunchers,
     ListAgents,
-    Ask {
-        question: String,
-        about: AskAbout,
-        within_ms: Option<u64>,
-    },
     Attach {
         tab: TabRef,
     },
@@ -137,14 +131,8 @@ pub enum Command {
     Mcp,
     /// Agents' accounts: switching to one, setting one up.
     Agent(crate::agent_sentences::AgentCommand),
-    /// Agent sessions: listing, showing, following, exporting, reviewing.
+    /// Agent sessions: listing, showing, following, exporting.
     Session(crate::session_sentences::SessionCommand),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum AskAbout {
-    Tab(TabRef),
-    AllTabs(Filter),
 }
 
 /// A parsed sentence.
@@ -326,7 +314,6 @@ fn describe(kind: Kind) -> &'static str {
         Kind::Agent => "an agent, such as claude, codex or antigravity",
         Kind::Name => "a name in quotes",
         Kind::Condition => "a tab and what to wait for, such as \"Dev server\" is idle",
-        Kind::TabOrAllTabs => "a tab, or all tabs",
         Kind::Program => "a program's path",
     }
 }
@@ -424,13 +411,6 @@ fn parse_value(kind: Kind, tokens: &[Token], ctx: &Context, p: &Phrase) -> Resul
             Ok((Value::Name(first.text.clone()), 1, quote(&first.text)))
         }
         Kind::Condition => parse_condition(tokens).map(|(t, c, n, shown)| (Value::Condition(t, c), n, shown)),
-        Kind::TabOrAllTabs => {
-            if first.is_word("all") && tokens.get(1).is_some_and(|t| t.is_word("tabs")) {
-                Ok((Value::AllTabs, 2, "all tabs".into()))
-            } else {
-                parse_tab(tokens).map(|(t, n)| (Value::Tab(t.clone()), n, show_tab(&t))).ok_or_else(|| missing(p))
-            }
-        }
     }
 }
 
@@ -689,7 +669,7 @@ fn too_many_words(verb: &Verb, left: &[Token]) -> ParseError {
     let what = match verb.name {
         "run" => "the command",
         "type" => "the text to type",
-        "find" | "ask" => "the text",
+        "find" => "the text",
         "close" | "rename" => "the tab",
         _ => "the object",
     };
@@ -938,25 +918,6 @@ fn to_command(parts: &Parts) -> Result<Command, ParseError> {
             filter: filter(parts),
             limit: count(parts, P::UpTo).unwrap_or(20) as u32,
         }),
-        "ask" => {
-            let question = text_of(&parts.object).unwrap_or_default();
-            let about = match parts.phrases.get(&P::About) {
-                Some((Value::AllTabs, _)) => AskAbout::AllTabs(Filter { tab: None, ..filter(parts) }),
-                Some((Value::Tab(t), _)) => {
-                    if parts.phrases.contains_key(&P::At)
-                        || parts.phrases.contains_key(&P::Since)
-                        || parts.phrases.contains_key(&P::By)
-                    {
-                        return Err(ParseError::new(
-                            "`at`, `by` and `since` narrow `about all tabs`; with one tab, leave them out.",
-                        ));
-                    }
-                    AskAbout::Tab(t.clone())
-                }
-                _ => AskAbout::Tab(TabRef::This),
-            };
-            Command::Ask { question, about, within_ms: duration(parts, P::Within) }
-        }
         "status" => Command::Server(Request::Status),
         "open" => {
             let folder = folder_phrase(parts);
@@ -1255,7 +1216,7 @@ fn normalise(path: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Repair: the deterministic half of assist
+// Repair: the closest valid sentence
 // ---------------------------------------------------------------------------------------------
 
 /// Edit distance counting a swap of two neighbouring letters as one edit (optimal string
@@ -1718,10 +1679,6 @@ mod tests {
         assert_eq!(p("update").command, Command::Update { without_asking: false });
         assert_eq!(p("update without asking").command, Command::Update { without_asking: true });
         assert_eq!(p("attach to tab 4").command, Command::Attach { tab: TabRef::Number(4) });
-        assert_eq!(
-            p(r#"ask "why?" about tab 212"#).command,
-            Command::Ask { question: "why?".into(), about: AskAbout::Tab(TabRef::Number(212)), within_ms: None }
-        );
         assert_eq!(p("").command, Command::Help(None));
         assert_eq!(p("help run").command, Command::Help(Some("run".into())));
     }

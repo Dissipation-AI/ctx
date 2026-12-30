@@ -57,7 +57,7 @@ fn cache() -> PathBuf {
 }
 
 /// Checkouts to build from as they are, instead of what passed CI on GitHub: a folder holding
-/// `ctx`, `ctx-app`, `bro` and maybe `ctx-tui`. For trying unmerged work, and for tests.
+/// `ctx`, `ctx-app` and maybe `ctx-tui`. For trying unmerged work, and for tests.
 fn local_checkouts() -> Option<PathBuf> {
     std::env::var_os("CTX_UPDATE_FROM").filter(|f| !f.is_empty()).map(PathBuf::from)
 }
@@ -155,7 +155,7 @@ fn message_value(out: &mut Out, v: serde_json::Value, format: Format) {
 fn words(c: &Commits) -> String {
     let short = |c: &str| c.chars().take(7).collect::<String>();
     let mut w = format!("ctx {}", short(&c.ctx));
-    for (n, c) in [("CTX.app", &c.ctx_app), ("bro", &c.bro), ("ctx-tui", &c.ctx_tui)] {
+    for (n, c) in [("CTX.app", &c.ctx_app), ("ctx-tui", &c.ctx_tui)] {
         if let Some(c) = c {
             w.push_str(&format!(", {n} {}", short(c)));
         }
@@ -298,10 +298,9 @@ fn prepare() -> Result<Prepared, String> {
     eprintln!("Looking for the newest versions...");
     let src = dir.join("src");
     let ctx = fetch("ctx", &src.join("ctx"), ctx_now.as_ref().map(|b| b.ctx.as_str()))?;
-    let (mut ctx_app, mut bro) = (None, None);
+    let mut ctx_app = None;
     if app.is_some() {
         ctx_app = Some(fetch("ctx-app", &src.join("ctx-app"), app_now.as_ref().map(|b| b.commit()))?);
-        bro = Some(fetch("bro", &src.join("bro"), None)?);
     }
     let tui_now = build_of(&places.tui);
     // (Checkouts of your own may leave it out; what's installed then stays.)
@@ -309,7 +308,7 @@ fn prepare() -> Result<Prepared, String> {
         Some(from) if !from.join("ctx-tui").is_dir() => None,
         _ => Some(fetch("ctx-tui", &src.join("ctx-tui"), tui_now.as_ref().map(|b| b.commit()))?),
     };
-    let commits = Commits { ctx, ctx_app, bro, ctx_tui };
+    let commits = Commits { ctx, ctx_app, ctx_tui };
     let running = pieces::running();
     let receipt = std::fs::read(places.receipt())
         .ok()
@@ -457,7 +456,7 @@ fn try_out(ctx: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     let command = |args: &[&str]| {
         let mut c = Command::new(ctx);
-        c.args(args).env("CTX_HOME", &home).env("CTX_ASSIST", "off").env_remove("CTX_TAB");
+        c.args(args).env("CTX_HOME", &home).env_remove("CTX_TAB");
         c.stdin(Stdio::null());
         c
     };

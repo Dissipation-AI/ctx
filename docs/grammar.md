@@ -52,17 +52,6 @@ ctx find "<text>" [in "<tab>"] [at <folder>] [by me|<agent>] [since <number> min
 - `ctx find "deploy" in "Dev server"`: …only in that tab.
 - `ctx find "deploy" at ~/code/site by claude since 30 days ago`: …narrowed by folder, by who ran the command, and by date.
 
-### `ask`
-
-Have a language model read a tab and answer with the exact lines that support it.
-
-```
-ctx ask "<text>" [about "<tab>" or all tabs] [at <folder>] [by me|<agent>] [since <number> minutes|hours|days ago] [within <number> seconds|minutes|hours] [as json|toon]
-```
-
-- `ctx ask "where did this session discover why the auth test fails?" about tab 212`: A short answer plus the exact, checked lines that support it.
-- `ctx ask "which command fixed the build?" about all tabs at ~/code/site since 7 days ago`: Ask about several tabs at once.
-
 ### `status`
 
 Installed versions and whether they match; the server's uptime, memory per tab, socket path.
@@ -330,13 +319,12 @@ ctx help ["<text>"]
 - `ctx switch tab 5 to agent "email-agent"`: The agent's tab opens in tab 5's place, and tab 5 closes if nothing is running in it.
 - `ctx set up agent "email-agent"`: Install ctx's hooks and skills for each agent program it can run (again after you add or update one).
 
-## Sessions: every harness's sessions in one format, to read, follow and review blind
+## Sessions: every harness's sessions in one format, to read, follow and export
 
-- `ctx list sessions by claude at ~/code/site up to 20`: Agent sessions from every harness (claude, antigravity, pi, codex, ctx-harness), newest first.
+- `ctx list sessions by claude at ~/code/site up to 20`: Agent sessions from every harness (claude, antigravity, pi, codex), newest first.
 - `ctx show session "4db0312f"`: A session as text: the conversation, each tool call and some of its output.
 - `ctx follow session "4db0312f"`: The same, printed as the session goes on (subagent tabs run this).
-- `ctx export session "4db0312f" blind`: The session in ctx's one format (JSON Lines); `blind` strips what tells which harness or model made it.
-- `ctx review session "4db0312f" with "gemini-3.8-flash"`: A model reviews the blind session against a fixed rubric (the model from [review] in the config).
+- `ctx export session "4db0312f"`: The session in ctx's one format (JSON Lines).
 
 ## Values
 
@@ -357,7 +345,7 @@ Keys: enter, escape, tab, backspace, delete, space, up, down, left, right, home,
 
 Tab and window names must contain a letter and can't be exactly one of these words:
 
-`a`, `about`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `ask`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `update`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
+`a`, `activity`, `agents`, `ago`, `all`, `allowing`, `an`, `antigravity`, `any`, `arguments`, `as`, `asking`, `at`, `attach`, `by`, `clear`, `close`, `closed`, `colors`, `command`, `commands`, `cursor`, `day`, `days`, `everything`, `find`, `for`, `forget`, `help`, `hooks`, `hour`, `hours`, `idle`, `in`, `install`, `instructions`, `into`, `is`, `json`, `last`, `launcher`, `launchers`, `like`, `line`, `lines`, `list`, `make`, `mcp`, `me`, `minute`, `minutes`, `month`, `months`, `move`, `named`, `open`, `opencode`, `pi`, `position`, `press`, `quiet`, `read`, `rebuild`, `remove`, `rename`, `reopen`, `restart`, `results`, `run`, `screen`, `second`, `seconds`, `server`, `show`, `shows`, `signed`, `since`, `skills`, `status`, `tab`, `tabs`, `the`, `then`, `this`, `to`, `today`, `toon`, `type`, `under`, `until`, `up`, `update`, `wait`, `waiting`, `week`, `weeks`, `window`, `with`, `within`, `without`, `yesterday`
 
 ## Exit status
 
