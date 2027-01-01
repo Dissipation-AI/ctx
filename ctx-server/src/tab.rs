@@ -806,6 +806,29 @@ impl Tab {
         }
     }
 
+    /// How many saved lines are above the screen, and what the last of them is when only its first
+    /// rows are. A taller screen takes rows back that were saved when they left it; they count as
+    /// the screen's until they leave it again.
+    pub fn lines_above(&self) -> (usize, Option<String>) {
+        let saved = self.cold.len();
+        let (top, next) = (self.term.active_top(), self.term.harvest_position());
+        if self.term.full_screen() || next <= top {
+            return (saved, None);
+        }
+        let goes_on = |y: u64| y > 0 && self.term.row_wraps(y - 1);
+        let back = (top..next).filter(|y| !goes_on(*y)).count();
+        let above = saved.saturating_sub(back);
+        if !goes_on(top) || above == 0 {
+            return (above, None);
+        }
+        let mut start = top - 1;
+        while goes_on(start) {
+            start -= 1;
+        }
+        let text: String = (start..top).map(|y| self.term.row(y, true)).collect();
+        (above, Some(text))
+    }
+
     /// The plain or styled text of the last `n` lines (cold store + emulator), newest last,
     /// with trailing blank rows below the cursor removed.
     pub fn last_lines(&self, n: usize, styled: bool) -> (Vec<String>, u64) {
@@ -814,7 +837,9 @@ impl Tab {
         let last_used = self.term.active_top() + cy as u64;
         let mut emu: Vec<String> = Vec::new();
         let start = self.term.harvest_position();
-        let mut partial: Option<String> = None;
+        // A line whose first rows are saved already, and whose others aren't.
+        let split = usize::from(start > 0 && self.term.row_wraps(start - 1) && !self.cold.is_empty());
+        let mut partial: Option<String> = if split > 0 { self.cold.last(1).pop() } else { None };
         for y in start..screen_rows.min(last_used + 1) {
             let mut text = partial.take().unwrap_or_default();
             text.push_str(&self.term.row(y, true));
@@ -833,9 +858,10 @@ impl Tab {
         while emu.last().is_some_and(|l| ctx_store::ansi::strip(l).trim().is_empty()) {
             emu.pop();
         }
-        let total = (self.cold.len() + emu.len()) as u64 + self.cold.dropped_lines;
+        let total = (self.cold.len() - split + emu.len()) as u64 + self.cold.dropped_lines;
         let need_cold = n.saturating_sub(emu.len());
-        let mut out = if need_cold > 0 { self.cold.last(need_cold) } else { Vec::new() };
+        let mut out = if need_cold > 0 { self.cold.last(need_cold.saturating_add(split)) } else { Vec::new() };
+        out.truncate(out.len().saturating_sub(split));
         let skip = emu.len().saturating_sub(n);
         out.extend(emu.into_iter().skip(skip));
         let out = out.into_iter().map(|l| if styled { l } else { plain_line(&l) }).collect();

@@ -3781,14 +3781,17 @@ impl Server {
             return err(ErrorKind::NoSuchTab, format!("Tab {n} isn't open."));
         };
         let first = t.cold.dropped_lines;
-        let end = first + t.cold.len() as u64;
+        let (above, cut) = t.lines_above();
+        let end = first + above as u64;
         let count = (count as u64).min(10_000);
         let from = from.unwrap_or(end.saturating_sub(count)).clamp(first, end);
         let upto = (from + count).min(end);
         let palette = Self::tab_palette(t);
-        let lines = t
-            .cold
-            .range((from - first) as usize, (upto - first) as usize)
+        let mut lines = t.cold.range((from - first) as usize, (upto - first) as usize);
+        if let (true, Some(last), Some(cut)) = (upto == end, lines.last_mut(), cut) {
+            *last = cut;
+        }
+        let lines = lines
             .into_iter()
             .map(|l| match ctx_store::record::split_event_line(&l) {
                 Some((_, text)) => {
@@ -3834,7 +3837,7 @@ impl Server {
         };
         let first = t.cold.dropped_lines;
         'outer: {
-            for (i, l) in t.cold.all().iter().enumerate() {
+            for (i, l) in t.cold.all().iter().take(t.lines_above().0).enumerate() {
                 let l = ctx_store::record::split_event_line(l).map(|(_, t)| t).unwrap_or(l);
                 if !scan(MatchPlace::History(first + i as u64), l, &mut matches) {
                     more = true;
