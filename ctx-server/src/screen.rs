@@ -57,7 +57,7 @@ pub fn update(tab: &mut Tab, full: bool) -> Option<ScreenUpdate> {
     let at_prompt = tab.at_prompt && tab.running.is_empty();
     let password_input = tab.password_input;
     let history_first = tab.cold.dropped_lines;
-    let history_end = history_first + tab.cold.len() as u64;
+    let history_end = history_first + tab.lines_above().0 as u64;
     let term = tab.term.ghostty()?;
     let r = tab.render.as_mut()?;
     let full = full || std::mem::take(&mut r.force_full);

@@ -70,6 +70,56 @@ fn quiet_shell(s: &Server) {
     std::fs::write(s.home.join(".zshrc"), "PROMPT='$ '\n").unwrap();
 }
 
+/// What's above the screen and on it, joined, is the tab's text: each line once, whatever its size.
+#[test]
+fn a_taller_screen_takes_its_lines_back_from_the_scrollback() {
+    let s = Server::start_shell("taller", "/bin/bash", &[]);
+    s.ctx(&["open", "tab", "named", "sized"]).ok();
+    let mut v = View::open(&s);
+    let tab = v.until(|l| l["tabs"]["windows"][0]["tabs"][0]["number"].as_u64());
+    v.ask(json!({ "size": { "tab": tab, "columns": 40, "rows": 9 } }));
+    v.ask(json!({ "watch": { "tabs": [tab] } }));
+    let long = "x".repeat(90);
+    s.ctx(&["run", "in", "sized", &format!("seq 1 50; echo {long}end; seq 51 56")]).ok();
+    v.shows(tab, "56");
+    for (n, rows) in [9, 10, 12, 11, 30, 10, 17, 24].into_iter().enumerate() {
+        v.ask(json!({ "size": { "tab": tab, "columns": 40, "rows": rows } }));
+        std::thread::sleep(Duration::from_millis(200));
+        // Watched anew, so the whole screen comes.
+        v.ask(json!({ "watch": { "tabs": [] } }));
+        v.ask(json!({ "watch": { "tabs": [tab] } }));
+        let screen = v.until(|l| {
+            let c = &l["screen"];
+            (c["rows"] == rows && c["changed"].as_array()?.len() == rows).then(|| c.clone())
+        });
+        let id = 100 + n as u64;
+        v.ask(json!({ "id": id, "history": { "tab": tab, "count": 1000 } }));
+        let h = v.reply(id)["ok"].clone();
+        assert_eq!(h["end"], screen["history_end"]);
+        let mut all: String = h["lines"].as_array().unwrap().iter().map(|l| row(l) + "\n").collect();
+        let first = row(&screen["changed"][0]);
+        // A line that goes on in the first row.
+        if first.contains('x') && all.ends_with("x\n") {
+            all.pop();
+        }
+        for r in screen["changed"].as_array().unwrap() {
+            all.push_str(&row(r));
+            if r["wraps"] != true {
+                all.push('\n');
+            }
+        }
+        let read = s.ctx(&["read", "everything", "in", "sized"]).ok().stdout.clone();
+        assert!(read.lines().any(|l| *l == format!("{long}end")), "{rows} rows:\n{read}");
+        let has: Vec<&str> = all.lines().map(str::trim_end).skip_while(|l| *l != "1").take(57).collect();
+        let want: Vec<String> = (1..=50)
+            .map(|n| n.to_string())
+            .chain([format!("{long}end")])
+            .chain((51..=56).map(|n| n.to_string()))
+            .collect();
+        assert_eq!(has, want, "{rows} rows, {}..{} above:\n{all}", h["from"], h["end"]);
+    }
+}
+
 #[test]
 fn a_viewer_sees_and_drives_tabs() {
     let s = Server::start("view");
